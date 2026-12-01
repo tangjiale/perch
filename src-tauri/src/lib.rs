@@ -146,6 +146,7 @@ async fn storage_move(app: tauri::AppHandle, target: String) -> Result<Value, St
         ensure_background_idle()?;
         let next = store.migrate_copy(std::path::Path::new(&target))?;
         let _ = natapp::close_console(&app);
+        app_credentials::close_embedded_apps(&app);
         next.activate_default_bootstrap()?;
         *store = next;
         Ok::<Value, String>(store.info())
@@ -174,6 +175,7 @@ async fn data_restore(
             std::path::Path::new(&target),
         )?;
         let _ = natapp::close_console(&app);
+        app_credentials::close_embedded_apps(&app);
         next.activate_default_bootstrap()?;
         *store = next;
         Ok::<Value, String>(store.info())
@@ -281,6 +283,7 @@ pub fn run() {
             bookmark_apps::import_app_excel,
             app_credentials::get_app_credentials,
             app_credentials::save_app_details,
+            app_credentials::open_embedded_app,
             mcp::mcp_list,
             mcp::mcp_save,
             mcp::mcp_delete,
@@ -392,9 +395,12 @@ pub fn run() {
             password_vault::delete_password_vault,
             password_vault::reveal_password_vault,
             password_vault::copy_password_vault,
+            password_vault::match_password_vault_by_url,
+            password_vault::read_password_vault_credentials,
             password_vault::import_password_vault_excel,
             password_vault_excel::preview_password_vault_excel,
             password_vault_excel::save_password_vault_template,
+            assignment_notifications::send_system_notification,
             zentao::bug_create::zentao_bug_create_options,
             zentao::bug_create::zentao_bug_create,
             zentao::bugs::zentao_bugs_sync,

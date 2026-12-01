@@ -234,6 +234,7 @@ fn validate_row(
                     address,
                     account1,
                     account2,
+                    app_types: Vec::new(),
                     notes,
                 },
                 password,
@@ -320,8 +321,8 @@ mod tests {
             serde_json::to_value(row).unwrap(),
             json!({
                 "row": 10, "kind": "application", "appName": "门户", "appCode": "",
-                "address": "内网手册", "account1": "00012", "account2": "", "notes": "",
-                "hasPassword": true
+                "address": "内网手册", "account1": "00012", "account2": "", "appTypes": [],
+                "notes": "", "hasPassword": true
             })
         );
 

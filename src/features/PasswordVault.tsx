@@ -1,11 +1,13 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AppWindow, Copy, Eye, EyeOff, FileUp, KeyRound, Pencil, Plus, Server, Trash2 } from "lucide-react";
+import { AppWindow, Check, Copy, ExternalLink, Eye, EyeOff, FileUp, KeyRound, Pencil, Plus, Server, Trash2 } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import { api, native } from "../lib/api";
 import type {
+  PasswordVaultAppType,
   PasswordVaultCopyField,
   PasswordVaultDraft,
   PasswordVaultEntry,
@@ -32,8 +34,9 @@ const tabs = [
 const labels = {
   appName: "应用名称",
   appCode: "应用编号",
-  address: "地址",
-  account1: "账号1",
+  appTypes: "类型",
+  address: "链接",
+  account1: "账号",
   account2: "账号2",
   ip: "IP",
   account: "账号",
@@ -43,12 +46,12 @@ const labels = {
 };
 
 const columns = {
-  application: ["appName", "appCode", "address", "account1", "account2", "password", "notes"],
+  application: ["appName", "appTypes", "address", "account1", "password", "notes"],
   server: ["ip", "account", "password", "environment", "notes"],
 } as const;
 
 const filterFields = {
-  application: ["appName", "appCode", "address", "account", "notes"],
+  application: ["appName", "appTypes", "address", "account", "notes"],
   server: ["ip", "account", "environment", "notes"],
 } as const;
 
@@ -58,6 +61,11 @@ type Editor = { type: "edit"; draft: PasswordVaultDraft; passwordStatus: "unread
 type Dialog = Editor | { type: "delete"; entry: PasswordVaultEntry } | { type: "import" };
 
 const mask = "********";
+const appTypeChoices: readonly PasswordVaultAppType[] = ["WEB", "APP", "PC"];
+const appTypeFilterOptions = [
+  { value: "", label: "全部类型" },
+  ...appTypeChoices.map((value) => ({ value, label: value })),
+];
 const environments = [
   { value: "dev", label: "dev" },
   { value: "test", label: "test" },
@@ -66,12 +74,29 @@ const environments = [
 const environmentOptions = [...environments];
 const environmentFilterOptions = [{ value: "", label: "全部环境" }, ...environments];
 
+function openableUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function fieldValue(record: PasswordVaultFields, field: Field) {
-  const fields: Partial<Record<Field, string>> = record;
+  if (field === "appTypes") {
+    return record.kind === "application" ? (record.appTypes ?? []).join(" / ") : "";
+  }
+  const fields: Partial<Record<Exclude<Field, "appTypes">, string>> = record;
   return fields[field] ?? "";
 }
 
 function matchesFilter(record: PasswordVaultFields, field: FilterField, term: string) {
+  if (field === "appTypes" && record.kind === "application") {
+    return (record.appTypes ?? []).some((item) => item.toLocaleLowerCase() === term);
+  }
   if (field === "account" && record.kind === "application") {
     return [record.account1, record.account2].some((account) => account.toLocaleLowerCase().includes(term));
   }
@@ -84,7 +109,7 @@ function entryName(record: PasswordVaultFields) {
 
 function newDraft(kind: PasswordVaultKind): PasswordVaultDraft {
   return kind === "application"
-    ? { kind, appName: "", appCode: "", address: "", account1: "", account2: "", notes: "", password: "" }
+    ? { kind, appName: "", appCode: "", address: "", account1: "", account2: "", appTypes: [], notes: "", password: "" }
     : { kind, ip: "", account: "", environment: "dev", notes: "", password: "" };
 }
 
@@ -150,6 +175,9 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
   const [formError, setFormError] = useState("");
   const [maskRevision, setMaskRevision] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyToast, setCopyToast] = useState("");
+  const copyTimer = useRef<number | undefined>(undefined);
   const secretGeneration = useRef(0);
   const active = useRef(false);
   const writing = useRef(false);
@@ -175,6 +203,7 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
     return () => {
       active.current = false;
       secretGeneration.current += 1;
+      window.clearTimeout(copyTimer.current);
       unsubscribe();
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -231,18 +260,28 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
   async function copyField(entry: PasswordVaultEntry, field: PasswordVaultCopyField) {
     try {
       await api.copyPasswordVault(workspaceId, kind, { id: entry.id, revision: entry.revision }, field);
-      if (active.current) notify(`已复制${labels[field]}。`);
+      if (active.current) {
+        const key = `${entry.id}:${field}`;
+        setCopiedKey(key);
+        setCopyToast(field === "summary" ? "已复制整条信息" : `已复制${labels[field]}`);
+        window.clearTimeout(copyTimer.current);
+        copyTimer.current = window.setTimeout(() => {
+          setCopiedKey((current) => (current === key ? null : current));
+          setCopyToast("");
+        }, 1800);
+      }
     } catch (cause) {
       if (active.current) notify(cause instanceof Error ? cause.message : "复制失败，请重试。");
     }
   }
 
-  function copyButton(entry: PasswordVaultEntry, field: PasswordVaultCopyField) {
+  function copyButton(entry: PasswordVaultEntry, field: Exclude<PasswordVaultCopyField, "summary">) {
+    const isCopied = copiedKey === `${entry.id}:${field}`;
     return (
-      <button type="button" className="icon-button" title={`复制${labels[field]}`}
+      <button type="button" className={isCopied ? "icon-button password-vault-copied" : "icon-button"} title={`复制${labels[field]}`}
         aria-label={`复制 ${entryName(entry)} 的${labels[field]}`} disabled={!canRead}
         onClick={() => void copyField(entry, field)}>
-        <Copy size={15} aria-hidden="true" />
+        {isCopied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
       </button>
     );
   }
@@ -363,10 +402,15 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
         actionsTarget,
       )}
       <div className="toolbar shared-tables-filters password-vault-filters" role="group" aria-label={`筛选${label}密码记录`}>
-        {fields.map((field) => field === "environment" ? (
+        {fields.map((field) => field === "environment" || field === "appTypes" ? (
           <div key={field} className="shared-tables-filter-field">
-            <label htmlFor={filterId}>{labels[field]}</label>
-            <GlassSelect id={filterId} value={filters[field] ?? ""} options={environmentFilterOptions} onValueChange={(value) => changeFilter(field, value)} />
+            <label htmlFor={`${filterId}-${field}`}>{labels[field]}</label>
+            <GlassSelect
+              id={`${filterId}-${field}`}
+              value={filters[field] ?? ""}
+              options={field === "environment" ? environmentFilterOptions : appTypeFilterOptions}
+              onValueChange={(value) => changeFilter(field, value)}
+            />
           </div>
         ) : (
           <label key={field} className="shared-tables-filter-field">
@@ -429,10 +473,49 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
                         </td>
                       );
                     }
+                    if (field === "appTypes" && entry.kind === "application") {
+                      const items = entry.appTypes ?? [];
+                      return (
+                        <td key={field}>
+                          {items.length ? (
+                            <div className="password-vault-type-tags">
+                              {items.map((item) => (
+                                <span key={item} className="password-vault-type-tag">{item}</span>
+                              ))}
+                            </div>
+                          ) : "—"}
+                        </td>
+                      );
+                    }
                     const value = fieldValue(entry, field);
+                    if (field === "address") {
+                      const href = openableUrl(value);
+                      return (
+                        <td key={field}>
+                          {value ? (
+                            <div className="password-vault-address">
+                              {href ? (
+                                <button
+                                  type="button"
+                                  className="password-vault-link"
+                                  title={href}
+                                  onClick={() => void openUrl(href).catch((cause) => notify(String(cause)))}
+                                >
+                                  <span>{value}</span>
+                                  <ExternalLink size={13} aria-hidden="true" />
+                                </button>
+                              ) : (
+                                <span className="password-vault-address-text" title={value}>{value}</span>
+                              )}
+                              {copyButton(entry, "address")}
+                            </div>
+                          ) : "—"}
+                        </td>
+                      );
+                    }
                     return (
                       <td key={field}>
-                        {value && (field === "account" || field === "account1" || field === "account2") ? (
+                        {value && (field === "account" || field === "account1") ? (
                           <div className="password-vault-account"><span>{value}</span>{copyButton(entry, field)}</div>
                         ) : value || "—"}
                       </td>
@@ -450,6 +533,16 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
                           openDialog({ type: "delete", entry });
                         }}>
                         <Trash2 className="danger" size={15} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className={copiedKey === `${entry.id}:summary` ? "icon-button password-vault-copied" : "icon-button"}
+                        aria-label={`复制 ${entryName(entry)} 的完整信息`}
+                        title="复制整条信息"
+                        disabled={!canRead}
+                        onClick={() => void copyField(entry, "summary")}
+                      >
+                        {copiedKey === `${entry.id}:summary` ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
                       </button>
                     </div>
                   </td>
@@ -520,6 +613,12 @@ function VaultEntries({ workspaceId, dataRoot, kind, notify, actionsTarget }: Pr
           protectErrors
         />
       )}
+      {copyToast && (
+        <div className="password-vault-copy-toast" role="status" aria-live="polite">
+          <Check size={14} aria-hidden="true" />
+          <span>{copyToast}</span>
+        </div>
+      )}
     </>
   );
 }
@@ -545,6 +644,36 @@ function VaultEditor({ editor, busy, canRead, maskRevision, error, onChange, onR
   return (
     <form className="form-grid password-vault-form" onSubmit={onSubmit} autoComplete="off">
       {columns[draft.kind].map((field) => {
+        if (field === "appTypes" && draft.kind === "application") {
+          const selected = draft.appTypes ?? [];
+          return (
+            <div key={field}>
+              <label>{labels[field]}（可多选）</label>
+              <div className="password-vault-type-picker" role="group" aria-label="选择应用类型">
+                {appTypeChoices.map((option) => {
+                  const active = selected.includes(option);
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className={active ? "password-vault-type-option active" : "password-vault-type-option"}
+                      aria-pressed={active}
+                      disabled={busy}
+                      onClick={() => {
+                        const next = active
+                          ? selected.filter((item) => item !== option)
+                          : appTypeChoices.filter((item) => item === option || selected.includes(item));
+                        onChange({ ...draft, appTypes: next });
+                      }}
+                    >
+                      {option}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        }
         if (field === "environment" && draft.kind === "server") {
           return (
             <div key={field}>

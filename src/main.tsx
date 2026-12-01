@@ -117,8 +117,7 @@ function App() {
     },
     refetch: refreshInfo,
   } = useQuery({ queryKey: ["storage"], queryFn: api.info });
-  const [search, setSearch] = useState(""),
-    [toast, setToast] = useState("");
+  const [search, setSearch] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return localStorage.getItem("perch:sidebar-collapsed") === "1";
@@ -137,13 +136,6 @@ function App() {
       return next;
     });
   };
-  const toastTimer = useRef<number | undefined>(undefined);
-  useEffect(
-    () => () => {
-      window.clearTimeout(toastTimer.current);
-    },
-    [],
-  );
   const [statusMessage, setStatusMessage] = useState<{
     text: string;
     workspaceId: string;
@@ -202,6 +194,12 @@ function App() {
       });
       if (stopped) offApps();
       else disposers.push(offApps);
+      const offVault = await listen<{ workspaceId: string }>("password-vault-updated", (event) => {
+        if (event.payload.workspaceId === info.workspaceId)
+          void client.invalidateQueries({ queryKey: ["password-vault"] });
+      });
+      if (stopped) offVault();
+      else disposers.push(offVault);
       const offTray = await listen<string>("tray-navigate", (event) => {
         if (event.payload === "/tasks") navigate("/tasks");
       });
@@ -215,17 +213,32 @@ function App() {
     };
   }, [info.workspaceId, navigate]);
   const notify = (text: string, target?: "statusbar") => {
-    if (target === "statusbar") {
+    const clean = text.trim();
+    if (!clean) return;
+    const showStatus = () => {
       setStatusMessage({
-        text,
+        text: clean,
         workspaceId: info.workspaceId,
         dataRoot: info.dataRoot,
       });
+    };
+    if (target === "statusbar") {
+      showStatus();
       return;
     }
-    setToast(text);
-    window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(""), 6000);
+    if (native) {
+      void api.sendSystemNotification(clean).catch(showStatus);
+      return;
+    }
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try {
+        new Notification("栖点", { body: clean });
+        return;
+      } catch {
+        // 浏览器预览环境回退到状态栏。
+      }
+    }
+    showStatus();
   };
   const props = { data, refresh: refetch, notify, workspaceId: info.workspaceId };
   const statusText =
@@ -525,11 +538,6 @@ function App() {
           </span>
         </footer>
       </div>
-      {toast && (
-        <div className="toast" role="status" onClick={() => setToast("")}>
-          {toast}
-        </div>
-      )}
     </div>
   );
 }

@@ -154,11 +154,21 @@ export interface AppCredentials {
   account: string;
   password: string;
 }
+export type PasswordVaultAppType = "WEB" | "APP" | "PC";
 export type PasswordVaultFields =
-  | { kind: "application"; appName: string; appCode: string; address: string; account1: string; account2: string; notes: string }
+  | {
+    kind: "application";
+    appName: string;
+    appCode: string;
+    address: string;
+    account1: string;
+    account2: string;
+    appTypes: PasswordVaultAppType[];
+    notes: string;
+  }
   | { kind: "server"; ip: string; account: string; environment: "dev" | "test" | "prod"; notes: string };
 export type PasswordVaultKind = PasswordVaultFields["kind"];
-export type PasswordVaultCopyField = "account" | "account1" | "account2" | "password";
+export type PasswordVaultCopyField = "account" | "account1" | "account2" | "address" | "password" | "summary";
 export type PasswordVaultDraft = PasswordVaultFields & { password: string; id?: string; revision?: number };
 export interface PasswordVaultVersion {
   id: string;

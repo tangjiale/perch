@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useState, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import GlassSelect from "../components/GlassSelect";
 import SkillCatalog from "../components/SkillCatalog";
 import { canEditSkill } from "../lib/skill-sources";
@@ -9,6 +10,8 @@ import {
   Trash2,
   Star,
   ExternalLink,
+  AppWindow,
+  KeyRound,
   Eye,
   EyeOff,
   Puzzle,
@@ -38,6 +41,7 @@ import type {
   EntityKind,
   AppCredentials,
   Application,
+  PasswordVaultEntry,
   Skill,
   Knowledge,
   Agent,
@@ -101,6 +105,7 @@ export function Apps({
   workspaceId,
   search = "",
 }: PageProps & { search?: string; workspaceId?: string }) {
+  const queryClient = useQueryClient();
   const [editor, setEditor] = useState<AppEditor | null>(null),
     [category, setCategory] = useState("all"),
     [manager, setManager] = useState(false),
@@ -108,6 +113,9 @@ export function Apps({
   const activeEditor = useRef<AppEditorSession | null>(null);
   const [importWorkspace, setImportWorkspace] = useState<string | null>(null);
   const [excelImportWorkspace, setExcelImportWorkspace] = useState<string | null>(null);
+  const [vaultMatches, setVaultMatches] = useState<Extract<PasswordVaultEntry, { kind: "application" }>[]>([]);
+  const [applyingVaultKey, setApplyingVaultKey] = useState<string | null>(null);
+  const [vaultNotice, setVaultNotice] = useState("");
   const currentEditor = editor?.session.workspaceId === workspaceId ? editor : null;
   useLayoutEffect(() => () => {
     activeEditor.current = null;
@@ -116,7 +124,81 @@ export function Apps({
     setImportWorkspace((current) => current === workspaceId ? current : null);
     setExcelImportWorkspace((current) => current === workspaceId ? current : null);
     setEditor((current) => current?.session.workspaceId === workspaceId ? current : null);
+    setVaultMatches([]);
+    setApplyingVaultKey(null);
+    setVaultNotice("");
   }, [workspaceId]);
+
+  const editorUrl = currentEditor?.value.url ?? "";
+  const editorReady = currentEditor?.credentials.status === "ready";
+  const editorAppId = currentEditor?.session.appId ?? "";
+  useEffect(() => {
+    if (!native || !workspaceId || !editorAppId || !editorReady) {
+      setVaultMatches([]);
+      return;
+    }
+    const trimmed = editorUrl.trim();
+    if (!trimmed || trimmed === "http://" || trimmed === "https://") {
+      setVaultMatches([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .matchPasswordVaultByUrl(workspaceId, trimmed)
+        .then((entries) => {
+          if (cancelled) return;
+          setVaultMatches(
+            entries.filter(
+              (item): item is Extract<PasswordVaultEntry, { kind: "application" }> =>
+                item.kind === "application",
+            ),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setVaultMatches([]);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [workspaceId, editorAppId, editorReady, editorUrl]);
+
+  async function applyVaultMatch(
+    session: AppEditorSession,
+    entry: Extract<PasswordVaultEntry, { kind: "application" }>,
+    slot: "account1" | "account2",
+  ) {
+    const key = `${entry.id}:${slot}`;
+    setApplyingVaultKey(key);
+    setVaultNotice("");
+    try {
+      const credentials = await api.readPasswordVaultCredentials(
+        session.workspaceId,
+        entry.id,
+        entry.revision,
+        slot,
+      );
+      if (activeEditor.current !== session) return;
+      setEditor((current) => {
+        if (current?.session !== session || current.credentials.status !== "ready") return current;
+        const nextName = current.value.name.trim() ? current.value.name : entry.appName;
+        return {
+          ...current,
+          value: { ...current.value, name: nextName },
+          credentials: { status: "ready", value: credentials },
+        };
+      });
+      setVaultNotice(`已从密码库填入「${entry.appName}」账号信息`);
+    } catch (error) {
+      if (activeEditor.current === session) {
+        updateEditor(session, { error: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      if (activeEditor.current === session) setApplyingVaultKey(null);
+    }
+  }
 
   function updateEditor(session: AppEditorSession, patch: Partial<Omit<AppEditor, "session">>) {
     setEditor((current) => current?.session === session ? { ...current, ...patch } : current);
@@ -151,6 +233,9 @@ export function Apps({
     const session = { workspaceId, appId: value.id };
     const readCredentials = !!application && native;
     activeEditor.current = session;
+    setVaultMatches([]);
+    setApplyingVaultKey(null);
+    setVaultNotice("");
     setEditor({
       session,
       value,
@@ -195,6 +280,7 @@ export function Apps({
     }
     if (activeEditor.current !== session) return;
     closeEditor(session);
+    void queryClient.invalidateQueries({ queryKey: ["password-vault"] });
     try {
       const result = await refresh();
       if (result && typeof result === "object" && "isError" in result && result.isError === true) {
@@ -305,12 +391,31 @@ export function Apps({
               <p title={a.description}>{a.description || "暂无描述"}</p>
               <small title={a.url}>{a.url}</small>
               <div className="card-actions">
-                <button
-                  onClick={() => openUrl(a.url).catch((e) => notify(String(e)))}
-                >
-                  <ExternalLink size={14} />
-                  打开
-                </button>
+                <div className="app-card-open-actions">
+                  <button
+                    type="button"
+                    onClick={() => openUrl(a.url).catch((e) => notify(String(e)))}
+                  >
+                    <ExternalLink size={14} />
+                    打开
+                  </button>
+                  {native && (
+                    <button
+                      type="button"
+                      disabled={!workspaceId}
+                      title="在栖点内嵌窗口中打开，遇到登录页自动填充已配置的账号密码"
+                      onClick={() => {
+                        if (!workspaceId) return;
+                        void api
+                          .openEmbeddedApp(workspaceId, a.id)
+                          .catch((e) => notify((e as Error).message));
+                      }}
+                    >
+                      <AppWindow size={14} />
+                      内嵌打开
+                    </button>
+                  )}
+                </div>
                 <button
                   className="icon-button"
                   title="编辑应用"
@@ -421,24 +526,68 @@ export function Apps({
               </div>
             )}
             {native && currentEditor.credentials.status === "ready" && (
-              <div className="two-fields">
-                <label>
-                  账号（选填）
-                  <input
-                    autoComplete="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
+              <>
+                {vaultMatches.length > 0 && (
+                  <div className="app-vault-matches">
+                    <div className="app-vault-matches-header">
+                      <KeyRound size={14} aria-hidden="true" />
+                      <span>密码库匹配到 {vaultMatches.length} 条同域名端口记录，点击填入</span>
+                    </div>
+                    <div className="app-vault-matches-list">
+                      {vaultMatches.map((entry) => {
+                        const slots: Array<{ slot: "account1" | "account2"; label: string }> = [];
+                        if (entry.account1) slots.push({ slot: "account1", label: entry.account1 });
+                        if (entry.account2) slots.push({ slot: "account2", label: entry.account2 });
+                        if (!slots.length) slots.push({ slot: "account1", label: entry.hasPassword ? "已存密码" : "空账号" });
+                        return slots.map(({ slot, label }) => {
+                          const key = `${entry.id}:${slot}`;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              className="app-vault-match-chip"
+                              disabled={currentEditor.saving || applyingVaultKey !== null}
+                              title={`${entry.appName} (${entry.address})`}
+                              onClick={() => void applyVaultMatch(currentEditor.session, entry, slot)}
+                            >
+                              <strong>{entry.appName}</strong>
+                              <span>{applyingVaultKey === key ? "读取中…" : label}</span>
+                            </button>
+                          );
+                        });
+                      })}
+                    </div>
+                    {vaultNotice && <p className="app-vault-match-notice" role="status">{vaultNotice}</p>}
+                  </div>
+                )}
+                <div className="two-fields">
+                  <label>
+                    账号（选填）
+                    <input
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      disabled={currentEditor.saving}
+                      value={currentEditor.credentials.value.account}
+                      onChange={(e) => {
+                        setVaultNotice("");
+                        updateCredentials(currentEditor.session, { account: e.currentTarget.value });
+                      }}
+                    />
+                  </label>
+                  <AppPasswordInput
+                    value={currentEditor.credentials.value.password}
                     disabled={currentEditor.saving}
-                    value={currentEditor.credentials.value.account}
-                    onChange={(e) => updateCredentials(currentEditor.session, { account: e.currentTarget.value })}
+                    onChange={(password) => {
+                      setVaultNotice("");
+                      updateCredentials(currentEditor.session, { password });
+                    }}
                   />
-                </label>
-                <AppPasswordInput
-                  value={currentEditor.credentials.value.password}
-                  disabled={currentEditor.saving}
-                  onChange={(password) => updateCredentials(currentEditor.session, { password })}
-                />
-              </div>
+                </div>
+                <p className="muted app-vault-sync-hint">
+                  配置账号密码后，保存时将按域名与端口自动同步写入或更新密码库。
+                </p>
+              </>
             )}
             {!native && <p className="notice">请在栖点桌面应用中保存应用信息和凭据。</p>}
             <AppLogoPicker

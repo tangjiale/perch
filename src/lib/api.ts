@@ -68,6 +68,22 @@ export const api = {
     command<{ id: string; password: string }[]>("reveal_password_vault", { workspaceId, kind, records }),
   copyPasswordVault: (workspaceId: string, kind: PasswordVaultKind, record: PasswordVaultVersion, field: PasswordVaultCopyField) =>
     command<void>("copy_password_vault", { workspaceId, kind, record, field }),
+  matchPasswordVaultByUrl: (workspaceId: string, url: string) =>
+    command<PasswordVaultEntry[]>("match_password_vault_by_url", { workspaceId, url }),
+  readPasswordVaultCredentials: (
+    workspaceId: string,
+    id: string,
+    revision: number,
+    accountSlot?: "account1" | "account2",
+  ) =>
+    command<AppCredentials>("read_password_vault_credentials", {
+      workspaceId,
+      id,
+      revision,
+      accountSlot,
+    }),
+  sendSystemNotification: (body: string, title?: string) =>
+    command<void>("send_system_notification", { body, title }),
   previewPasswordVaultExcel: (kind: PasswordVaultKind, source: AppExcelSource) =>
     command<PasswordVaultPreview>("preview_password_vault_excel", { kind, ...source }),
   importPasswordVaultExcel: (workspaceId: string, kind: PasswordVaultKind, source: AppExcelSource) =>
@@ -78,6 +94,8 @@ export const api = {
     command<AppCredentials>("get_app_credentials", { workspaceId, appId }),
   saveAppDetails: (workspaceId: string, value: Application, credentials: AppCredentials) =>
     command<Application>("save_app_details", { workspaceId, value, credentials }),
+  openEmbeddedApp: (workspaceId: string, appId: string) =>
+    command<void>("open_embedded_app", { workspaceId, appId }),
   saveAppExcelTemplate: (path: string) => command<void>("save_app_excel_template", { path }),
   pickAppExcel: () => command<AppExcelSource | null>("pick_app_excel"),
   readAppExcelFile: async (file: File): Promise<AppExcelSource> => {

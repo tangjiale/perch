@@ -34,6 +34,16 @@ pub(crate) enum VaultEnvironment {
     Prod,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum VaultAppType {
+    #[serde(rename = "WEB")]
+    Web,
+    #[serde(rename = "APP")]
+    App,
+    #[serde(rename = "PC")]
+    Pc,
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(
     tag = "kind",
@@ -43,10 +53,14 @@ pub(crate) enum VaultEnvironment {
 pub(crate) enum VaultFields {
     Application {
         app_name: String,
+        #[serde(default)]
         app_code: String,
         address: String,
         account1: String,
+        #[serde(default)]
         account2: String,
+        #[serde(default)]
+        app_types: Vec<VaultAppType>,
         notes: String,
     },
     Server {
@@ -73,12 +87,15 @@ impl VaultFields {
                 address,
                 account1,
                 account2,
+                app_types,
                 notes,
             } => {
                 normalize_fields([app_name, app_code, address, account1, account2, notes])?;
                 if app_name.is_empty() {
                     return Err("请填写应用名称。".into());
                 }
+                app_types.sort();
+                app_types.dedup();
             }
             Self::Server {
                 ip, account, notes, ..
@@ -119,7 +136,9 @@ pub(crate) enum VaultCopyField {
     Account,
     Account1,
     Account2,
+    Address,
     Password,
+    Summary,
 }
 
 #[derive(Deserialize)]
@@ -339,9 +358,49 @@ fn read_copy_value(
     let payload = read_versioned(&conn, &store.workspace_id, kind, record)?;
     let value = match (field, payload.fields) {
         (VaultCopyField::Password, _) => payload.password,
+        (VaultCopyField::Address, VaultFields::Application { address, .. }) => address,
         (VaultCopyField::Account1, VaultFields::Application { account1, .. }) => account1,
         (VaultCopyField::Account2, VaultFields::Application { account2, .. }) => account2,
         (VaultCopyField::Account, VaultFields::Server { account, .. }) => account,
+        (
+            VaultCopyField::Summary,
+            VaultFields::Application {
+                app_name,
+                address,
+                account1,
+                account2,
+                ..
+            },
+        ) => {
+            let account = if !account1.is_empty() {
+                account1
+            } else {
+                account2
+            };
+            format!(
+                "应用名称：{app_name}\n链接：{address}\n账号：{account}\n密码：{}",
+                payload.password
+            )
+        }
+        (
+            VaultCopyField::Summary,
+            VaultFields::Server {
+                ip,
+                account,
+                environment,
+                ..
+            },
+        ) => {
+            let env_label = match environment {
+                VaultEnvironment::Dev => "dev",
+                VaultEnvironment::Test => "test",
+                VaultEnvironment::Prod => "prod",
+            };
+            format!(
+                "IP：{ip}\n环境：{env_label}\n账号：{account}\n密码：{}",
+                payload.password
+            )
+        }
         _ => return Err("此记录没有该字段。".into()),
     };
     if value.is_empty() {
@@ -378,6 +437,197 @@ fn delete_entry(store: &Store, kind: VaultKind, id: &str, revision: i64) -> Resu
         .map_err(|_| "无法删除密码库记录。")?;
     if changed != 1 {
         return Err(STALE_RECORD.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn host_port_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        url::Url::parse(&format!("http://{trimmed}")).ok()?
+    };
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    match (parsed.scheme(), parsed.port()) {
+        (_, None) | ("http", Some(80)) | ("https", Some(443)) => Some(host),
+        (_, Some(port)) => Some(format!("{host}:{port}")),
+    }
+}
+
+fn app_record_host_port(payload: &Payload) -> Option<String> {
+    match &payload.fields {
+        VaultFields::Application { address, .. } => host_port_key(address),
+        VaultFields::Server { .. } => None,
+    }
+}
+
+fn app_record_account_slot(payload: &Payload, target: &str) -> Option<u8> {
+    match &payload.fields {
+        VaultFields::Application {
+            account1, account2, ..
+        } => {
+            if !target.is_empty() && account1 == target {
+                Some(1)
+            } else if !target.is_empty() && account2 == target {
+                Some(2)
+            } else {
+                None
+            }
+        }
+        VaultFields::Server { .. } => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_application_credentials(
+    conn: &Connection,
+    workspace_id: &str,
+    app_name: &str,
+    app_url: &str,
+    app_description: &str,
+    previous_url: Option<&str>,
+    previous_account: Option<&str>,
+    account: &str,
+    password: &str,
+) -> Result<(), String> {
+    let account = account.trim();
+    if account.is_empty() && password.is_empty() {
+        return Ok(());
+    }
+    let Some(new_key) = host_port_key(app_url) else {
+        return Ok(());
+    };
+    let old_key = previous_url.and_then(host_port_key);
+    let prev_account = previous_account.map(str::trim).filter(|s| !s.is_empty());
+    let mut records = read_records(
+        conn,
+        workspace_id,
+        VaultKind::Application,
+        |id, revision, payload| (id, revision, payload),
+    )?;
+
+    let matched = (|| -> Option<(usize, u8)> {
+        if !account.is_empty() {
+            if let Some(found) = records.iter().enumerate().find_map(|(i, (_, _, payload))| {
+                (app_record_host_port(payload).as_deref() == Some(new_key.as_str()))
+                    .then(|| app_record_account_slot(payload, account).map(|slot| (i, slot)))
+                    .flatten()
+            }) {
+                return Some(found);
+            }
+        }
+        if let Some(prev) = prev_account {
+            if let Some(found) = records.iter().enumerate().find_map(|(i, (_, _, payload))| {
+                (app_record_host_port(payload).as_deref() == Some(new_key.as_str()))
+                    .then(|| app_record_account_slot(payload, prev).map(|slot| (i, slot)))
+                    .flatten()
+            }) {
+                return Some(found);
+            }
+        }
+        if let Some(old) = old_key.as_deref().filter(|key| *key != new_key) {
+            if let Some(prev) = prev_account {
+                if let Some(found) = records.iter().enumerate().find_map(|(i, (_, _, payload))| {
+                    (app_record_host_port(payload).as_deref() == Some(old))
+                        .then(|| app_record_account_slot(payload, prev).map(|slot| (i, slot)))
+                        .flatten()
+                }) {
+                    return Some(found);
+                }
+            }
+            if !account.is_empty() {
+                if let Some(found) = records.iter().enumerate().find_map(|(i, (_, _, payload))| {
+                    (app_record_host_port(payload).as_deref() == Some(old))
+                        .then(|| app_record_account_slot(payload, account).map(|slot| (i, slot)))
+                        .flatten()
+                }) {
+                    return Some(found);
+                }
+            }
+        }
+        let same_host: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, _, payload))| {
+                (app_record_host_port(payload).as_deref() == Some(new_key.as_str())).then_some(i)
+            })
+            .collect();
+        if same_host.len() == 1 {
+            return Some((same_host[0], 1));
+        }
+        None
+    })();
+
+    let name_trimmed = app_name.trim();
+    let url_trimmed = app_url.trim();
+    let desc_trimmed = app_description.trim();
+
+    if let Some((index, slot)) = matched {
+        let (id, revision, mut payload) = records.swap_remove(index);
+        if let VaultFields::Application {
+            app_name: cur_name,
+            address,
+            account1,
+            account2,
+            app_types,
+            notes,
+            ..
+        } = &mut payload.fields
+        {
+            if !name_trimmed.is_empty() {
+                *cur_name = name_trimmed.to_owned();
+            }
+            *address = url_trimmed.to_owned();
+            if slot == 2 {
+                *account2 = account.to_owned();
+            } else {
+                *account1 = account.to_owned();
+            }
+            if !app_types.contains(&VaultAppType::Web) {
+                app_types.push(VaultAppType::Web);
+            }
+            if notes.is_empty() && !desc_trimmed.is_empty() {
+                *notes = desc_trimmed.to_owned();
+            }
+        }
+        let updated = Payload::new(payload.fields, password.to_owned())?;
+        let next_revision = revision.checked_add(1).ok_or(STALE_RECORD)?;
+        let encrypted = seal(workspace_id, &id, &updated)?;
+        let count = conn
+            .execute(
+                "UPDATE password_vault SET encrypted=?1,revision=?2 WHERE id=?3 AND kind=?4 AND revision=?5",
+                params![encrypted, next_revision, id, VaultKind::Application.as_str(), revision],
+            )
+            .map_err(|_| "无法同步更新密码库记录。")?;
+        if count != 1 {
+            return Err(STALE_RECORD.into());
+        }
+    } else {
+        let fallback_name = if name_trimmed.is_empty() {
+            new_key
+        } else {
+            name_trimmed.to_owned()
+        };
+        let created = Payload::new(
+            VaultFields::Application {
+                app_name: fallback_name,
+                app_code: String::new(),
+                address: url_trimmed.to_owned(),
+                account1: account.to_owned(),
+                account2: String::new(),
+                app_types: vec![VaultAppType::Web],
+                notes: desc_trimmed.to_owned(),
+            },
+            password.to_owned(),
+        )?;
+        insert(conn, workspace_id, &created)?;
     }
     Ok(())
 }
@@ -445,6 +695,69 @@ pub(crate) async fn copy_password_vault(
 }
 
 #[tauri::command]
+pub(crate) async fn match_password_vault_by_url(
+    app: AppHandle,
+    workspace_id: String,
+    url: String,
+) -> Result<Vec<VaultEntry>, String> {
+    let Some(target_key) = host_port_key(&url) else {
+        return Ok(Vec::new());
+    };
+    in_workspace(app, workspace_id, move |store| {
+        let conn = store.conn.lock().map_err(|_| "无法读取密码库。")?;
+        let records = read_records(
+            &conn,
+            &store.workspace_id,
+            VaultKind::Application,
+            |id, revision, payload| (id, revision, payload),
+        )?;
+        Ok(records
+            .into_iter()
+            .filter(|(_, _, payload)| {
+                app_record_host_port(payload).as_deref() == Some(target_key.as_str())
+            })
+            .map(|(id, revision, payload)| payload.public(id, revision))
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_password_vault_credentials(
+    app: AppHandle,
+    workspace_id: String,
+    id: String,
+    revision: i64,
+    account_slot: Option<String>,
+) -> Result<crate::app_credentials::AppCredentials, String> {
+    in_workspace(app, workspace_id, move |store| {
+        let conn = store.conn.lock().map_err(|_| "无法读取密码库。")?;
+        let payload = read_versioned(
+            &conn,
+            &store.workspace_id,
+            VaultKind::Application,
+            &VaultVersion { id, revision },
+        )?;
+        let account = match payload.fields {
+            VaultFields::Application {
+                account1, account2, ..
+            } => match account_slot.as_deref() {
+                Some("account2") => account2,
+                Some("account1") => account1,
+                _ if !account1.is_empty() => account1,
+                _ => account2,
+            },
+            VaultFields::Server { .. } => return Err("此密码库记录不是应用类型。".into()),
+        };
+        Ok(crate::app_credentials::AppCredentials {
+            account,
+            password: payload.password,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn import_password_vault_excel(
     app: AppHandle,
     workspace_id: String,
@@ -468,6 +781,35 @@ pub(crate) async fn import_password_vault_excel(
         import_entries(store, kind, entries)
     })
     .await
+}
+
+#[cfg(test)]
+pub(crate) fn match_application_entries_for_test(
+    store: &Store,
+    url: &str,
+) -> Vec<(String, String, Vec<VaultAppType>)> {
+    let Some(target_key) = host_port_key(url) else {
+        return Vec::new();
+    };
+    let conn = store.conn.lock().unwrap();
+    read_records(
+        &conn,
+        &store.workspace_id,
+        VaultKind::Application,
+        |_, _, payload| payload,
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|payload| app_record_host_port(payload).as_deref() == Some(target_key.as_str()))
+    .filter_map(|payload| match payload.fields {
+        VaultFields::Application {
+            account1,
+            app_types,
+            ..
+        } => Some((account1, payload.password, app_types)),
+        VaultFields::Server { .. } => None,
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -624,5 +966,33 @@ mod tests {
             "environment":"stage", "notes":"", "password":""
         }))
         .is_err());
+    }
+
+    #[test]
+    fn host_port_key_normalizes_domains_and_distinguishes_custom_ports() {
+        assert_eq!(
+            host_port_key("http://8.148.148.54:18080/zentao/my/").as_deref(),
+            Some("8.148.148.54:18080")
+        );
+        assert_eq!(
+            host_port_key("8.148.148.54:18080").as_deref(),
+            Some("8.148.148.54:18080")
+        );
+        assert_ne!(
+            host_port_key("http://8.148.148.54:18080/"),
+            host_port_key("http://8.148.148.54:18081/")
+        );
+        assert_eq!(
+            host_port_key("https://Git.Finsiot.com:443/users/sign_in").as_deref(),
+            Some("git.finsiot.com")
+        );
+        assert_eq!(
+            host_port_key("http://git.finsiot.com:80/").as_deref(),
+            Some("git.finsiot.com")
+        );
+        assert_eq!(
+            host_port_key("git.finsiot.com").as_deref(),
+            Some("git.finsiot.com")
+        );
     }
 }

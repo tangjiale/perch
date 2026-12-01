@@ -1104,6 +1104,7 @@ pub async fn backup_restore(app: AppHandle, id: String) -> Result<Value, String>
         let next = Store::restore_to(&archive_path, &target)?;
         check(&store, &worker_context)?;
         let _ = crate::natapp::close_console(&worker_app);
+        crate::app_credentials::close_embedded_apps(&worker_app);
         next.activate_default_bootstrap()?;
         *store = next;
         Ok::<Value, String>(store.info())

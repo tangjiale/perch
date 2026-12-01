@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::{NotificationExt, PermissionState};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +270,70 @@ async fn show_native(
     .map_err(|_| "系统通知执行失败")?
 }
 
+fn truncate_notification_text(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[tauri::command]
+pub async fn send_system_notification(
+    app: AppHandle,
+    title: Option<String>,
+    body: String,
+) -> Result<(), String> {
+    let body = truncate_notification_text(&body, 300);
+    if body.is_empty() {
+        return Ok(());
+    }
+    let title = title
+        .as_deref()
+        .map(|s| truncate_notification_text(s, 80))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "栖点".to_owned());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let notification = app.notification();
+        let allowed = match notification.permission_state() {
+            Ok(PermissionState::Granted) => true,
+            Ok(PermissionState::Denied) => false,
+            Ok(_) => notification
+                .request_permission()
+                .is_ok_and(|state| state == PermissionState::Granted),
+            Err(_) => false,
+        };
+        if allowed
+            && notification
+                .builder()
+                .title(&title)
+                .body(&body)
+                .show()
+                .is_ok()
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut fallback = notify_rust::Notification::new();
+            fallback.summary(&title).body(&body);
+            #[cfg(target_os = "windows")]
+            if !tauri::is_dev() {
+                fallback.app_id(&app.config().identifier);
+            }
+            if fallback.show().is_ok() {
+                return Ok(());
+            }
+        }
+        Err("系统通知未送达，请检查系统通知权限".into())
+    })
+    .await
+    .map_err(|_| "系统通知任务异常退出".to_owned())?
+}
+
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut previous: Option<(Scope, Vec<String>)> = None;
@@ -314,23 +379,17 @@ pub fn start(app: AppHandle) {
                             "assignment-notification-new",
                             json!({"workspaceId":scope.workspace,"items":pending}),
                         );
-                        let foreground = app.get_webview_window("main").is_some_and(|window| {
-                            window.is_visible().unwrap_or(false)
-                                && window.is_focused().unwrap_or(false)
-                        });
-                        if !foreground {
-                            for item in pending {
-                                let token = CancellationToken::new();
-                                active.insert(text(&item, "id").to_owned(), token.clone());
-                                let (app, scope) = (app.clone(), scope.clone());
-                                tauri::async_runtime::spawn(async move {
-                                    if show_native(app, scope, item, token.clone()).await.is_err() {
-                                        // 不输出任务标题、连接账号或系统错误中的个人信息。
-                                        eprintln!("指派系统通知未送达，请检查系统通知权限；未读提醒已保留");
-                                    }
-                                    token.cancel();
-                                });
-                            }
+                        for item in pending {
+                            let token = CancellationToken::new();
+                            active.insert(text(&item, "id").to_owned(), token.clone());
+                            let (app, scope) = (app.clone(), scope.clone());
+                            tauri::async_runtime::spawn(async move {
+                                if show_native(app, scope, item, token.clone()).await.is_err() {
+                                    // 不输出任务标题、连接账号或系统错误中的个人信息。
+                                    eprintln!("指派系统通知未送达，请检查系统通知权限；未读提醒已保留");
+                                }
+                                token.cancel();
+                            });
                         }
                     }
                 }
