@@ -39,6 +39,18 @@ describe("任务完成周回顾", () => {
     expect(result.lastWeek.end.toISODate()).toBe("2026-01-05");
   });
 
+  it("显式关闭的任务不进入周回顾或未知完成日期", () => {
+    const now = date("2026-10-16T12:00:00");
+    const result = buildTaskCompletionReview([
+      task("completed", now.toMillis()),
+      { ...task("closed-with-date", now.toMillis()), closedWithoutCompletion: true },
+      { ...task("closed-without-date"), closedWithoutCompletion: true },
+    ], now);
+    expect(ids(result.thisWeek.tasks)).toEqual(["completed"]);
+    expect(result.lastWeek.tasks).toEqual([]);
+    expect(result.unknown).toEqual([]);
+  });
+
   it("以 now 时区分组，同一瞬间不受时间戳原始偏移影响", () => {
     const instant = DateTime.fromISO("2026-10-11T17:00:00Z").toMillis();
     const shanghai = buildTaskCompletionReview([task("one", instant)], date("2026-10-14T12:00:00"));

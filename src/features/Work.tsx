@@ -21,6 +21,7 @@ import {
   CircleDot,
   CircleCheck,
   CirclePause,
+  CircleX,
   ArrowUpRight,
   ExternalLink,
   FolderKanban,
@@ -56,6 +57,11 @@ import { createSchedule, taskScheduleDates, taskScheduleLabel } from "../lib/sch
 import { isTaskExpired } from "../lib/task-expiry";
 import { useExpiryRefresh } from "../lib/use-expiry-refresh";
 import { buildBugStatistics } from "../lib/bug-statistics";
+import { taskPageKey, taskPageSize } from "../lib/task-page";
+import type { TaskPageStatus } from "../lib/task-page";
+import { retryWhileSyncing } from "../lib/sync-retry";
+import { useLoadMoreSentinel, useTaskPage } from "./useTaskPages";
+import type { TaskPageState } from "./useTaskPages";
 import {
   statuses,
   taskStatuses,
@@ -204,6 +210,13 @@ function RequiredMark() {
   return <span className="required-mark" aria-hidden="true">*</span>;
 }
 
+async function refreshTaskSnapshot(refresh: PageProps["refresh"]) {
+  const result = await refresh();
+  // React Query 的 refetch 默认在返回值中报告错误。
+  if (result && typeof result === "object" && "error" in result && result.error)
+    throw result.error;
+}
+
 export function TaskEditor({
   task,
   data,
@@ -224,7 +237,8 @@ export function TaskEditor({
     [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const [mediaBusy, setMediaBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [writeBlocked, setWriteBlocked] = useState(false);
+  const [confirmation, setConfirmation] = useState<"close" | "delete" | null>(null);
   const [projectHelp, setProjectHelp] = useState(false);
   const projectHelpId = useId();
   const selectedProject = data.projects.find(
@@ -269,6 +283,11 @@ export function TaskEditor({
   const [timezone, setTimezone] = useState(task.schedule?.timezone || zone);
   const requiredExecutionDates = Boolean(zentaoSchedule && (creatingExecution || task.schedule || start || end));
   const requiredStart = requiredExecutionDates || Boolean(end);
+  const remoteExecution = task.source === "zentao" && task.remoteType === "execution";
+  const canManageTask = Boolean(task.revision && (task.source === "local" || remoteExecution));
+  const actionName = confirmation === "delete" ? "删除" : "关闭";
+  const showClosed = Boolean(value.closedWithoutCompletion && value.status === "done");
+
   async function openRemoteTask() {
     try {
       await openUrl(zentaoDetailUrl(task, data.connections));
@@ -278,7 +297,7 @@ export function TaskEditor({
   }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (saving.current || saved || mediaBusy) return;
+    if (saving.current || writeBlocked || mediaBusy || confirmation) return;
     saving.current = true;
     setError("");
     setBusy(true);
@@ -293,14 +312,12 @@ export function TaskEditor({
         if (!(await api.taskReminderPermission()))
           throw Error("请在系统设置允许栖点通知后再保存到期提醒");
       }
-      await api.save("task", { ...value, schedule });
-      setSaved(true);
+      await retryWhileSyncing(() => api.save("task", { ...value, schedule }));
+      setWriteBlocked(true);
       try {
-        await refresh();
+        await refreshTaskSnapshot(refresh);
       } catch {
-        setError(
-          "保存已成功，但页面刷新失败。请关闭弹窗后刷新页面核对，不要重复创建。",
-        );
+        setError("保存已成功，但任务列表刷新失败。请刷新任务列表查看结果。");
         return;
       }
       onClose();
@@ -318,6 +335,62 @@ export function TaskEditor({
       saving.current = false;
     }
   }
+
+  async function runTaskAction() {
+    if (!confirmation || saving.current || mediaBusy || writeBlocked) return;
+    saving.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      if (confirmation === "close") {
+        await retryWhileSyncing(() =>
+          api.save("task", {
+            ...task,
+            status: "done",
+            closedWithoutCompletion: true,
+          }),
+        );
+      } else {
+        await retryWhileSyncing(() => api.remove("task", task.id, task.revision));
+      }
+      setWriteBlocked(true);
+      try {
+        await refreshTaskSnapshot(refresh);
+      } catch {
+        setError(`任务已${actionName}，但任务列表刷新失败。请刷新任务列表查看结果。`);
+        return;
+      }
+      onClose();
+      notify(remoteExecution ? `禅道执行已${actionName}` : `任务已${actionName}`);
+    } catch (cause) {
+      setWriteBlocked(true);
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      const verify = remoteExecution
+        ? "请先在禅道核对执行状态，再同步禅道。"
+        : "请刷新任务列表核对结果。";
+      setError(`未能确认任务已${actionName}。${reason} ${verify}`);
+    } finally {
+      setConfirmation(null);
+      setBusy(false);
+      saving.current = false;
+    }
+  }
+
+  async function refreshAfterWrite() {
+    if (saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    try {
+      await refreshTaskSnapshot(refresh);
+      onClose();
+    } catch {
+      notify("任务列表刷新失败，请稍后刷新任务列表。", "statusbar");
+    } finally {
+      setBusy(false);
+      saving.current = false;
+    }
+  }
+
   return (
     <Modal
       title={task.revision ? "任务详情" : "新建任务"}
@@ -325,21 +398,24 @@ export function TaskEditor({
       busy={busy || mediaBusy}
     >
       <form onSubmit={submit} className="form-grid">
-        {task.source === "zentao" ? (
+        {(task.source === "zentao" || showClosed || isTaskExpired(value)) && (
           <div className="task-detail-bar">
+            {showClosed && <span className="tag muted">已关闭</span>}
             {isTaskExpired(value) && <span className="tag expired">已过期</span>}
-            <button type="button" disabled={busy || mediaBusy} onClick={() => void openRemoteTask()}>
-              <ExternalLink size={15} />
-              在禅道打开
-            </button>
+            {task.source === "zentao" && (
+              <button type="button" disabled={busy || mediaBusy} onClick={() => void openRemoteTask()}>
+                <ExternalLink size={15} />
+                在禅道打开
+              </button>
+            )}
           </div>
-        ) : isTaskExpired(value) && <span className="tag expired">已过期</span>}
+        )}
         <label>
           <span>任务名称<RequiredMark /></span>
           <input
             required
             maxLength={160}
-            disabled={busy || saved}
+            disabled={busy || writeBlocked}
             value={value.title}
             onChange={(e) => setValue({ ...value, title: e.target.value })}
           />
@@ -365,7 +441,7 @@ export function TaskEditor({
             aria-label="所属项目"
             aria-required={zentaoSchedule}
             value={value.projectId || ""}
-            disabled={value.source === "zentao" || busy || saved}
+            disabled={busy || writeBlocked}
             onValueChange={(projectId) => {
               setProjectHelp(false);
               const remote =
@@ -390,8 +466,9 @@ export function TaskEditor({
               }
             }}
             options={[
-              { value: "", label: "未关联项目" },
-              ...data.projects.map((p) => ({
+              ...(value.source === "zentao" ? [] : [{ value: "", label: "未关联项目" }]),
+              ...data.projects.filter((p) => value.source !== "zentao" ||
+                (p.source === "zentao" && p.connectionId === value.connectionId)).map((p) => ({
                 value: p.id,
                 label: p.name + (p.source === "zentao" ? " · 禅道项目" : ""),
               })),
@@ -411,13 +488,13 @@ export function TaskEditor({
               aria-label="任务状态"
               required
               value={value.status}
-              disabled={creatingExecution || busy || saved}
+              disabled={creatingExecution || busy || writeBlocked}
               onValueChange={(status) =>
                 setValue({ ...value, status: status as TaskStatus })
               }
-              options={Object.entries(taskStatuses).map(([value, label]) => ({
-                value,
-                label,
+              options={Object.entries(taskStatuses).map(([status, label]) => ({
+                value: status,
+                label: status === "done" && task.closedWithoutCompletion ? "已关闭" : label,
               }))}
             />
           </label>
@@ -426,7 +503,7 @@ export function TaskEditor({
             <GlassSelect
               aria-label="优先级"
               required
-              disabled={busy || saved}
+              disabled={busy || writeBlocked}
               value={value.priority}
               onValueChange={(priority) =>
                 setValue({
@@ -446,7 +523,7 @@ export function TaskEditor({
           <input
             type="checkbox"
             checked={allDay}
-            disabled={zentaoSchedule || busy || saved}
+            disabled={zentaoSchedule || busy || writeBlocked}
             onChange={(e) => {
               setAllDay(e.target.checked);
               setStart("");
@@ -461,7 +538,7 @@ export function TaskEditor({
             <input
               type={allDay ? "date" : "datetime-local"}
               required={requiredStart}
-              disabled={busy || saved}
+              disabled={busy || writeBlocked}
               value={start}
               onChange={(e) => setStart(e.target.value)}
             />
@@ -471,7 +548,7 @@ export function TaskEditor({
             <input
               type={allDay ? "date" : "datetime-local"}
               required={requiredExecutionDates}
-              disabled={busy || saved}
+              disabled={busy || writeBlocked}
               min={allDay && start ? start : undefined}
               value={end}
               onChange={(e) => setEnd(e.target.value)}
@@ -484,7 +561,7 @@ export function TaskEditor({
             <input
               required
               value={timezone}
-              disabled={busy || saved}
+              disabled={busy || writeBlocked}
               onChange={(e) => setTimezone(e.target.value)}
             />
           </label>
@@ -494,7 +571,7 @@ export function TaskEditor({
             type="checkbox"
             aria-label="到期提醒"
             checked={value.reminder?.enabled ?? false}
-            disabled={busy || saved || (!end && !value.reminder?.enabled)}
+            disabled={busy || writeBlocked || (!end && !value.reminder?.enabled)}
             onChange={(e) => setValue({
               ...value,
               reminder: {
@@ -511,7 +588,7 @@ export function TaskEditor({
             <GlassSelect
               aria-label="提醒时间"
               value={String(value.reminder.advanceMinutes)}
-              disabled={busy || saved}
+              disabled={busy || writeBlocked}
               onValueChange={(advanceMinutes) => setValue({
                 ...value,
                 reminder: { enabled: true, advanceMinutes: Number(advanceMinutes) },
@@ -534,14 +611,14 @@ export function TaskEditor({
           <div className="notice task-remote-notice">
             <p>禅道 {value.remoteType} #{value.remoteId} · {value.remoteStatus}</p>
             {value.remoteType === "execution" && Boolean(value.revision) &&
-              <TaskAssignmentDetails task={value} disabled={busy || saved} />}
-            <p>保存名称、状态、排期及备注时会同步更新禅道执行；所属项目保持一致。禅道排期精确到日期，修改排期需同时填写开始和结束日期。</p>
+              <TaskAssignmentDetails task={value} disabled={busy || writeBlocked} />}
+            <p>保存名称、所属项目、状态、排期及备注时会同步更新禅道执行。禅道排期精确到日期，修改排期需同时填写开始和结束日期。</p>
           </div>
         )}
         <div className="task-notes-field">
           <span>备注</span>
           <TaskRichTextEditor key={value.id} task={value} value={value.notes || ""}
-            disabled={busy || saved} remoteDraft={creatingExecution}
+            disabled={busy || writeBlocked} remoteDraft={creatingExecution}
             onChange={(notes) => setValue(previous => ({ ...previous, notes }))}
             onBusyChange={setMediaBusy} />
         </div>
@@ -550,45 +627,78 @@ export function TaskEditor({
             {error}
           </p>
         )}
-        <footer>
-          {task.revision && task.source === "local" && (
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={async () => {
-                if (!confirm("删除这个任务？")) return;
-                setBusy(true);
-                try {
-                  await api.remove("task", task.id, task.revision);
-                  await refresh();
-                  onClose();
-                  notify("任务已删除");
-                } catch (e) {
-                  setError((e as Error).message);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              <Trash2 className="danger" size={15} />
-              删除任务
-            </button>
+        <footer className="task-detail-footer">
+          {canManageTask && (
+            <div className="task-detail-actions">
+              {task.status !== "done" && (
+                <button
+                  type="button"
+                  disabled={busy || mediaBusy || writeBlocked}
+                  onClick={() => setConfirmation("close")}
+                >
+                  <CircleX size={15} />
+                  关闭任务
+                </button>
+              )}
+              <button
+                type="button"
+                className="danger"
+                disabled={busy || mediaBusy || writeBlocked}
+                onClick={() => setConfirmation("delete")}
+              >
+                <Trash2 size={15} />
+                删除任务
+              </button>
+            </div>
           )}
           <button type="button" onClick={onClose} disabled={busy || mediaBusy}>
-            {saved ? "关闭" : "取消"}
+            {writeBlocked ? "关闭" : "取消"}
           </button>
-          <button className="primary" disabled={busy || saved || mediaBusy}>
-            {saved
-              ? "已保存"
-              : busy
+          {writeBlocked ? (
+            <button type="button" disabled={busy} onClick={() => void refreshAfterWrite()}>
+              {busy ? "刷新中…" : "刷新任务列表"}
+            </button>
+          ) : (
+            <button className="primary" disabled={busy || mediaBusy}>
+              {busy
                 ? "保存中…"
                 : creatingExecution
                   ? "创建禅道执行"
                   : "保存"}
-          </button>
+            </button>
+          )}
         </footer>
       </form>
+      {confirmation && (
+        <Modal
+          title={`${actionName}任务`}
+          className="task-action-confirmation"
+          busy={busy}
+          onClose={() => setConfirmation(null)}
+        >
+          <p>
+            {confirmation === "delete"
+              ? remoteExecution
+                ? `将删除禅道执行 #${task.remoteId}“${task.title}”及栖点中的对应任务。执行下的工作项及团队成员的访问可能受影响，栖点无法撤销此操作。`
+                : `将删除本地任务“${task.title}”。此操作无法撤销。`
+              : remoteExecution
+                ? `将关闭禅道执行 #${task.remoteId}“${task.title}”。栖点会将任务移入“已关闭”，完成统计将排除此任务。`
+                : `将任务“${task.title}”移入“已关闭”，完成统计将排除此任务。`}
+          </p>
+          <p className="muted">当前未保存的编辑会丢弃。</p>
+          <div className="modal-actions">
+            <button type="button" disabled={busy} onClick={() => setConfirmation(null)}>取消</button>
+            <button
+              type="button"
+              className={confirmation === "delete" ? "danger" : "primary"}
+              disabled={busy}
+              onClick={() => void runTaskAction()}
+            >
+              {busy ? `正在${actionName}…` : `确认${actionName}`}
+            </button>
+          </div>
+        </Modal>
+      )}
     </Modal>
   );
 }
@@ -615,6 +725,9 @@ function Card({
       ref={setNodeRef}
       className={`task-card${task.status === "done" ? " task-is-done" : ""}`}
       style={{ opacity: isDragging ? 0.3 : undefined }}
+      onClick={(event) => {
+        if (!disabled && !(event.target as Element).closest("button")) onOpen();
+      }}
     >
       <div className="card-meta">
         <span className={task.source === "zentao" ? "source-remote" : ""}>
@@ -644,7 +757,7 @@ function Card({
           </button>
         </div>
       </div>
-      <button className="task-title" onClick={onOpen}>
+      <button className="task-title" disabled={disabled} onClick={onOpen}>
         {task.title}
       </button>
       <p>{taskNotesText(task.notes || "")}</p>
@@ -700,6 +813,26 @@ function Column({
     </section>
   );
 }
+function LoadMoreSentinel({ state }: { state: TaskPageState }) {
+  const ref = useLoadMoreSentinel(
+    state.loadMore,
+    state.hasMore && !state.loadingMore,
+  );
+  if (state.loading)
+    return <div className="board-load-more">加载中…</div>;
+  if (state.error)
+    return (
+      <button className="board-load-more" title={state.error} onClick={state.retry}>
+        加载失败，点击重试
+      </button>
+    );
+  if (!state.hasMore) return null;
+  return (
+    <div ref={ref} className="board-load-more" aria-live="polite">
+      {state.loadingMore ? "加载中…" : "滚动加载更多"}
+    </div>
+  );
+}
 export default function Work({
   data,
   refresh,
@@ -748,6 +881,9 @@ export default function Work({
     [project, setProject] = useState(params.get("project") || "all"),
     [status, setStatus] = useState("all"),
     [editing, setEditing] = useState<Task | null>(null);
+  function openTask(task: Task) {
+    if (!moveLock.current && !syncLock.current) setEditing(task);
+  }
   function selectTaskView(next: TaskView) {
     setView(next);
     try {
@@ -777,10 +913,10 @@ export default function Work({
   const openedNotificationId = useRef<string | null>(null);
   useEffect(() => {
     if (!requestedTaskId) { openedNotificationId.current = null; return; }
-    if (openedNotificationId.current === notificationTarget) return;
+    if (openedNotificationId.current === notificationTarget || moving || syncing || editing) return;
     const task = data.tasks.find(value => value.id === requestedTaskId);
     if (task) { openedNotificationId.current = notificationTarget; setEditing(task); }
-  }, [requestedTaskId, notificationTarget, data.tasks]);
+  }, [requestedTaskId, notificationTarget, data.tasks, moving, syncing, editing]);
   useEffect(() => {
     if (!editing?.id) { readNotificationTarget.current = ""; return; }
     if (!native || !workspaceId || !notificationGeneration || editing.source !== "zentao") return;
@@ -792,25 +928,119 @@ export default function Work({
       .catch(error => notify(`无法清除任务未读提醒：${error instanceof Error ? error.message : String(error)}`));
   }, [workspaceId, editing?.id, notificationClient, notificationGeneration]);
 
+  async function refreshTaskData() {
+    const result = await refresh();
+    if (result && typeof result === "object" && "error" in result && result.error)
+      throw result.error;
+    await notificationClient?.invalidateQueries({
+      queryKey: taskPageKey(workspaceId),
+    });
+  }
+
+  const activeTasks = data.tasks.filter((task) => !task.closedWithoutCompletion);
+  const closedFilter = page === "tasks" && (view === "board" || view === "list") && status === "closed";
   const list = data.tasks
     .filter(
       (t) =>
         (project === "all" || t.projectId === project) &&
-        (view === "review" || view === "calendar" || status === "all" || t.status === status) &&
+        (closedFilter ? t.closedWithoutCompletion :
+          view === "review" || status === "all" ||
+          (!t.closedWithoutCompletion && t.status === status)) &&
         `${t.title} ${t.notes}`.toLowerCase().includes(search.toLowerCase()),
     )
     .sort(
       (a, b) =>
         a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
+  const taskProjectId = project === "all" ? null : project;
+  const boardVisible = page === "tasks" && view === "board" && !closedFilter;
+  const columnEnabled = (column: TaskStatus) =>
+    boardVisible && (status === "all" || status === column);
+  const columnQuery = (column: TaskStatus) => ({
+    status: column,
+    projectId: taskProjectId,
+    search,
+    limit: taskPageSize,
+  });
+  const todoPage = useTaskPage({
+    workspaceId,
+    query: columnQuery("todo"),
+    fallbackTasks: data.tasks,
+    enabled: columnEnabled("todo"),
+  });
+  const doingPage = useTaskPage({
+    workspaceId,
+    query: columnQuery("doing"),
+    fallbackTasks: data.tasks,
+    enabled: columnEnabled("doing"),
+  });
+  const suspendedPage = useTaskPage({
+    workspaceId,
+    query: columnQuery("suspended"),
+    fallbackTasks: data.tasks,
+    enabled: columnEnabled("suspended"),
+  });
+  const donePage = useTaskPage({
+    workspaceId,
+    query: columnQuery("done"),
+    fallbackTasks: data.tasks,
+    enabled: columnEnabled("done"),
+  });
+  const closedPage = useTaskPage({
+    workspaceId,
+    query: { status: "closed", projectId: taskProjectId, search, limit: taskPageSize },
+    fallbackTasks: data.tasks,
+    enabled: boardVisible && status === "all",
+  });
+  const listStatus: TaskPageStatus = closedFilter
+    ? "closed"
+    : status === "all"
+      ? "all"
+      : (status as TaskStatus);
+  const listPage = useTaskPage({
+    workspaceId,
+    query: {
+      status: listStatus,
+      projectId: taskProjectId,
+      search,
+      limit: taskPageSize,
+    },
+    fallbackTasks: data.tasks,
+    enabled: page === "tasks" && (view === "list" || closedFilter),
+  });
+  const columnTasks: Record<TaskStatus, Task[]> = {
+    todo: todoPage.tasks,
+    doing: doingPage.tasks,
+    suspended: suspendedPage.tasks,
+    done: donePage.tasks,
+  };
+  const columnPages: Record<TaskStatus, TaskPageState> = {
+    todo: todoPage,
+    doing: doingPage,
+    suspended: suspendedPage,
+    done: donePage,
+  };
+  const loadedTasksById = new Map<string, Task>();
+  for (const tasks of Object.values(columnTasks))
+    for (const task of tasks) loadedTasksById.set(task.id, task);
+  const boardCounts =
+    todoPage.counts ??
+    doingPage.counts ??
+    suspendedPage.counts ??
+    donePage.counts ??
+    closedPage.counts ??
+    listPage.counts;
+  const closedTotal =
+    boardVisible && status === "all" ? closedPage.counts?.closed ?? 0 : 0;
   const calendarTasks = data.tasks.filter((t) =>
+    (!t.closedWithoutCompletion || t.schedule) &&
     `${t.title} ${t.notes}`.toLowerCase().includes(search.toLowerCase()),
   );
   const completionReview = view === "review" ? buildTaskCompletionReview(list) : null;
   const today = DateTime.local().toISODate();
   const todayTasks = list.filter(
     (t) =>
-      t.schedule &&
+      !t.closedWithoutCompletion && t.schedule &&
       (t.schedule.kind === "all_day"
         ? t.schedule.start <= today! &&
           (t.schedule.end ||
@@ -833,10 +1063,7 @@ export default function Work({
       });
       setUndo(null);
       try {
-        const refreshed = await refresh();
-        // React Query 的 refetch 可能返回错误结果而不是抛出异常。
-        if (refreshed && typeof refreshed === "object" && "error" in refreshed && refreshed.error)
-          throw refreshed.error;
+        await refreshTaskData();
       } catch {
         setSyncError("禅道同步已完成，但任务列表刷新失败，请刷新页面核对结果。");
         return;
@@ -851,37 +1078,34 @@ export default function Work({
   }
   async function move(event: DragEndEvent) {
     setDragging(null);
-    const t = data.tasks.find((task) => task.id === event.active.id);
+    const t = loadedTasksById.get(String(event.active.id));
     const placement = event.over?.data.current?.placement as
       { status: TaskStatus; beforeId: string | null } | undefined;
-    if (syncLock.current || moveLock.current || !t || !placement || placement.beforeId === t.id)
+    if (syncLock.current || moveLock.current || editing || !t || t.closedWithoutCompletion || !placement || placement.beforeId === t.id)
       return;
-    const original = data.tasks
-      .filter((task) => task.status === t.status)
-      .sort(
-        (a, b) =>
-          a.sortOrder - b.sortOrder || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-      );
-    const beforeId =
-      original[original.findIndex((task) => task.id === t.id) + 1]?.id ?? null;
+    const original = columnTasks[t.status];
+    const index = original.findIndex((task) => task.id === t.id);
+    const beforeId = index < 0 ? null : original[index + 1]?.id ?? null;
     if (placement.status === t.status && placement.beforeId === beforeId)
       return;
     moveLock.current = true;
     setMoving(true);
     setMoveError("");
     try {
-      const saved = await api.save("task", {
-        ...t,
-        status: placement.status,
-        boardBeforeId: placement.beforeId,
-      });
+      const saved = await retryWhileSyncing(() =>
+        api.save("task", {
+          ...t,
+          status: placement.status,
+          boardBeforeId: placement.beforeId,
+        }),
+      );
       setUndo({
         before: { ...saved, status: t.status },
         beforeId,
         revision: saved.revision!,
       });
       try {
-        await refresh();
+        await refreshTaskData();
       } catch {
         setMoveError("任务已保存，但页面刷新失败。请刷新核对，不要重复拖动。");
         return;
@@ -921,10 +1145,11 @@ export default function Work({
           {items.map((t) => (
             <tr
               key={t.id}
-              className={t.status === "done" ? "task-is-done" : undefined}
+              className={t.status === "done" && !t.closedWithoutCompletion ? "task-is-done" : undefined}
+              onClick={() => openTask(t)}
             >
               <td>
-                <button className="text-link" onClick={() => setEditing(t)}>
+                <button className="text-link" disabled={moving || syncing}>
                   {t.title}
                 </button>
                 <small>
@@ -938,7 +1163,9 @@ export default function Work({
                   "未关联"}
               </td>
               <td>
-                <span className={"tag " + t.status}>{taskStatuses[t.status]}</span>
+                <span className={`tag ${t.closedWithoutCompletion ? "muted" : t.status}`}>
+                  {t.closedWithoutCompletion ? "已关闭" : taskStatuses[t.status]}
+                </span>
                 {isTaskExpired(t) && (
                   <span className="tag expired">已过期</span>
                 )}
@@ -951,11 +1178,13 @@ export default function Work({
       {!items.length && (
         <div className="empty">
           <CircleDashed />
-          <p>暂无任务</p>
-          <button onClick={() => setEditing(blankTask())}>
-            <Plus size={15} />
-            新建任务
-          </button>
+          <p>{closedFilter ? "暂无已关闭任务" : "暂无任务"}</p>
+          {!closedFilter && (
+            <button disabled={moving || syncing} onClick={() => openTask(blankTask())}>
+              <Plus size={15} />
+              新建任务
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -982,7 +1211,7 @@ export default function Work({
                     {taskStatuses[s]}
                   </span>
                   <strong>
-                    {data.tasks.filter((t) => t.status === s).length}
+                    {activeTasks.filter((t) => t.status === s).length}
                   </strong>
                 </button>
               );
@@ -1126,6 +1355,7 @@ export default function Work({
                   value,
                   label,
                 })),
+                { value: "closed", label: "已关闭" },
               ]}
             />}
             <span className="muted" aria-live="polite">
@@ -1136,22 +1366,26 @@ export default function Work({
             {view !== "review" && view !== "calendar" && <button
               title="撤销上次拖动"
               className="icon-button"
-              disabled={!undo || moving || syncing}
+              disabled={!undo || moving || syncing || !!editing}
               onClick={async () => {
-                if (!undo) return;
+                if (!undo || moveLock.current || syncLock.current || editing) return;
+                moveLock.current = true;
                 setMoving(true);
                 try {
-                  await api.save("task", {
-                    ...undo.before,
-                    revision: undo.revision,
-                    boardBeforeId: undo.beforeId,
-                  });
+                  await retryWhileSyncing(() =>
+                    api.save("task", {
+                      ...undo.before,
+                      revision: undo.revision,
+                      boardBeforeId: undo.beforeId,
+                    }),
+                  );
                   setUndo(null);
-                  await refresh();
+                  await refreshTaskData();
                   notify("已撤销拖动");
                 } catch (e) {
                   notify((e as Error).message);
                 } finally {
+                  moveLock.current = false;
                   setMoving(false);
                 }
               }}
@@ -1167,7 +1401,7 @@ export default function Work({
                 <RefreshCw size={16} />
                 {syncing ? "正在同步…" : "同步禅道"}
               </button>
-              <button className="primary" onClick={() => setEditing(blankTask())}>
+              <button className="primary" disabled={moving || syncing} onClick={() => openTask(blankTask())}>
                 <Plus size={16} />
                 新建任务
               </button>
@@ -1189,29 +1423,39 @@ export default function Work({
           {view === "calendar" ? (
             <CalendarView
               tasks={calendarTasks}
-              onEdit={setEditing}
-              onCreate={(schedule) => setEditing({ ...blankTask(), schedule })}
+              onEdit={openTask}
+              onCreate={(schedule) => openTask({ ...blankTask(), schedule })}
               onChange={async (task, schedule) => {
-                await api.save("task", { ...task, schedule });
-                await refresh();
+                if (moveLock.current || syncLock.current || editing)
+                  throw Error("请等待当前任务操作完成。");
+                moveLock.current = true;
+                setMoving(true);
+                try {
+                  await retryWhileSyncing(() => api.save("task", { ...task, schedule }));
+                  await refresh();
+                } finally {
+                  moveLock.current = false;
+                  setMoving(false);
+                }
               }}
             />
           ) : completionReview ? (
             <TaskCompletionReview
               review={completionReview}
               projects={data.projects}
-              onOpen={setEditing}
+              onOpen={openTask}
               onRemote={(task) => void openRemote(task)}
             />
-          ) : view === "list" ? (
-            taskRows(list)
+          ) : view === "list" || closedFilter ? (
+            <>
+              {taskRows(listPage.tasks)}
+              <LoadMoreSentinel state={listPage} />
+            </>
           ) : (
             <DndContext
               onDragEnd={move}
               onDragStart={({ active }) =>
-                setDragging(
-                  data.tasks.find((task) => task.id === active.id) ?? null,
-                )
+                setDragging(loadedTasksById.get(String(active.id)) ?? null)
               }
               onDragCancel={() => setDragging(null)}
               sensors={sensors}
@@ -1222,11 +1466,14 @@ export default function Work({
                   <Column
                     key={s}
                     status={s}
-                    count={list.filter((t) => t.status === s).length}
+                    count={
+                      status === "all" || status === s
+                        ? boardCounts?.[s] ?? columnTasks[s].length
+                        : 0
+                    }
                   >
-                    {list
-                      .filter((t) => t.status === s)
-                      .map((t) => (
+                    {columnEnabled(s) &&
+                      columnTasks[s].map((t) => (
                         <Fragment key={t.id}>
                           <BoardSlot
                             status={s}
@@ -1240,7 +1487,7 @@ export default function Work({
                               data.projects.find((p) => p.id === t.projectId)
                                 ?.name
                             }
-                            onOpen={() => setEditing(t)}
+                            onOpen={() => openTask(t)}
                             onRemote={
                               t.source === "zentao"
                                 ? () => void openRemote(t)
@@ -1254,9 +1501,13 @@ export default function Work({
                       beforeId={null}
                       active={!!dragging && !moving && !syncing}
                     />
+                    {columnEnabled(s) && (
+                      <LoadMoreSentinel state={columnPages[s]} />
+                    )}
                     <button
                       className="add-task"
-                      onClick={() => setEditing({ ...blankTask(), status: s })}
+                      disabled={moving || syncing}
+                      onClick={() => openTask({ ...blankTask(), status: s })}
                     >
                       <Plus size={14} />
                       添加任务
@@ -1264,6 +1515,13 @@ export default function Work({
                   </Column>
                 ))}
               </div>
+              {closedTotal > 0 && (
+                <details className="task-board-closed">
+                  <summary>已关闭（{closedTotal}）</summary>
+                  {taskRows(closedPage.tasks)}
+                  <LoadMoreSentinel state={closedPage} />
+                </details>
+              )}
               <DragOverlay dropAnimation={null}>
                 {dragging && (
                   <article className="task-card drag-preview">
@@ -1280,7 +1538,7 @@ export default function Work({
         <TaskEditor
           task={editing}
           data={data}
-          refresh={refresh}
+          refresh={refreshTaskData}
           notify={notify}
           onClose={() => setEditing(null)}
         />
@@ -1299,10 +1557,14 @@ export function Projects({
     [error, setError] = useState(""),
     [projectFilter, setProjectFilter] = useState(""),
     [task, setTask] = useState<Task | null>(null);
+  const syncLock = useRef(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState("");
+  const connection = data.connections.find((c) => c.enabled) || data.connections[0];
   const taskCounts = new Map<string, Record<TaskStatus, number>>();
   const bugGroups = buildBugProjectIndex(data.projects, data.bugs);
   for (const item of data.tasks) {
-    if (!item.projectId) continue;
+    if (!item.projectId || item.closedWithoutCompletion) continue;
     const counts = taskCounts.get(item.projectId) || {
       todo: 0,
       doing: 0,
@@ -1344,6 +1606,29 @@ export function Projects({
         searchable.includes(term.trim().toLocaleLowerCase()),
       );
     });
+  async function syncZentaoProjects() {
+    if (syncLock.current || !connection?.enabled) return;
+    syncLock.current = true;
+    setSyncing(true);
+    setSyncError("");
+    try {
+      const result = await command<string>("zentao_sync", {
+        connectionId: connection.id,
+      });
+      try {
+        await refreshTaskSnapshot(refresh);
+      } catch {
+        setSyncError("禅道同步已完成，但项目列表刷新失败，请刷新页面核对结果。");
+        return;
+      }
+      notify(result || "禅道项目同步完成", "statusbar");
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : String(e));
+    } finally {
+      syncLock.current = false;
+      setSyncing(false);
+    }
+  }
   async function save(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -1370,24 +1655,50 @@ export function Projects({
             />
           </span>
         </label>
-        <button
-          className="primary"
-          onClick={() => {
-            setError("");
-            setEdit({
-              id: crypto.randomUUID(),
-              name: "",
-              description: "",
-              source: "local",
-              status: "todo",
-              owner: "",
-            });
-          }}
-        >
-          <Plus size={16} />
-          新增项目
-        </button>
+        <div className="projects-toolbar-actions">
+          <button
+            type="button"
+            disabled={syncing || !connection?.enabled}
+            title={!connection?.enabled ? "请先在设置中配置并启用禅道连接" : "同步禅道项目与执行并清理已删除项目"}
+            onClick={() => void syncZentaoProjects()}
+          >
+            <RefreshCw size={16} />
+            {syncing ? "正在同步…" : "同步禅道项目"}
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={syncing}
+            onClick={() => {
+              setError("");
+              setEdit({
+                id: crypto.randomUUID(),
+                name: "",
+                description: "",
+                source: "local",
+                status: "todo",
+                owner: "",
+              });
+            }}
+          >
+            <Plus size={16} />
+            新增项目
+          </button>
+        </div>
       </div>
+      {syncError && (
+        <div className="notice" role="alert">
+          <p className="error">{syncError}</p>
+          {syncError.includes("HTTP 401") && (
+            <button onClick={() => navigate("/settings?tab=zentao")}>
+              重新登录禅道
+            </button>
+          )}
+          <button className="text-link" onClick={() => setSyncError("")}>
+            关闭提示
+          </button>
+        </div>
+      )}
       <div className="projects-table-wrap">
         {!!projects.length && (
           <table className="projects-table">

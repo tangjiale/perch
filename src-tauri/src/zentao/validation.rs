@@ -87,7 +87,7 @@ pub(super) fn response_validation(value: &Value) -> Option<String> {
 }
 pub(super) async fn body(response: reqwest::Response, operation: &str) -> Result<Value, String> {
     let status = response.status().as_u16();
-    let writing = matches!(operation, "创建" | "修改");
+    let writing = matches!(operation, "创建" | "修改" | "删除");
     let guidance = if writing {
         "请先同步核对结果，勿直接重复提交。"
     } else {

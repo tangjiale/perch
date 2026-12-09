@@ -328,6 +328,14 @@ html[data-theme="dark"] .wb-holiday-mark.is-work { color: #ffb367; }
   color: #747b85;
   border-color: #adb3bb;
 }
+.wb-calendar .fc .wb-calendar-event-closed {
+  background: var(--lg-card-bg);
+  color: var(--muted);
+  border-color: var(--lg-border-strong);
+}
+.wb-calendar .fc .wb-calendar-event-closed .fc-list-event-dot {
+  border-color: var(--muted);
+}
 .wb-calendar .fc .fc-event-main {
   color: inherit;
 }

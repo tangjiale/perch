@@ -50,6 +50,14 @@ fn workspace_snapshot(state: State<AppState>) -> Result<Value, String> {
     state.store.lock().map_err(|e| e.to_string())?.workspace_snapshot()
 }
 #[tauri::command]
+fn task_page(state: State<AppState>, query: Value) -> Result<Value, String> {
+    state
+        .store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .task_page(query)
+}
+#[tauri::command]
 fn storage_info(state: State<AppState>) -> Result<Value, String> {
     Ok(state.store.lock().map_err(|e| e.to_string())?.info())
 }
@@ -101,12 +109,12 @@ async fn save_task(state: State<'_, AppState>, value: Value) -> Result<Value, St
     zentao::save_task(state, value).await
 }
 #[tauri::command]
-fn delete_task(state: State<AppState>, id: String, revision: Option<i64>) -> Result<(), String> {
-    state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .delete("task", &id, revision)
+async fn delete_task(
+    state: State<'_, AppState>,
+    id: String,
+    revision: Option<i64>,
+) -> Result<(), String> {
+    zentao::delete_task(&state, &id, revision).await
 }
 #[tauri::command]
 async fn data_backup(app: tauri::AppHandle, destination: String) -> Result<(), String> {
@@ -188,6 +196,7 @@ async fn data_restore(
 pub fn run() {
     tauri::Builder::default()
         .manage(natapp::NatappManager::default())
+        .manage(app_credentials::EmbeddedManager::default())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("desktop-interaction")
                 // 在文档加载前覆盖所有 frame，不放宽邮件 iframe 的沙箱限制。
@@ -233,12 +242,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(tray::on_window_event)
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             assignment_notifications::assignment_notification_list,
             assignment_notifications::assignment_notification_read,
             assignment_notifications::assignment_notification_read_entity,
             exchange_rates::get_exchange_rates,
             workspace_snapshot,
+            task_page,
             backup::backup_state,
             backup::backup_save,
             backup::backup_test,
@@ -284,6 +295,8 @@ pub fn run() {
             app_credentials::get_app_credentials,
             app_credentials::save_app_details,
             app_credentials::open_embedded_app,
+            app_credentials::embedded_tabs_state,
+            app_credentials::embedded_tab_action,
             mcp::mcp_list,
             mcp::mcp_save,
             mcp::mcp_delete,
@@ -411,7 +424,23 @@ pub fn run() {
             knowledge::knowledge_retry,
             knowledge::knowledge_export,
             knowledge::knowledge_index
-        ])
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                let webview = invoke.message.webview_ref();
+                let label = webview.label();
+                let window = webview.window();
+                let window_label = window.label();
+                let command = invoke.message.command();
+                let registered = if window_label.starts_with("embedded-app-") {
+                    app_credentials::is_embedded_shell(window.app_handle(), window_label)
+                } else { false };
+                if !app_credentials::allow_embedded_invoke(window_label, label, command, registered) {
+                    invoke.resolver.reject("此窗口无权执行该操作。");
+                    return true;
+                }
+                handler(invoke)
+            }
+        })
         .build(tauri::generate_context!())
         .expect("无法启动栖点")
         .run(|app, event| {

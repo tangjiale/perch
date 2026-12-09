@@ -240,6 +240,19 @@ fn finish_encryption_cleanup(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 fn decode_entity(workspace: &str, table: &str, id: &str, raw: &str) -> Result<Value, String> {
     if table == "connections" {
         crate::credential_vault::decrypt_json(workspace, &format!("connections:{id}"), raw)
@@ -656,6 +669,17 @@ impl Store {
                 return Err("输入数据已修改或删除，请重新执行操作".into());
             }
         }
+        let keep_projects: Option<std::collections::HashSet<String>> = connection.map(|connection| {
+            changes
+                .iter()
+                .filter(|(kind, value)| {
+                    *kind == "project"
+                        && text(value, "source") == "zentao"
+                        && text(value, "connectionId") == connection
+                })
+                .map(|(_, value)| text(value, "id").to_owned())
+                .collect()
+        });
         if let Some(connection) = connection {
             let account = changes
                 .iter()
@@ -707,6 +731,38 @@ impl Store {
                 SaveMode::ordinary(trusted_remote)
             };
             output.push(Self::write_entity(&tx, &self.workspace_id, table, value, mode)?);
+        }
+        if let (Some(connection), Some(keep_projects)) = (connection, keep_projects.as_ref()) {
+            let project_ids = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT id FROM projects WHERE source='zentao' AND json_extract(data,'$.connectionId')=?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = statement
+                    .query_map([connection], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            for id in project_ids
+                .into_iter()
+                .filter(|id| !keep_projects.contains(id.as_str()))
+            {
+                // 若有自建本地任务曾关联该已删除的禅道项目，先解除项目引用以保留本地任务。
+                tx.execute(
+                    "UPDATE tasks SET project_id=NULL, revision=revision+1, data=json_set(json_remove(data,'$.projectId'),'$.revision',revision+1) WHERE project_id=?1 AND source='local'",
+                    [&id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM projects WHERE id=?1", [&id])
+                    .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM entity_history WHERE entity_type='projects' AND entity_id=?1",
+                    [&id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(output)
@@ -1341,6 +1397,142 @@ impl Store {
         Ok(output)
     }
 
+    /// 看板与列表按游标分页读取任务，并返回当前筛选下的各状态总数。
+    pub fn task_page(&self, query: Value) -> Result<Value, String> {
+        let status = query
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        // 状态值拼入固定 SQL 片段；先做白名单校验，避免注入。
+        let status_sql = match status {
+            "all" => "",
+            "active" => " AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=0",
+            "closed" => {
+                " AND status='done' AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=1"
+            }
+            "todo" => {
+                " AND status='todo' AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=0"
+            }
+            "doing" => {
+                " AND status='doing' AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=0"
+            }
+            "suspended" => {
+                " AND status='suspended' AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=0"
+            }
+            "done" => {
+                " AND status='done' AND COALESCE(json_extract(data,'$.closedWithoutCompletion'),0)=0"
+            }
+            _ => return Err("无效的任务状态".into()),
+        };
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 100) as usize;
+        let project = query
+            .get("projectId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let search = query
+            .get("search")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let mut filter_sql = String::new();
+        let mut filter_params: Vec<rusqlite::types::Value> = vec![];
+        if !project.is_empty() {
+            filter_sql.push_str(" AND project_id=?");
+            filter_params.push(rusqlite::types::Value::Text(project.to_string()));
+        }
+        if !search.is_empty() {
+            filter_sql.push_str(
+                " AND (title LIKE ? ESCAPE '\\' OR COALESCE(json_extract(data,'$.notes'),'') LIKE ? ESCAPE '\\')",
+            );
+            let pattern = like_pattern(search);
+            filter_params.push(rusqlite::types::Value::Text(pattern.clone()));
+            filter_params.push(rusqlite::types::Value::Text(pattern));
+        }
+
+        let mut cursor_sql = String::new();
+        let mut page_params: Vec<rusqlite::types::Value> = vec![];
+        if let Some(cursor) = query.get("cursor").filter(|value| !value.is_null()) {
+            let sort_order = cursor
+                .get("sortOrder")
+                .and_then(Value::as_f64)
+                .ok_or("无效的分页游标")?;
+            let id = cursor
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or("无效的分页游标")?;
+            cursor_sql.push_str(" AND (COALESCE(json_extract(data,'$.sortOrder'),0), id) > (?, ?)");
+            page_params.push(rusqlite::types::Value::Real(sort_order));
+            page_params.push(rusqlite::types::Value::Text(id.to_string()));
+        }
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let page_sql = format!(
+            "SELECT id,data FROM tasks WHERE 1=1{filter_sql}{status_sql}{cursor_sql} \
+             ORDER BY COALESCE(json_extract(data,'$.sortOrder'),0), id LIMIT ?"
+        );
+        let mut page_bind = filter_params.clone();
+        page_bind.extend(page_params);
+        page_bind.push(rusqlite::types::Value::Integer(limit as i64 + 1));
+        let mut stmt = conn.prepare(&page_sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(page_bind), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut tasks = vec![];
+        for row in rows {
+            let (id, raw) = row.map_err(|e| e.to_string())?;
+            tasks.push(decode_entity(&self.workspace_id, "tasks", &id, &raw)?);
+        }
+        let has_more = tasks.len() > limit;
+        tasks.truncate(limit);
+        let next_cursor = if has_more {
+            tasks.last().map(|task| {
+                json!({
+                    "sortOrder": task["sortOrder"].as_f64().unwrap_or(0.0),
+                    "id": text(task, "id"),
+                })
+            })
+        } else {
+            None
+        };
+
+        let counts_sql = format!(
+            "SELECT status, COALESCE(json_extract(data,'$.closedWithoutCompletion'),0), COUNT(*) \
+             FROM tasks WHERE 1=1{filter_sql} GROUP BY 1,2"
+        );
+        let mut counts = json!({"todo":0,"doing":0,"suspended":0,"done":0,"closed":0});
+        let mut stmt = conn.prepare(&counts_sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(filter_params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (status, closed, count) = row.map_err(|e| e.to_string())?;
+            let key = if closed != 0 {
+                "closed"
+            } else {
+                status.as_str()
+            };
+            if let Some(current) = counts.get(key).and_then(Value::as_i64) {
+                counts[key] = json!(current + count);
+            }
+        }
+        Ok(json!({"tasks": tasks, "counts": counts, "nextCursor": next_cursor}))
+    }
+
     /// 明确切换远端身份时，连接与指派基线在同一事务中更新。
     pub fn save_connection_with_assignment_reset(&self, value: Value) -> Result<Value, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1552,7 +1744,18 @@ impl Store {
             if optional(&value, "timezone").is_none() {
                 value["timezone"] = json!("Asia/Shanghai");
             }
-            value["completedAt"] = if text(&value, "status") == "done" {
+            let done = value["status"] == "done";
+            let closed = done && value["closedWithoutCompletion"] == true;
+            if !closed {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("closedWithoutCompletion");
+            }
+            if closed {
+                value.as_object_mut().unwrap().remove("completedAtSource");
+            }
+            value["completedAt"] = if done && !closed {
                 value
                     .get("completedAt")
                     .filter(|v| v.is_i64())
@@ -2349,6 +2552,113 @@ mod tests {
     }
 
     #[test]
+    fn task_page_paginates_with_cursor_counts_and_filters() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_at(root.path().to_path_buf()).unwrap();
+        for (id, title, status, sort_order, closed) in [
+            ("a", "甲任务", "todo", 10, false),
+            ("b", "乙任务", "todo", 20, false),
+            ("c", "丙任务", "todo", 30, false),
+            ("d", "丁任务", "done", 40, false),
+            ("e", "戊任务", "done", 50, true),
+        ] {
+            let mut value = json!({
+                "id": id,
+                "title": title,
+                "notes": "",
+                "status": status,
+                "source": "local",
+                "sortOrder": sort_order,
+            });
+            if closed {
+                value["closedWithoutCompletion"] = json!(true);
+            }
+            store.save("task", value).unwrap();
+        }
+
+        let first = store
+            .task_page(json!({"status": "todo", "limit": 2}))
+            .unwrap();
+        assert_eq!(
+            first["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(first["counts"]["todo"], 3);
+        assert_eq!(first["counts"]["done"], 1);
+        assert_eq!(first["counts"]["closed"], 1);
+        assert_eq!(first["nextCursor"]["id"], "b");
+
+        let second = store
+            .task_page(json!({
+                "status": "todo",
+                "limit": 2,
+                "cursor": first["nextCursor"].clone(),
+            }))
+            .unwrap();
+        assert_eq!(
+            second["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
+        assert!(second["nextCursor"].is_null());
+
+        let done = store.task_page(json!({"status": "done"})).unwrap();
+        assert_eq!(
+            done["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["d"]
+        );
+        let closed = store.task_page(json!({"status": "closed"})).unwrap();
+        assert_eq!(
+            closed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["e"]
+        );
+        let searched = store
+            .task_page(json!({"status": "active", "search": "乙"}))
+            .unwrap();
+        assert_eq!(
+            searched["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert_eq!(searched["counts"]["todo"], 1);
+        assert_eq!(searched["counts"]["done"], 0);
+        let all = store.task_page(json!({"status": "all"})).unwrap();
+        assert_eq!(
+            all["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| text(task, "id"))
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "e"]
+        );
+        assert!(store.task_page(json!({"status": "unknown"})).is_err());
+    }
+
+    #[test]
     fn remote_preflight_validates_revision_without_publishing_changes() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open_at(root.path().to_path_buf()).unwrap();
@@ -2417,12 +2727,19 @@ mod tests {
         let store = Store::open_at(root.path().to_path_buf()).unwrap();
         let connection = store.save("connection", json!({"name":"Zentao"})).unwrap();
         let connection_id = text(&connection, "id");
+        let projects = store.save_batch(vec![
+            ("project", json!({"name":"保留项目","source":"zentao","connectionId":connection_id,"remoteId":"101"})),
+            ("project", json!({"name":"已删项目","source":"zentao","connectionId":connection_id,"remoteId":"102"})),
+            ("project", json!({"name":"其他连接项目","source":"zentao","connectionId":"other","remoteId":"201"})),
+            ("project", json!({"name":"本地项目","source":"local"})),
+        ], vec![], true).unwrap();
+        let deleted_project_id = text(&projects[1], "id");
         let values = store.save_batch(vec![
-            ("task",json!({"title":"保留","source":"zentao","connectionId":connection_id})),
-            ("task",json!({"title":"关闭执行","source":"zentao","connectionId":connection_id})),
+            ("task",json!({"title":"保留","source":"zentao","connectionId":connection_id,"projectId":text(&projects[0],"id")})),
+            ("task",json!({"title":"关闭执行","source":"zentao","connectionId":connection_id,"projectId":deleted_project_id})),
             ("task",json!({"title":"关闭执行的任务","source":"zentao","connectionId":connection_id})),
             ("task",json!({"title":"其他连接","source":"zentao","connectionId":"other"})),
-            ("task",json!({"title":"本地任务","source":"local"})),
+            ("task",json!({"title":"本地任务","source":"local","projectId":deleted_project_id})),
         ],vec![],true).unwrap();
         let expected = vec![("connection", connection_id.to_owned(), 1)];
         assert!(store
@@ -2439,8 +2756,19 @@ mod tests {
             store.snapshot().unwrap()["tasks"].as_array().unwrap().len(),
             5
         );
+        assert_eq!(
+            store.snapshot().unwrap()["projects"].as_array().unwrap().len(),
+            4
+        );
         store
-            .save_zentao_snapshot(vec![("task", values[0].clone())], expected, connection_id)
+            .save_zentao_snapshot(
+                vec![
+                    ("project", projects[0].clone()),
+                    ("task", values[0].clone()),
+                ],
+                expected,
+                connection_id,
+            )
             .unwrap();
         let remaining = store.snapshot().unwrap();
         assert_eq!(remaining["tasks"].as_array().unwrap().len(), 3);
@@ -2450,6 +2778,21 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|v| text(v, "title") == title));
+        }
+        let local_task = remaining["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| text(v, "title") == "本地任务")
+            .unwrap();
+        assert!(local_task.get("projectId").is_none_or(Value::is_null));
+        assert_eq!(remaining["projects"].as_array().unwrap().len(), 3);
+        for name in ["保留项目", "其他连接项目", "本地项目"] {
+            assert!(remaining["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| text(v, "name") == name));
         }
     }
     #[test]

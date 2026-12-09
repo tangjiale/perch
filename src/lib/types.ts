@@ -48,6 +48,7 @@ export interface Task extends Base {
   connectionId?: string;
   completedAt?: number | null;
   completedAtSource?: "local" | "remote";
+  closedWithoutCompletion?: boolean;
 }
 export interface ZentaoTaskAssignment {
   assignedBy: string | null;

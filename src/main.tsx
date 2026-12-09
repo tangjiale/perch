@@ -48,22 +48,46 @@ import UpdatePopover from "./components/UpdatePopover";
 import { listen } from "@tauri-apps/api/event";
 import { mailApi, mailKeys } from "./lib/mail";
 import "./features/mail.css";
-const Mail = lazy(() => import("./features/Mail"));
-const Meetings = lazy(() => import("./features/Meetings"));
-const Work = lazy(() => import("./features/Work"));
-const Bugs = lazy(() => import("./features/Bugs"));
-const Projects = lazy(() =>
+function isModuleLoadFailure(error: unknown) {
+  return (
+    error instanceof Error &&
+    /importing a module script failed|failed to fetch dynamically imported module|loading chunk|outdated optimize dep/i.test(
+      error.message,
+    )
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function lazyRoute<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+) {
+  return lazy(async () => {
+    try {
+      return await loader();
+    } catch (error) {
+      if (!isModuleLoadFailure(error)) throw error;
+      await new Promise((resolve) => window.setTimeout(resolve, 150));
+      return await loader();
+    }
+  });
+}
+
+const Mail = lazyRoute(() => import("./features/Mail"));
+const Meetings = lazyRoute(() => import("./features/Meetings"));
+const Work = lazyRoute(() => import("./features/Work"));
+const Bugs = lazyRoute(() => import("./features/Bugs"));
+const Projects = lazyRoute(() =>
   import("./features/Work").then((m) => ({ default: m.Projects })),
 );
-const Apps = lazy(() =>
+const Apps = lazyRoute(() =>
   import("./features/Resources").then((m) => ({ default: m.Apps })),
 );
-const SharedTables = lazy(() => import("./features/SharedTables"));
-const PasswordVault = lazy(() => import("./features/PasswordVault"));
-const Settings = lazy(() => import("./features/Settings"));
-const Chat = lazy(() => import("./features/Chat"));
-const Statistics = lazy(() => import("./features/Statistics"));
-const Tools = lazy(() => import("./features/Tools"));
+const SharedTables = lazyRoute(() => import("./features/SharedTables"));
+const PasswordVault = lazyRoute(() => import("./features/PasswordVault"));
+const Settings = lazyRoute(() => import("./features/Settings"));
+const Chat = lazyRoute(() => import("./features/Chat"));
+const Statistics = lazyRoute(() => import("./features/Statistics"));
+const Tools = lazyRoute(() => import("./features/Tools"));
 import "./styles.css";
 import "./glass.css";
 import "./theme.css";

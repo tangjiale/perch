@@ -32,7 +32,7 @@ export function buildTaskCompletionReview(
   const unknown: Task[] = [];
 
   for (const task of tasks) {
-    if (task.status !== "done") continue;
+    if (task.status !== "done" || task.closedWithoutCompletion) continue;
     const completedAt = task.completedAt;
     if (
       // 旧版禅道完成时间可能来自同步时刻，须待同步校正来源后再归周。

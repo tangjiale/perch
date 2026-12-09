@@ -16,11 +16,11 @@ try {
   run('click', '[data-overflow-target=yes]');
   wait();
   const expanded = ev(`[...document.querySelectorAll('.fc-more-popover .wb-calendar-event-title')].map(e=>e.textContent)`);
-  assert.ok(expanded.includes('已完成长跨天') && expanded.includes('已关闭长跨天'), '展开仍可查看完成和关闭任务');
+  assert.ok(expanded.includes('已完成长跨天') && expanded.includes('已关闭 · 长跨天任务'), '展开仍可查看完成和关闭任务');
   run('click', '.fc-popover-close');
   run('click', '[data-scenario=few]');
   wait();
-  assert.deepEqual(titles(), ['未完成当天', '已完成长跨天', '已关闭长跨天'], '有空间时正常展示完成任务，同状态保持时间顺序');
+  assert.deepEqual(titles(), ['未完成当天', '已完成长跨天', '已关闭 · 长跨天任务'], '有空间时正常展示完成和关闭任务，同组保持时间顺序');
   run('click', '[data-scenario=complete]');
   wait();
   assert.deepEqual(titles().slice(0, 2), ['进行中当天', '未完成当天'], '完成状态变化立即重新排序');

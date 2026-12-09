@@ -38,11 +38,13 @@ export default function MeetingActions({
       </div>
     );
   const linkedTasks = new Map(tasks.map((task) => [task.id, task]));
+  const isClosed = (action: Action) =>
+    !!(action.taskId && linkedTasks.get(action.taskId)?.closedWithoutCompletion);
   const isComplete = (action: Action) =>
     action.taskId
-      ? linkedTasks.get(action.taskId)?.status === "done"
+      ? linkedTasks.get(action.taskId)?.status === "done" && !isClosed(action)
       : !!action.completed;
-  const incomplete = actions.filter((action) => !isComplete(action)).length;
+  const incomplete = actions.filter((action) => !isClosed(action) && !isComplete(action)).length;
   return (
     <section className="meeting-actions-panel" aria-label="会议行动项">
       <div className="meeting-actions-heading">
@@ -88,7 +90,7 @@ export default function MeetingActions({
                 {action.taskId && (
                   <span>
                     {linkedTasks.has(action.taskId)
-                      ? `任务${taskStatuses[linkedTasks.get(action.taskId)!.status]}`
+                      ? `任务${isClosed(action) ? "已关闭" : taskStatuses[linkedTasks.get(action.taskId)!.status]}`
                       : disabled
                         ? "正在读取任务状态"
                         : "关联任务已不存在，请在我的任务中核对"}

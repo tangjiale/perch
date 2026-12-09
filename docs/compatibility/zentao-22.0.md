@@ -74,7 +74,7 @@ POST 提交意图写入现有 settings 表，不存凭据。未知结果不重�
 
 ## 执行修改回写
 
-统一 `save_task` 入口支持本地保存和禅道执行回写。官方固定版本 `api/v1/entries/execution.php` 的 `PUT /api.php/v1/executions/{id}` 明确允许 `name`、`desc`、`begin`、`end`、`days`、`status`；未提交字段由旧执行补齐。因此仅发送用户改动字段及必要的日期依赖字段，不提交整个执行对象，也不请求具体任务接口。
+统一 `save_task` 入口支持本地保存和禅道执行回写，包括同一连接中参与项目之间的所属项目变更。官方固定版本 `api/v1/entries/execution.php` 的 `PUT /api.php/v1/executions/{id}` 明确允许 `name`、`desc`、`begin`、`end`、`days`、`status`；未提交字段由旧执行补齐。因此仅发送用户改动字段及必要的日期依赖字段，不提交整个执行对象，也不请求具体任务接口。
 
 - 任务名称对应 `name`，备注对应执行描述 `desc`，不追加动态评论。
 - 状态 `todo/doing/done/closed` 对应 `wait/doing/done/closed`。

@@ -3,6 +3,7 @@ import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import TaskRichTextEditor from "../components/TaskRichTextEditor";
 import { api } from "../lib/api";
+import { retryWhileSyncing } from "../lib/sync-retry";
 import type { BugDraft, Project, ZentaoBug, ZentaoBugCreateOptions } from "../lib/types";
 
 const categories = [
@@ -63,7 +64,9 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
   useEffect(() => {
     if (!project || !selectedProject) return;
     let cancelled = false;
-    void api.zentaoBugCreateOptions(workspaceId, project).then(result => {
+    void retryWhileSyncing(() => api.zentaoBugCreateOptions(workspaceId, project), {
+      aborted: () => cancelled,
+    }).then(result => {
       if (cancelled) return;
       setOptions(result);
       if (result.products.length === 1) setProduct(result.products[0].id);
@@ -110,10 +113,12 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
     let savedStatus: ZentaoBug["status"] | undefined;
     try {
       if (project) {
-        const result = await api.zentaoBugCreate(workspaceId, {
-          ...base, projectId: project, productId: product, executionId: execution || undefined,
-          assignedTo: assignee, openedBuild: builds, mailto,
-        });
+        const result = await retryWhileSyncing(() =>
+          api.zentaoBugCreate(workspaceId, {
+            ...base, projectId: project, productId: product, executionId: execution || undefined,
+            assignedTo: assignee, openedBuild: builds, mailto,
+          }),
+        );
         message = result.assignedToSelf
           ? `禅道 BUG #${result.remoteId} 已创建`
           : `禅道 BUG #${result.remoteId} 已创建并指派给 ${assignee}，请在禅道查看`;

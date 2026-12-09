@@ -167,6 +167,26 @@ describe("统计聚合", () => {
     ).toBe(0);
   });
 
+  it("显式关闭保留任务总数和状态分布，但不计入开放数、完成数或完成率", () => {
+    const data = {
+      ...empty(),
+      tasks: [
+        task("open"),
+        task("completed", { status: "done", completedAt: now }),
+        task("closed", { status: "done", completedAt: now, closedWithoutCompletion: true }),
+      ],
+    };
+    const result = buildStatistics(data, 7, now, "Asia/Shanghai");
+    expect(result.taskMetrics).toMatchObject({
+      total: 3, open: 1, done: 1, completionRate: 0.5,
+    });
+    expect(result.taskStatus).toContainEqual({ name: "已关闭", value: 1 });
+    expect(result.taskTrend.at(-1)?.completed).toBe(1);
+    expect(result.projectProgress[0]).toMatchObject({
+      todo: 1, done: 1, total: 2,
+    });
+  });
+
   it.each([
     [
       "2026-03-10T00:30:00-04:00",

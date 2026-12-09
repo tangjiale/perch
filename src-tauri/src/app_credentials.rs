@@ -4,11 +4,13 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Emitter, Manager, State, Url, WebviewUrl,
-    WebviewWindowBuilder,
+    webview::{NewWindowResponse, WebviewBuilder},
+    window::WindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, State, Url, WebviewUrl,
 };
 
 const EMBEDDED_APP_PREFIX: &str = "embedded-app-";
+const EMBEDDED_TOOLBAR_HEIGHT: f64 = 48.0;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -216,7 +218,8 @@ fn validate_embedded_url(raw: &str, dev_url: Option<&Url>) -> Result<Url, String
 
 fn build_autofill_script(target_host: &str, credentials: &AppCredentials) -> String {
     let host_json = serde_json::to_string(target_host).unwrap_or_else(|_| "\"\"".into());
-    let account_json = serde_json::to_string(&credentials.account).unwrap_or_else(|_| "\"\"".into());
+    let account_json =
+        serde_json::to_string(&credentials.account).unwrap_or_else(|_| "\"\"".into());
     let password_json =
         serde_json::to_string(&credentials.password).unwrap_or_else(|_| "\"\"".into());
     format!(
@@ -309,11 +312,333 @@ fn build_autofill_script(target_host: &str, credentials: &AppCredentials) -> Str
     )
 }
 
+#[derive(Default)]
+pub(crate) struct EmbeddedManager {
+    operation: tokio::sync::Mutex<()>,
+    windows: std::sync::Mutex<std::collections::HashMap<String, EmbeddedWindow>>,
+}
+
+struct EmbeddedWindow {
+    tabs: Vec<EmbeddedTab>,
+    active: String,
+    script: String,
+}
+
+#[derive(Clone, Serialize)]
+struct EmbeddedTab {
+    id: String,
+    title: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmbeddedTabsState {
+    tabs: Vec<EmbeddedTab>,
+    active_id: Option<String>,
+    maximized: bool,
+}
+
+pub(crate) fn is_embedded_shell(app: &AppHandle, label: &str) -> bool {
+    app.state::<EmbeddedManager>()
+        .windows
+        .lock()
+        .map(|windows| windows.contains_key(label))
+        .unwrap_or(false)
+}
+
+pub(crate) fn allow_embedded_invoke(
+    window: &str,
+    webview: &str,
+    command: &str,
+    registered: bool,
+) -> bool {
+    if window.starts_with(EMBEDDED_APP_PREFIX) {
+        return registered
+            && webview == window
+            && matches!(command, "embedded_tabs_state" | "embedded_tab_action");
+    }
+    !webview.starts_with("embedded-tab-") && !webview.starts_with(EMBEDDED_APP_PREFIX)
+}
+
+fn is_app_resource(url: &Url, dev: Option<&Url>) -> bool {
+    if matches!(url.scheme(), "tauri" | "asset")
+        || matches!(url.host_str(), Some("tauri.localhost" | "asset.localhost"))
+    {
+        return true;
+    }
+    if url.scheme() == "blob" {
+        return Url::parse(url.path())
+            .map(|inner| is_app_resource(&inner, dev))
+            .unwrap_or(true);
+    }
+    dev.is_some_and(|d| {
+        let loopback = |host: Option<&str>| {
+            matches!(
+                host,
+                Some("localhost" | "localhost." | "127.0.0.1" | "::1" | "[::1]")
+            )
+        };
+        d.origin() == url.origin()
+            || (loopback(d.host_str())
+                && loopback(url.host_str())
+                && d.port_or_known_default() == url.port_or_known_default())
+    })
+}
+
+fn allowed_remote(url: &Url, dev: Option<&Url>) -> bool {
+    is_allowed_embedded_navigation(url) && !is_app_resource(url, dev)
+}
+
+fn new_tab_id() -> String {
+    format!("embedded-tab-{}", uuid::Uuid::now_v7().simple())
+}
+
+fn embedded_bounds(window: &tauri::Window) -> Result<(Rect, Rect), String> {
+    let size = window.inner_size().map_err(|_| "无法读取窗口尺寸。")?;
+    let scale = window
+        .scale_factor()
+        .map_err(|_| "无法读取窗口缩放比例。")?;
+    let size = size.to_logical::<f64>(scale);
+    let toolbar_height = EMBEDDED_TOOLBAR_HEIGHT.min(size.height);
+    Ok((
+        Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(size.width, toolbar_height).into(),
+        },
+        Rect {
+            position: LogicalPosition::new(0.0, toolbar_height).into(),
+            size: LogicalSize::new(size.width, size.height - toolbar_height).into(),
+        },
+    ))
+}
+
+fn create_child(
+    app: &AppHandle,
+    label: &str,
+    tab: &EmbeddedTab,
+    script: &str,
+) -> Result<(), String> {
+    let window = app.get_window(label).ok_or("应用窗口已关闭。")?;
+    let (_, bounds) = embedded_bounds(&window)?;
+    let url = validate_embedded_url(&tab.url, app.config().build.dev_url.as_ref())?;
+    let dev = app.config().build.dev_url.clone();
+    let nav_app = app.clone();
+    let tab_id = tab.id.clone();
+    let title_app = app.clone();
+    let window_label = label.to_string();
+    let mut builder = WebviewBuilder::new(&tab.id, WebviewUrl::External(url))
+        .user_agent(embedded_user_agent())
+        .devtools(false)
+        .on_navigation(move |url| allowed_remote(url, dev.as_ref()))
+        .on_new_window(move |url, _| {
+            if allowed_remote(&url, nav_app.config().build.dev_url.as_ref()) {
+                if let Some(view) = nav_app.get_webview(&tab_id) {
+                    let _ = view.navigate(url);
+                }
+            }
+            NewWindowResponse::Deny
+        })
+        .on_document_title_changed(move |view, title| {
+            if let Ok(mut windows) = title_app.state::<EmbeddedManager>().windows.lock() {
+                if let Some(entry) = windows.get_mut(&window_label) {
+                    if let Some(tab) = entry.tabs.iter_mut().find(|tab| tab.id == view.label()) {
+                        tab.title = title;
+                    }
+                }
+            }
+        });
+    if !script.is_empty() {
+        builder = builder.initialization_script(script.to_string());
+    }
+    window
+        .add_child(builder, bounds.position, bounds.size)
+        .map_err(|_| "无法创建标签页。")?;
+    Ok(())
+}
+
+fn resize_children(window: &tauri::Window) {
+    let Ok((toolbar, content)) = embedded_bounds(window) else {
+        return;
+    };
+    for view in window.webviews() {
+        let bounds = if view.label() == window.label() {
+            toolbar
+        } else {
+            content
+        };
+        let _ = view.set_bounds(bounds);
+    }
+}
+
 pub(crate) fn close_embedded_apps(app: &AppHandle) {
-    for (label, window) in app.webview_windows() {
+    if let Ok(mut windows) = app.state::<EmbeddedManager>().windows.lock() {
+        windows.clear();
+    }
+    for (label, window) in app.windows() {
         if label.starts_with(EMBEDDED_APP_PREFIX) {
             let _ = window.destroy();
         }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn embedded_tabs_state(
+    app: AppHandle,
+    webview: tauri::Webview,
+) -> Result<EmbeddedTabsState, String> {
+    let manager = app.state::<EmbeddedManager>();
+    let (mut tabs, active) = {
+        let windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+        let entry = windows.get(webview.label()).ok_or("应用窗口已关闭。")?;
+        (entry.tabs.clone(), entry.active.clone())
+    };
+    for tab in &mut tabs {
+        if let Some(view) = app.get_webview(&tab.id) {
+            if let Ok(url) = view.url() {
+                tab.url = url.to_string();
+            }
+        }
+    }
+    Ok(EmbeddedTabsState {
+        tabs,
+        active_id: Some(active),
+        maximized: webview
+            .window()
+            .is_maximized()
+            .map_err(|_| "无法读取窗口最大化状态。")?,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn embedded_tab_action(
+    app: AppHandle,
+    webview: tauri::Webview,
+    action: String,
+    tab_id: Option<String>,
+) -> Result<(), String> {
+    let manager = app.state::<EmbeddedManager>();
+    let _guard = manager.operation.lock().await;
+    let label = webview.label().to_string();
+    let (target, active, script, count) = {
+        let windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+        let entry = windows.get(&label).ok_or("应用窗口已关闭。")?;
+        let id = tab_id.as_deref().unwrap_or(&entry.active);
+        let tab = entry
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .ok_or("标签页不存在。")?;
+        (
+            tab.clone(),
+            entry.active.clone(),
+            entry.script.clone(),
+            entry.tabs.len(),
+        )
+    };
+    let view = app.get_webview(&target.id).ok_or("标签页已关闭。")?;
+    match action.as_str() {
+        "toggleMaximize" => {
+            let window = webview.window();
+            let maximized = window
+                .is_maximized()
+                .map_err(|_| "无法读取窗口最大化状态。")?;
+            if maximized {
+                window.unmaximize().map_err(|_| "无法还原窗口。".into())
+            } else {
+                window.maximize().map_err(|_| "无法最大化窗口。".into())
+            }
+        }
+        "refresh" => view.reload().map_err(|_| "无法刷新标签页。".into()),
+        "select" => {
+            if target.id != active {
+                let old = app.get_webview(&active).ok_or("当前标签页已关闭。")?;
+                old.hide().map_err(|_| "无法隐藏标签页。")?;
+                if view.show().is_err() {
+                    let _ = old.show();
+                    return Err("无法显示标签页。".into());
+                }
+                let mut windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+                windows.get_mut(&label).ok_or("应用窗口已关闭。")?.active = target.id;
+            }
+            Ok(())
+        }
+        "duplicate" => {
+            let url = view.url().map_err(|_| "无法获取当前网址。")?;
+            if !allowed_remote(&url, app.config().build.dev_url.as_ref())
+                || !is_allowed_web_url(&url)
+            {
+                return Err("当前网址无法复制。".into());
+            }
+            let tab = EmbeddedTab {
+                id: new_tab_id(),
+                title: target.title,
+                url: url.to_string(),
+            };
+            create_child(&app, &label, &tab, &script)?;
+            let new_view = app.get_webview(&tab.id).ok_or("无法创建标签页。")?;
+            let Some(old) = app.get_webview(&active) else {
+                let _ = new_view.close();
+                return Err("当前标签页已关闭。".into());
+            };
+            if old.hide().is_err() {
+                let _ = new_view.close();
+                return Err("无法切换标签页。".into());
+            }
+            let mut windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+            if let Some(entry) = windows.get_mut(&label) {
+                entry.active = tab.id.clone();
+                entry.tabs.push(tab);
+                Ok(())
+            } else {
+                let _ = new_view.close();
+                Err("应用窗口已关闭。".into())
+            }
+        }
+        "close" => {
+            if count == 1 {
+                app.get_window(&label)
+                    .ok_or("应用窗口已关闭。")?
+                    .destroy()
+                    .map_err(|_| "无法关闭应用窗口。")?;
+                manager
+                    .windows
+                    .lock()
+                    .map_err(|_| "标签页状态不可用。")?
+                    .remove(&label);
+                return Ok(());
+            }
+            let next = {
+                let windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+                windows
+                    .get(&label)
+                    .and_then(|entry| entry.tabs.iter().find(|tab| tab.id != target.id))
+                    .map(|tab| tab.id.clone())
+                    .ok_or("标签页不存在。")?
+            };
+            if target.id == active {
+                app.get_webview(&next)
+                    .ok_or("标签页已关闭。")?
+                    .show()
+                    .map_err(|_| "无法显示标签页。")?;
+            }
+            if view.close().is_err() {
+                if target.id == active {
+                    if let Some(next_view) = app.get_webview(&next) {
+                        let _ = next_view.hide();
+                    }
+                }
+                return Err("无法关闭标签页。".into());
+            }
+            let mut windows = manager.windows.lock().map_err(|_| "标签页状态不可用。")?;
+            let entry = windows.get_mut(&label).ok_or("应用窗口已关闭。")?;
+            entry.tabs.retain(|tab| tab.id != target.id);
+            if target.id == active {
+                entry.active = next;
+            }
+            Ok(())
+        }
+        _ => Err("不支持的标签页操作。".into()),
     }
 }
 
@@ -324,6 +649,8 @@ pub(crate) async fn open_embedded_app(
     workspace_id: String,
     app_id: String,
 ) -> Result<(), String> {
+    let manager = app.state::<EmbeddedManager>();
+    let _guard = manager.operation.lock().await;
     let (name, raw_url, credentials) = {
         let store = state.store.lock().map_err(|error| error.to_string())?;
         if store.workspace_id != workspace_id {
@@ -338,67 +665,191 @@ pub(crate) async fn open_embedded_app(
             .map_err(|_| "无法读取应用信息。")?
             .ok_or("此应用已被删除，请刷新应用列表。")?
         };
-        let app_value: Value =
-            serde_json::from_str(&raw_data).map_err(|_| "应用数据格式无效。")?;
-        let name = text(&app_value, "name").trim().to_string();
-        let raw_url = text(&app_value, "url").trim().to_string();
-        let credentials = AppCredentials::read(&store, &app_id)?;
-        (name, raw_url, credentials)
+        let value: Value = serde_json::from_str(&raw_data).map_err(|_| "应用数据格式无效。")?;
+        (
+            text(&value, "name").trim().to_string(),
+            text(&value, "url").trim().to_string(),
+            AppCredentials::read(&store, &app_id)?,
+        )
     };
-
-    let dev_url = app.config().build.dev_url.as_ref();
-    let url = validate_embedded_url(&raw_url, dev_url)?;
-    let target_host = url
-        .host_str()
-        .ok_or("应用网址缺少主机名，无法内嵌打开。")?
-        .to_string();
-    let label = embedded_window_label(&workspace_id, &app_id);
-
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.unminimize();
-        window
-            .show()
-            .and_then(|_| window.set_focus())
-            .map_err(|_| "无法切换到内嵌应用窗口。".into())
-    } else {
-        let title = if name.is_empty() {
-            "应用窗口 · 栖点".to_string()
-        } else {
-            format!("{name} · 栖点")
-        };
-        let nav_app = app.clone();
-        let nav_label = label.clone();
-        let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
-            .title(title)
-            .inner_size(1180.0, 780.0)
-            .min_inner_size(720.0, 520.0)
-            .center()
-            .user_agent(embedded_user_agent())
-            .devtools(false)
-            .on_navigation(is_allowed_embedded_navigation)
-            .on_new_window(move |next_url, _| {
-                if is_allowed_web_url(&next_url) {
-                    if let Some(window) = nav_app.get_webview_window(&nav_label) {
-                        let _ = window.navigate(next_url);
-                    }
-                }
-                NewWindowResponse::Deny
-            });
-        if !credentials.is_empty() {
-            builder = builder.initialization_script(build_autofill_script(&target_host, &credentials));
-        }
-        let window = builder.build().map_err(|_| "无法创建内嵌应用窗口。")?;
-        window
-            .show()
-            .and_then(|_| window.set_focus())
-            .map_err(|_| "无法显示内嵌应用窗口。".into())
+    let url = validate_embedded_url(&raw_url, app.config().build.dev_url.as_ref())?;
+    if !allowed_remote(&url, app.config().build.dev_url.as_ref()) {
+        return Err("不能打开栖点内部地址。".into());
     }
+    let label = embedded_window_label(&workspace_id, &app_id);
+    if let Some(window) = app.get_window(&label) {
+        let _ = window.unminimize();
+        return window
+            .show()
+            .and_then(|_| window.set_focus())
+            .map_err(|_| "无法切换到内嵌应用窗口。".into());
+    }
+    let title = if name.is_empty() {
+        "应用窗口 · 栖点".to_string()
+    } else {
+        format!("{name} · 栖点")
+    };
+    let script = if credentials.is_empty() {
+        String::new()
+    } else {
+        build_autofill_script(url.host_str().ok_or("网址缺少主机名。")?, &credentials)
+    };
+    let tab = EmbeddedTab {
+        id: new_tab_id(),
+        title: name,
+        url: url.to_string(),
+    };
+    // 工具栏和网页都是原生内容视图的子视图，共用同一个坐标系。
+    let window = WindowBuilder::new(&app, &label)
+        .title(title)
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(900.0, 520.0)
+        .center()
+        .visible(false);
+    // 默认标题栏在 macOS 使用全尺寸内容视图，WKWebView 会再扣除标题栏高度。
+    #[cfg(target_os = "macos")]
+    let window = window.title_bar_style(tauri::TitleBarStyle::Transparent);
+    let window = window.build().map_err(|_| "无法创建内嵌应用窗口。")?;
+    let dev = app.config().build.dev_url.clone();
+    let toolbar = WebviewBuilder::new(&label, WebviewUrl::App("embedded-window.html".into()))
+        .on_navigation(move |url| {
+            if cfg!(debug_assertions) {
+                dev.as_ref().is_some_and(|dev| {
+                    url.origin() == dev.origin() && url.path() == "/embedded-window.html"
+                })
+            } else {
+                ((url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+                    || (matches!(url.scheme(), "https" | "http")
+                        && url.host_str() == Some("tauri.localhost")))
+                    && url.path() == "/embedded-window.html"
+            }
+        });
+    let cleanup_app = app.clone();
+    let cleanup_label = label.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Ok(mut windows) = cleanup_app.state::<EmbeddedManager>().windows.lock() {
+                windows.remove(&cleanup_label);
+            }
+        } else if matches!(
+            event,
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            if let Some(window) = cleanup_app.get_window(&cleanup_label) {
+                resize_children(&window);
+            }
+        }
+    });
+    manager
+        .windows
+        .lock()
+        .map_err(|_| "标签页状态不可用。")?
+        .insert(
+            label.clone(),
+            EmbeddedWindow {
+                tabs: vec![tab.clone()],
+                active: tab.id.clone(),
+                script: script.clone(),
+            },
+        );
+    let create_views = || {
+        let (bounds, _) = embedded_bounds(&window)?;
+        window
+            .add_child(toolbar, bounds.position, bounds.size)
+            .map_err(|_| "无法创建标签工具栏。")?;
+        create_child(&app, &label, &tab, &script)
+    };
+    if let Err(error) = create_views() {
+        manager
+            .windows
+            .lock()
+            .map_err(|_| "标签页状态不可用。")?
+            .remove(&label);
+        let _ = window.destroy();
+        return Err(error);
+    }
+    if state
+        .store
+        .lock()
+        .map_err(|_| "工作空间不可用。")?
+        .workspace_id
+        != workspace_id
+    {
+        let _ = window.destroy();
+        return Err("工作空间已切换，请重新打开应用。".into());
+    }
+    resize_children(&window);
+    if window.show().and_then(|_| window.set_focus()).is_err() {
+        let _ = window.destroy();
+        if let Ok(mut windows) = manager.windows.lock() {
+            windows.remove(&label);
+        }
+        return Err("无法显示内嵌应用窗口。".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn embedded_navigation_and_ipc_are_confined() {
+        let dev = Url::parse("http://127.0.0.1:1420/").unwrap();
+        for raw in [
+            "http://127.0.0.1:1420/index.html",
+            "http://localhost:1420/embedded-window.html",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "blob:http://localhost:1420/id",
+        ] {
+            assert!(
+                !allowed_remote(&Url::parse(raw).unwrap(), Some(&dev)),
+                "{raw}"
+            );
+        }
+        assert!(allowed_remote(
+            &Url::parse("http://localhost:8080/").unwrap(),
+            Some(&dev)
+        ));
+        assert!(allow_embedded_invoke(
+            "main",
+            "main",
+            "workspace_snapshot",
+            false
+        ));
+        assert!(allow_embedded_invoke(
+            "natapp-console",
+            "natapp-console",
+            "workspace_snapshot",
+            false
+        ));
+        assert!(allow_embedded_invoke(
+            "embedded-app-a",
+            "embedded-app-a",
+            "embedded_tabs_state",
+            true
+        ));
+        assert!(!allow_embedded_invoke(
+            "embedded-app-a",
+            "embedded-app-a",
+            "workspace_snapshot",
+            true
+        ));
+        assert!(!allow_embedded_invoke(
+            "embedded-app-a",
+            "embedded-tab-a",
+            "embedded_tabs_state",
+            true
+        ));
+        assert!(!allow_embedded_invoke(
+            "embedded-app-a",
+            "embedded-app-a",
+            "embedded_tabs_state",
+            false
+        ));
+    }
 
     #[test]
     fn app_credentials_are_encrypted_and_excluded_from_app_data() {
@@ -590,10 +1041,8 @@ mod tests {
         assert_eq!(matched[0].1, "pass-v2");
         assert_eq!(matched[0].2, vec![crate::password_vault::VaultAppType::Web]);
 
-        let dify_matched = crate::password_vault::match_application_entries_for_test(
-            &store,
-            &text(&dify, "url"),
-        );
+        let dify_matched =
+            crate::password_vault::match_application_entries_for_test(&store, &text(&dify, "url"));
         assert_eq!(dify_matched.len(), 1);
         assert_eq!(dify_matched[0].0, "admin");
         assert_eq!(dify_matched[0].1, "dify-pass");

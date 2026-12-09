@@ -19,6 +19,7 @@ import {
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { DateTime } from "luxon";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { retryWhileSyncing } from "../lib/sync-retry";
 import GlassSelect from "../components/GlassSelect";
 import ZentaoAssigneeSelect from "../components/ZentaoAssigneeSelect";
 import Modal from "../components/Modal";
@@ -288,12 +289,14 @@ export default function Bugs({
         .filter(Boolean);
     await run(
       () =>
-        command<ZentaoBug>("zentao_bug_transition", {
-          id: edit.id,
-          revision: edit.revision,
-          action,
-          payload,
-        }),
+        retryWhileSyncing(() =>
+          command<ZentaoBug>("zentao_bug_transition", {
+            id: edit.id,
+            revision: edit.revision,
+            action,
+            payload,
+          }),
+        ),
       `${actionNames[action]}成功`,
       true,
     );
@@ -690,7 +693,9 @@ export default function Bugs({
                 if (editing && !edit.readOnly)
                   void run(
                     () =>
-                      command<ZentaoBug>("zentao_bug_save", { value: edit }),
+                      retryWhileSyncing(() =>
+                        command<ZentaoBug>("zentao_bug_save", { value: edit }),
+                      ),
                     "BUG 已更新到禅道",
                     true,
                   );

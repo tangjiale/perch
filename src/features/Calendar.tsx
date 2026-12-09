@@ -341,16 +341,17 @@ export default function CalendarView({
             .filter((task) => task.schedule)
             .map((task) => ({
               id: task.id,
-              title: task.title,
+              title: task.closedWithoutCompletion ? `已关闭 · ${task.title}` : task.title,
               start: task.schedule!.start,
               end: task.schedule!.end,
               allDay: task.schedule!.kind === "all_day",
+              ...(task.closedWithoutCompletion ? { editable: false } : {}),
               extendedProps: {
                 expired: isTaskExpired(task),
                 completionOrder: task.status === "done" ? 1 : 0,
               },
               classNames: [
-                `wb-calendar-event-${task.status === "done" ? "done" : task.source}`,
+                `wb-calendar-event-${task.closedWithoutCompletion ? "closed" : task.status === "done" ? "done" : task.source}`,
               ],
             })), ...dingEvents.map(event => ({
               id: `dingtalk:${event.id}`,

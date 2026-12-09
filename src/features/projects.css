@@ -5,8 +5,15 @@
 .projects-toolbar {
   align-items: flex-end;
 }
-.projects-toolbar > button {
+.projects-toolbar > button,
+.projects-toolbar-actions {
   margin-left: auto;
+}
+.projects-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .projects-filter-field {
   display: grid;
@@ -54,6 +61,36 @@
 .task-detail-bar > button {
   margin-left: auto;
   flex-shrink: 0;
+}
+.form-grid .task-detail-footer,
+.task-detail-actions {
+  flex-wrap: wrap;
+}
+.task-detail-actions {
+  display: flex;
+  gap: 8px;
+  margin-right: auto;
+}
+.form-grid .task-detail-actions .danger {
+  margin-right: 0;
+}
+.task-action-confirmation p {
+  overflow-wrap: anywhere;
+}
+.task-board-closed > summary {
+  padding: 8px 0;
+  width: fit-content;
+  cursor: pointer;
+}
+.board-load-more {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
 }
 .task-remote-notice {
   display: grid;

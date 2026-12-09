@@ -141,7 +141,11 @@ export function buildStatistics(
     completionRate: null as number | null,
   };
   for (const task of data.tasks) {
-    taskStatus.add(label(taskStatuses, task.status, "未知状态"));
+    taskStatus.add(
+      task.closedWithoutCompletion
+        ? "已关闭"
+        : label(taskStatuses, task.status, "未知状态"),
+    );
     taskPriority.add(
       label(
         { high: "高", normal: "普通", low: "低" },
@@ -152,6 +156,10 @@ export function buildStatistics(
     taskSource.add(
       label({ local: "本地", zentao: "禅道" }, task.source, "未知来源"),
     );
+    const createdIndex = indexFor(task.createdAt);
+    if (createdIndex !== undefined) taskTrend[createdIndex].created += 1;
+    if (task.closedWithoutCompletion) continue;
+
     const project =
       (task.projectId && projects.get(task.projectId)) || unassigned;
     if (Object.hasOwn(taskStatuses, task.status)) project[task.status] += 1;
@@ -164,14 +172,13 @@ export function buildStatistics(
     if (isTaskExpired(task, DateTime.fromMillis(now, { zone }))) {
       taskMetrics.overdue += 1;
     }
-    const createdIndex = indexFor(task.createdAt);
-    if (createdIndex !== undefined) taskTrend[createdIndex].created += 1;
     const completedIndex =
       task.status === "done" ? indexFor(task.completedAt) : undefined;
     if (completedIndex !== undefined) taskTrend[completedIndex].completed += 1;
   }
-  taskMetrics.completionRate = taskMetrics.total
-    ? taskMetrics.done / taskMetrics.total
+  const eligibleTasks = taskMetrics.open + taskMetrics.done;
+  taskMetrics.completionRate = eligibleTasks
+    ? taskMetrics.done / eligibleTasks
     : null;
   const projectProgress = [
     ...projects.values(),

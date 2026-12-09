@@ -355,18 +355,39 @@ struct RemoteSnapshot {
 async fn fetch(adapter: &Adapter<'_>) -> Result<RemoteSnapshot, String> {
     fetch_for_account(adapter, None).await
 }
+fn is_remote_deleted(row: &Value) -> bool {
+    matches!(row.get("deleted"), Some(Value::Bool(true)))
+        || matches!(
+            row.get("deleted").and_then(Value::as_str),
+            Some("1" | "true")
+        )
+        || row.get("deleted").and_then(Value::as_i64) == Some(1)
+}
+
 async fn fetch_for_account(
     adapter: &Adapter<'_>,
     account: Option<&str>,
 ) -> Result<RemoteSnapshot, String> {
-    let projects = adapter.all("projects", "projects").await?;
+    let projects: Vec<Value> = adapter
+        .all("projects", "projects")
+        .await?
+        .into_iter()
+        .filter(|project| !is_remote_deleted(project))
+        .collect();
     let mut result = RemoteSnapshot {
         projects,
         ..Default::default()
     };
     let mut external = HashSet::new();
     let mut execution_catalog: Option<Vec<Value>> = if account.is_some() {
-        Some(adapter.all("executions", "executions").await?)
+        Some(
+            adapter
+                .all("executions", "executions")
+                .await?
+                .into_iter()
+                .filter(|execution| !is_remote_deleted(execution))
+                .collect(),
+        )
     } else {
         None
     };
@@ -408,6 +429,9 @@ async fn fetch_for_account(
             }
         }
         for execution in executions {
+            if is_remote_deleted(&execution) {
+                continue;
+            }
             let eid = remote_id(&execution["id"])?;
             validate_parent(&execution, "project", &pid)?;
             if let Some(account) = account {
@@ -601,7 +625,13 @@ fn execution_closed_at(remote: &Value) -> Option<i64> {
 }
 
 fn sync_execution_completion(task: &mut Value, remote: &Value) {
-    if task["status"] != "done" {
+    // 从栖点明确关闭的执行继续归为已关闭；旧版已完成记录仍按原有规则同步。
+    if remote["status"] != "closed" && remote["status"] != "cancel" {
+        task.as_object_mut()
+            .unwrap()
+            .remove("closedWithoutCompletion");
+    }
+    if task["status"] != "done" || task["closedWithoutCompletion"] == true {
         task["completedAt"] = Value::Null;
         task.as_object_mut().unwrap().remove("completedAtSource");
     } else if let Some(completed) = execution_closed_at(remote) {
@@ -693,6 +723,17 @@ fn verify_execution_scope(remote: &Value, project: &str, account: &str) -> Resul
     Ok(())
 }
 
+fn verify_target_project(projects: &[Value], target: &str) -> Result<(), String> {
+    if projects
+        .iter()
+        .any(|row| !is_remote_deleted(row) && remote_id(&row["id"]).ok().as_deref() == Some(target))
+    {
+        Ok(())
+    } else {
+        Err("目标项目不在当前账号可见的参与项目中，请重新同步核对".into())
+    }
+}
+
 fn verify_execution_edit(
     base: &str,
     old: &Value,
@@ -708,6 +749,15 @@ fn verify_execution_edit(
     {
         return Err("禅道执行已关闭，请重新同步后在禅道管理".into());
     }
+    verify_execution_baseline(base, old, remote, |field| patch.get(field).is_some())
+}
+
+fn verify_execution_baseline(
+    base: &str,
+    old: &Value,
+    remote: &Value,
+    check: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     for (field, baseline) in [
         ("name", &old["title"]),
         ("status", &old["remoteStatus"]),
@@ -715,7 +765,7 @@ fn verify_execution_edit(
         ("end", &old["remoteEnd"]),
         ("desc", &old["remoteDescription"]),
     ] {
-        if patch.get(field).is_some()
+        if check(field)
             && !baseline.is_null()
             && !description::field_matches(base, field, &remote[field], baseline)
         {
@@ -728,7 +778,7 @@ fn verify_execution_edit(
                 _ => "内容",
             };
             return Err(format!(
-                "禅道执行的{label}已被修改，请先重新同步并重新打开任务后再保存"
+                "禅道执行的{label}已被修改，请先重新同步并重新打开任务"
             ));
         }
     }
@@ -743,7 +793,14 @@ fn apply_execution_result(
     patch: &Value,
 ) -> Result<(), String> {
     for (field, expected) in patch.as_object().ok_or("无效执行修改")? {
-        let matches = if field == "days" {
+        let matches = if field == "project" {
+            let actual = if result[field].is_object() {
+                &result[field]["id"]
+            } else {
+                &result[field]
+            };
+            remote_id(actual).ok() == remote_id(expected).ok() && remote_id(expected).is_ok()
+        } else if field == "days" {
             edit::workdays_match(&result[field], expected)
         } else {
             description::field_matches(base, field, &result[field], expected)
@@ -758,7 +815,10 @@ fn apply_execution_result(
         return Err("禅道返回名称无效，请重新同步核对".into());
     }
     // 只有已核验的主动关闭可使用本机时刻；普通编辑不能把未知历史时间补成现在。
-    if patch["status"] == "closed" && old["status"] != "done" {
+    if patch["status"] == "closed"
+        && old["status"] != "done"
+        && value["closedWithoutCompletion"] != true
+    {
         value["completedAt"] = json!(execution_closed_at(result).unwrap_or_else(now));
         value["completedAtSource"] = json!(if execution_closed_at(result).is_some() {
             "remote"
@@ -829,6 +889,86 @@ impl Adapter<'_> {
         }
         Ok(body)
     }
+
+    async fn delete_execution(&self, id: &str) -> Result<(), String> {
+        let url = endpoint(&self.base, &format!("executions/{id}"))?;
+        let response = self
+            .client
+            .delete(url)
+            .header("Token", self.token()?)
+            .send()
+            .await
+            .map_err(|_| "禅道删除结果未知，请先重新同步核对，勿直接重复提交")?;
+        let body = validation::body(response, "删除").await?;
+        if body["message"] != "success" || !body["error"].is_null() {
+            return Err("禅道未确认删除结果，请先重新同步核对".into());
+        }
+
+        // 22.0 的删除入口可直接返回固定成功消息，仍需读取完整执行列表确认。
+        let executions = self
+            .all("executions", "executions")
+            .await
+            .map_err(|error| format!("无法核验禅道删除结果，请先重新同步：{error}"))?;
+        for execution in executions {
+            if remote_id(&execution["id"])? == id {
+                return Err("执行仍在禅道列表中，请同步核对删除权限和结果".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn delete_task(
+    state: &AppState,
+    id: &str,
+    revision: Option<i64>,
+) -> Result<(), String> {
+    let revision = revision.ok_or("删除需要记录版本，请刷新重试")?;
+    let (workspace, generation) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let task = get(&store.snapshot()?, "tasks", id)?;
+        if task["revision"].as_i64() != Some(revision) {
+            return Err("任务已修改，请刷新后重试".into());
+        }
+        if task["source"] != "zentao" {
+            return store.delete("task", id, Some(revision));
+        }
+        (store.workspace_id.clone(), store.generation.clone())
+    };
+
+    let context = execution_context::context(state, id)?;
+    if context.workspace != workspace || context.generation != generation {
+        return Err("数据目录已切换，请重新打开任务".into());
+    }
+    if context.task["revision"].as_i64() != Some(revision) {
+        return Err("任务已修改，请刷新后重试".into());
+    }
+    let connection_id = text(&context.connection, "id");
+    let _guard = SyncGuard::acquire(&context.workspace, connection_id)?;
+    let adapter = execution_context::adapter(state, &context)?;
+    let remote_id = remote_id(&context.task["remoteId"])?;
+    let account = adapter.account().await?;
+    let remote = adapter.execution_request(&remote_id, None).await?;
+    verify_execution_scope(&remote, &context.project, &account)?;
+    if remote["deleted"] == true {
+        return Err("该执行已在禅道删除，请重新同步".into());
+    }
+    verify_execution_baseline(
+        text(&context.connection, "baseUrl"),
+        &context.task,
+        &remote,
+        |_| true,
+    )?;
+    execution_context::unchanged(state, &context)?;
+    adapter.delete_execution(&remote_id).await?;
+
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    if store.workspace_id != context.workspace || store.generation != context.generation {
+        return Err("禅道执行已删除，工作空间已切换，请重新同步".into());
+    }
+    store
+        .delete("task", id, Some(revision))
+        .map_err(|error| format!("禅道执行已删除，本地删除未完成，请重新同步：{error}"))
 }
 
 pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<Value, String> {
@@ -849,7 +989,7 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
     if let Some((project, workspace, generation)) = create_project {
         return create::save_new(&state, value, project, &workspace, &generation).await;
     }
-    let (old, connection, project, workspace, generation) = {
+    let (old, connection, source_project, target_project, workspace, generation) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let snapshot = store.snapshot()?;
         let old = snapshot["tasks"]
@@ -862,17 +1002,27 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
             return board::save(&store, value, &placement);
         }
         let old = old.unwrap().clone();
-        store.validate_save("task", value.clone())?;
+        // 普通校验仍负责拒绝伪造来源和远端身份；项目变更须经下方远端核验。
+        let mut draft = value.clone();
+        draft["projectId"] = old["projectId"].clone();
+        store.validate_save("task", draft)?;
         let connection = get(&snapshot, "connections", text(&old, "connectionId"))?;
         let project = get(&snapshot, "projects", text(&old, "projectId"))?;
-        if project["source"] != "zentao" || project["connectionId"] != old["connectionId"] {
-            return Err("禅道项目关联无效，请重新同步".into());
+        let target = get(&snapshot, "projects", text(&value, "projectId"))?;
+        for candidate in [&project, &target] {
+            if candidate["source"] != "zentao"
+                || candidate["connectionId"] != old["connectionId"]
+                || candidate["revision"].as_i64().is_none()
+            {
+                return Err("禅道项目关联或版本无效，请重新同步".into());
+            }
+            remote_id(&candidate["remoteId"])?;
         }
-        let project = remote_id(&project["remoteId"])?;
         (
             old,
             connection,
             project,
+            target,
             store.workspace_id.clone(),
             store.generation.clone(),
         )
@@ -880,6 +1030,18 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
     let connection_id = text(&old, "connectionId");
     let _guard = SyncGuard::acquire(&workspace, connection_id)?;
     let mut patch = execution_patch(&old, &value)?;
+    let moving = old["projectId"] != value["projectId"];
+    let project = remote_id(&source_project["remoteId"])?;
+    let target = remote_id(&target_project["remoteId"])?;
+    if moving {
+        if placement.is_some() {
+            return Err("变更所属项目时不能同时调整看板顺序".into());
+        }
+        if project == target {
+            return Err("源项目与目标项目的远端身份重复，请重新同步".into());
+        }
+        patch["project"] = json!(target);
+    }
     if !patch.as_object().unwrap().is_empty() {
         if connection["enabled"] == false {
             return Err("该禅道连接已停用，无法同步修改".into());
@@ -895,6 +1057,10 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
             crate::zentao_auth::AutoAuth::new(&state, &workspace, &generation, &connection)?,
         );
         let account = adapter.account().await?;
+        if moving {
+            let projects = adapter.all("projects", "projects").await?;
+            verify_target_project(&projects, &target)?;
+        }
         let remote = adapter.execution_request(&id, None).await?;
         verify_execution_edit(
             text(&connection, "baseUrl"),
@@ -914,11 +1080,23 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
             if latest["revision"] != connection["revision"] {
                 return Err("连接已变化，未提交修改".into());
             }
-            store.validate_save("task", value.clone())?;
+            let snapshot = store.snapshot()?;
+            for original in [&source_project, &target_project] {
+                let latest = get(&snapshot, "projects", text(original, "id"))?;
+                if latest["revision"] != original["revision"]
+                    || latest["remoteId"] != original["remoteId"]
+                    || latest["connectionId"] != original["connectionId"]
+                {
+                    return Err("源项目或目标项目已变化，未提交修改".into());
+                }
+            }
+            let mut draft = value.clone();
+            draft["projectId"] = old["projectId"].clone();
+            store.validate_save("task", draft)?;
             board::validate_placement(&store.snapshot()?, &value, &placement)?;
         }
         let result = adapter.execution_request(&id, Some(&patch)).await?;
-        verify_execution_scope(&result, &project, &account)
+        verify_execution_scope(&result, if moving { &target } else { &project }, &account)
             .map_err(|error| format!("禅道已处理请求，但{error}"))?;
         apply_execution_result(
             text(&connection, "baseUrl"),
@@ -931,6 +1109,27 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
     let store = state.store.lock().map_err(|e| e.to_string())?;
     if store.workspace_id != workspace || store.generation != generation {
         return Err("数据目录已切换；禅道可能已更新，请重新同步核对".into());
+    }
+    if moving {
+        let mut expected = vec![];
+        for (kind, item) in [
+            ("connection", &connection),
+            ("project", &source_project),
+            ("project", &target_project),
+            ("task", &old),
+        ] {
+            expected.push((
+                kind,
+                text(item, "id").to_string(),
+                item["revision"]
+                    .as_i64()
+                    .ok_or("记录缺少版本，请重新同步")?,
+            ));
+        }
+        return store
+            .save_batch(vec![("task", value)], expected, true)
+            .and_then(|mut rows| rows.pop().ok_or_else(|| "任务保存失败".into()))
+            .map_err(|error| format!("本地保存失败，禅道可能已更新，请重新同步核对：{error}"));
     }
     board::save(&store, value, &placement)
         .map_err(|error| format!("本地保存失败，禅道可能已更新，请重新同步核对：{error}"))
@@ -1016,6 +1215,84 @@ async fn sync_inner(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moving_execution_checks_target_and_preserves_remote_concurrent_fields() {
+        use super::*;
+        let projects = vec![
+            json!({"id": 4, "deleted": false}),
+            json!({"id": 5, "deleted": true}),
+        ];
+        assert!(verify_target_project(&projects, "4").is_ok());
+        assert!(verify_target_project(&projects, "5").is_err());
+        assert!(verify_target_project(&projects, "6").is_err());
+        let old =
+            json!({"title":"旧名称", "status":"todo", "remoteStatus":"wait", "notes":"个人备注"});
+        let remote = json!({"id": 8, "project": 3, "PM":{"account":"me"}, "name":"其他人修改", "status":"doing", "begin":"2026-01-01", "end":"2026-01-02", "desc":"远端备注"});
+        let patch = json!({"project":"4"});
+        verify_execution_edit("https://example.test", &old, &remote, &patch, "3", "me").unwrap();
+        assert!(
+            verify_execution_edit("https://example.test", &old, &remote, &patch, "2", "me")
+                .is_err()
+        );
+        assert!(
+            verify_execution_edit("https://example.test", &old, &remote, &patch, "3", "other")
+                .is_err()
+        );
+        let mut result = remote.clone();
+        result["project"] = json!({"id":4});
+        let mut value = old.clone();
+        apply_execution_result("https://example.test", &mut value, &old, &result, &patch).unwrap();
+        assert_eq!(value["title"], "其他人修改");
+        assert_eq!(value["status"], "doing");
+        assert_eq!(value["notes"], "个人备注");
+        result["project"] = json!(3);
+        assert!(
+            apply_execution_result("https://example.test", &mut value, &old, &result, &patch)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_execution_uses_personal_projects_and_single_v1_put() {
+        use super::*;
+        let remote =
+            json!({"id":8,"project":3,"PM":{"account":"me"},"name":"执行","status":"wait"});
+        let result =
+            json!({"id":8,"project":4,"PM":{"account":"me"},"name":"执行","status":"wait"});
+        let (url, server) = auth_server(vec![
+            (
+                200,
+                json!({"page":1,"total":1,"limit":100,"projects":[{"id":4}]}),
+            ),
+            (200, remote.clone()),
+            (200, result),
+        ]);
+        let adapter = Adapter::personal(&json!({"baseUrl":url}), "mock".into()).unwrap();
+        verify_target_project(&adapter.all("projects", "projects").await.unwrap(), "4").unwrap();
+        let current = adapter.execution_request("8", None).await.unwrap();
+        verify_execution_edit(
+            &url,
+            &json!({"remoteStatus":"wait"}),
+            &current,
+            &json!({"project":"4"}),
+            "3",
+            "me",
+        )
+        .unwrap();
+        let response = adapter
+            .execution_request("8", Some(&json!({"project":"4"})))
+            .await
+            .unwrap();
+        verify_execution_scope(&response, "4", "me").unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /api.php/v1/projects?"));
+        assert!(requests[0].contains("involved=1"));
+        assert!(requests[2].starts_with("PUT /api.php/v1/executions/8 "));
+        let body: Value =
+            serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body, json!({"project":"4"}));
+    }
     #[test]
     fn project_planned_dates_follow_remote_and_clear_missing_values() {
         let old = json!({"projects":[{"id":"local","remoteId":"1","remoteType":"project","connectionId":"c","plannedStartDate":"2020-01-01","plannedEndDate":"2020-01-02"}],"tasks":[]});
@@ -1126,6 +1403,96 @@ mod tests {
             logins,
             tokens,
         )
+    }
+
+    #[tokio::test]
+    async fn execution_delete_verifies_removal_even_after_success_response() {
+        for still_present in [false, true] {
+            let executions = if still_present {
+                json!([{"id":42}])
+            } else {
+                json!([])
+            };
+            let (base, server) = auth_server(vec![
+                (200, json!({"message":"success"})),
+                (
+                    200,
+                    json!({"page":1,"total":executions.as_array().unwrap().len(),"limit":100,"executions":executions}),
+                ),
+            ]);
+            let adapter = Adapter::personal(&json!({"baseUrl":base}), "test-token".into()).unwrap();
+            let result = adapter.delete_execution("42").await;
+            if still_present {
+                assert!(result.unwrap_err().contains("执行仍在禅道列表中"));
+            } else {
+                result.unwrap();
+            }
+            let requests = server.join().unwrap();
+            assert!(requests[0].starts_with("DELETE /api.php/v1/executions/42 HTTP/1.1"));
+            assert!(requests[0].to_lowercase().contains("token: test-token"));
+            assert!(requests[1].starts_with("GET /api.php/v1/executions?"));
+            assert!(requests[1].contains("status=all"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_execution_delete_sends_no_followup_write() {
+        let (base, server) = auth_server(vec![(403, json!({"error":"sensitive"}))]);
+        let adapter = Adapter::personal(&json!({"baseUrl":base}), "test-token".into()).unwrap();
+        let error = adapter.delete_execution("42").await.unwrap_err();
+        assert!(error.contains("HTTP 403"));
+        assert!(!error.contains("sensitive"));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_task_close_and_delete_respect_status_and_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open_at(root.path().to_path_buf()).unwrap();
+        let mut task = store
+            .save(
+                "task",
+                json!({"id":"local","title":"任务","status":"todo","source":"local"}),
+            )
+            .unwrap();
+        let stale_revision = task["revision"].as_i64();
+        task["status"] = json!("done");
+        task["closedWithoutCompletion"] = json!(true);
+        let mut task = store.save("task", task).unwrap();
+        assert_eq!(task["closedWithoutCompletion"], true);
+        assert!(task["completedAt"].is_null());
+        task["status"] = json!("todo");
+        let task = store.save("task", task).unwrap();
+        assert!(task.get("closedWithoutCompletion").is_none());
+        let state = AppState {
+            store: Mutex::new(store),
+        };
+        assert!(delete_task(&state, "local", stale_revision).await.is_err());
+        delete_task(&state, "local", task["revision"].as_i64())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.store.lock().unwrap().snapshot().unwrap()["tasks"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn explicit_execution_close_keeps_its_marker_until_reopened() {
+        let old = json!({"name":"任务","title":"任务","status":"todo","remoteStatus":"wait"});
+        let mut task = old.clone();
+        task["status"] = json!("done");
+        task["closedWithoutCompletion"] = json!(true);
+        let patch = execution_patch(&old, &task).unwrap();
+        assert_eq!(patch, json!({"status":"closed"}));
+        let remote = json!({"name":"任务","status":"closed","closedDate":"2026-12-06 10:00:00"});
+        apply_execution_result("https://example.test", &mut task, &old, &remote, &patch).unwrap();
+        sync_execution_completion(&mut task, &remote);
+        assert_eq!(task["closedWithoutCompletion"], true);
+        assert!(task["completedAt"].is_null());
+        task["status"] = json!("doing");
+        sync_execution_completion(&mut task, &json!({"status":"doing"}));
+        assert!(task.get("closedWithoutCompletion").is_none());
     }
 
     #[tokio::test]
@@ -2267,5 +2634,83 @@ mod tests {
                 .unwrap_err()
                 .contains("状态")
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_remote_projects_are_filtered_and_pruned_on_sync() {
+        assert!(is_remote_deleted(&json!({"id": 1, "deleted": true})));
+        assert!(is_remote_deleted(&json!({"id": 1, "deleted": "1"})));
+        assert!(is_remote_deleted(&json!({"id": 1, "deleted": "true"})));
+        assert!(is_remote_deleted(&json!({"id": 1, "deleted": 1})));
+        assert!(!is_remote_deleted(&json!({"id": 1, "deleted": "0"})));
+        assert!(!is_remote_deleted(&json!({"id": 1, "deleted": false})));
+        assert!(!is_remote_deleted(&json!({"id": 1})));
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open_at(temporary.path().to_path_buf()).unwrap();
+        let connection = store.save("connection", json!({"name":"禅道"})).unwrap();
+        let connection_id = text(&connection, "id");
+
+        let (base, server) = server(vec![
+            page_body(
+                "v1",
+                "projects",
+                1,
+                2,
+                100,
+                json!([
+                    {"id": 645, "name": "昆仑山平台", "status": "wait"},
+                    {"id": 646, "name": "昆仑山平台", "status": "wait"}
+                ]),
+            ),
+            page_body("v1", "executions", 1, 0, 100, json!([])),
+            page_body(
+                "v1",
+                "projects",
+                1,
+                2,
+                100,
+                json!([
+                    {"id": 645, "name": "昆仑山平台", "status": "wait", "deleted": "1"},
+                    {"id": 646, "name": "昆仑山平台", "status": "wait", "deleted": "0"}
+                ]),
+            ),
+            page_body("v1", "executions", 1, 0, 100, json!([])),
+        ]);
+        let conn_config = json!({
+            "id": connection_id,
+            "baseUrl": base,
+            "apiVersion": "v1"
+        });
+        let adapter = Adapter::personal(&conn_config, "token".into()).unwrap();
+
+        let first = fetch_for_account(&adapter, Some("alice")).await.unwrap();
+        assert_eq!(first.projects.len(), 2);
+        let changes = merge(&store.snapshot().unwrap(), connection_id, first).unwrap();
+        store
+            .save_zentao_snapshot(changes, vec![], connection_id)
+            .unwrap();
+        assert_eq!(
+            store.snapshot().unwrap()["projects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let second = fetch_for_account(&adapter, Some("alice")).await.unwrap();
+        assert_eq!(second.projects.len(), 1);
+        assert_eq!(second.projects[0]["id"], 646);
+        let changes = merge(&store.snapshot().unwrap(), connection_id, second).unwrap();
+        store
+            .save_zentao_snapshot(changes, vec![], connection_id)
+            .unwrap();
+        let projects = store.snapshot().unwrap()["projects"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["remoteId"], "646");
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 }

@@ -11,6 +11,7 @@ import type { NatappAccountInput, NatappConfigureTargetInput, NatappFreeTunnelIn
 import type { PasswordVaultCopyField, PasswordVaultDraft, PasswordVaultEntry, PasswordVaultImportResult, PasswordVaultKind, PasswordVaultPreview, PasswordVaultVersion } from "./types";
 import type { BugDraft, ZentaoBug, ZentaoBugCreateOptions, ZentaoBugDraft } from "./types";
 import type { EntityKind, Base, Snapshot, StorageInfo, ZentaoTaskAssignment, ZentaoBugHistory, ZentaoAssignee, NatappState, NatappSaveInput, NatappLogs } from "./types";
+import type { TaskPageQuery, TaskPageResult } from "./task-page";
 export const native = isTauri();
 export const appVersion = version;
 export const emptySnapshot: Snapshot = {
@@ -233,6 +234,8 @@ export const api = {
     native
       ? command<Snapshot>("workspace_snapshot")
       : Promise.resolve(emptySnapshot),
+  taskPage: (query: TaskPageQuery) =>
+    command<TaskPageResult>("task_page", { query }),
   info: () =>
     native
       ? command<StorageInfo>("storage_info")
