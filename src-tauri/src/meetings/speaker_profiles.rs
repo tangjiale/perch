@@ -371,8 +371,10 @@ fn read_sample(conn: &Connection, id: &str, start: i64, end: i64) -> Result<Vec<
     for row in rows {
         let pcm = row.map_err(db)?;
         samples.extend(
-            pcm.chunks_exact(2)
-                .map(|bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0),
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&bytes| f32::from(i16::from_le_bytes(bytes)) / 32768.0),
         );
     }
     if samples.len() < (MIN_SAMPLE_MS * PCM_BYTES_PER_MS / 2) as usize {
