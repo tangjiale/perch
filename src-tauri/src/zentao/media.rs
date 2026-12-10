@@ -19,13 +19,27 @@ fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
+pub(super) fn attachment_placeholder(source: &str) -> Option<&str> {
+    if let Some(inner) = source
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+    {
+        return Some(inner);
+    }
+    // 备注里可能存的是 URL 编码后的花括号，只接受完整占位符。
+    let inner = source
+        .strip_prefix("%7B")
+        .or_else(|| source.strip_prefix("%7b"))?;
+    inner.strip_suffix("%7D").or_else(|| inner.strip_suffix("%7d"))
+}
+
 // 只提取已知禅道文件 ID，绝不直接请求 HTML 中提供的地址。
 fn file_id(base: &str, source: &str) -> Result<String, String> {
     let source = source.trim();
     if source.len() > 2048 {
         return Err("图片地址过长".into());
     }
-    if let Some(inner) = source.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+    if let Some(inner) = attachment_placeholder(source) {
         let (id, ext) = inner.split_once('.').ok_or("无效禅道图片引用")?;
         if !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.to_ascii_lowercase().as_str()) {
             return Err("不支持的图片格式".into());
@@ -955,11 +969,15 @@ pub(super) mod tests {
     #[tokio::test]
     async fn bug_image_download_resolves_same_site_source_and_returns_binary_data() {
         for directory in ["", "/zentao"] {
-            for representation in ["root", "absolute", "relative", "placeholder"] {
+            for representation in ["root", "absolute", "relative", "placeholder", "encoded"] {
                 let (mut bug, mut remote) = bug_fixture();
-                let steps = format!(
-                    r#"<p><img src="{directory}/index.php?m=file&amp;f=read&amp;fileID=708&amp;t=png"></p>"#
-                );
+                let steps = if representation == "encoded" {
+                    r#"<p><img src="%7B708.png%7D"></p>"#.into()
+                } else {
+                    format!(
+                        r#"<p><img src="{directory}/index.php?m=file&amp;f=read&amp;fileID=708&amp;t=png"></p>"#
+                    )
+                };
                 bug["steps"] = json!(steps);
                 remote["steps"] = bug["steps"].clone();
                 let (base, handle) = sequence_server(vec![
@@ -985,6 +1003,7 @@ pub(super) mod tests {
                     "root" => format!("{directory}/{path}"),
                     "absolute" => format!("{site_base}/{path}"),
                     "relative" => path.into(),
+                    "encoded" => "%7B708.png%7D".into(),
                     _ => "{708.png}".into(),
                 };
                 let image = read_bug_image(&test_adapter(&site_base), &site_base, &bug, &source)
@@ -1080,6 +1099,8 @@ pub(super) mod tests {
         let base = "https://example.test/zentao";
         for source in [
             "{708.png}",
+            "%7B708.png%7D",
+            "%7b708.png%7d",
             "index.php?m=file&f=read&t=png&fileID=708",
             "/zentao/file-read-708.png",
             "https://example.test/zentao/file-read-708.png",
@@ -1093,6 +1114,12 @@ pub(super) mod tests {
             "file:///tmp/file-read-708.png",
             "{0.png}",
             "{708.svg}",
+            "%7B0.png%7D",
+            "%7B708.svg%7D",
+            "%257B708.png%257D",
+            "%7B708.png%7D?download=1",
+            "https://evil.test/zentao/%7B708.png%7D",
+            "/zentao/%7B708.png%7D",
             "index.php?m=file&f=delete&fileID=708",
             "../file-read-708.png",
         ] {
@@ -1103,6 +1130,7 @@ pub(super) mod tests {
     fn only_description_images_authorize_download() {
         let base = "https://example.test/";
         assert!(referenced(base, r#"<p><img src="{708.png}" /></p>"#, "708"));
+        assert!(referenced(base, r#"<p><img src="%7B708.png%7D" /></p>"#, "708"));
         assert!(referenced(
             base,
             r#"<img src="index.php?m=file&amp;f=read&amp;t=png&amp;fileID=708">"#,

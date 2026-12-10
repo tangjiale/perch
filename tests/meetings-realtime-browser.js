@@ -91,7 +91,8 @@
   assert(findRow("开始会议。") === initialRow, "同 ID 的文字和说话人更新保留原来的行");
   window.__emitRealtime(lines);
   await until(() => findRow("继续。"));
-  const labels = rows().slice(0, 3).map((row) => row.querySelector("input").value);
+  const speakerName = (row) => row.querySelector(".meeting-segment-speaker").textContent.trim();
+  const labels = rows().slice(0, 3).map(speakerName);
   assert(window.__micActive && labels.join(",") === "说话人 1,说话人 2,说话人 1", "A/B/A 穿插发言复用相同的说话人编号");
   assert(document.querySelector('.meeting-tabs button[aria-current="page"] span').textContent === "5"
     && document.querySelector(".meeting-transcript-tools").textContent.includes("5 / 5 段"), "转录角标和列表计数包含历史与实时片段");
@@ -99,7 +100,7 @@
   assert(rows().length === 1 && findRow("我补充一下。"), "列表搜索包含实时片段");
   await fillSearch("");
   await filterSpeaker("说话人 1 · 2 段");
-  assert(rows().length === 2 && rows().every((row) => row.querySelector("input").value === "说话人 1"), "按说话人筛选实时片段");
+  assert(rows().length === 2 && rows().every((row) => speakerName(row) === "说话人 1"), "按说话人筛选实时片段");
   await filterSpeaker("全部说话人 · 5 段");
 
   emitEvent(firstSession, { type: "speakerError", message: "模拟说话人模型加载失败" });

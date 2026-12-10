@@ -571,6 +571,10 @@ pub(crate) fn load_live_speaker_models(
     Ok((diarizer, extractor))
 }
 
+pub(crate) fn speaker_embedding_model_id() -> &'static str {
+    SPEAKER_FILES[1].sha256
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechRecommendation {

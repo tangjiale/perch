@@ -51,7 +51,7 @@ export default function Modal({
         <h2 id={titleId} ref={titleRef} tabIndex={-1}>{title}</h2>
         <PopupCloseButton ref={closeRef} disabled={busy} onClick={onClose} />
       </header>
-      {children}
+      <div className="modal-body">{children}</div>
     </dialog>
   );
 }

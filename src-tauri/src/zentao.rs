@@ -769,20 +769,26 @@ fn verify_execution_baseline(
             && !baseline.is_null()
             && !description::field_matches(base, field, &remote[field], baseline)
         {
-            let label = match field {
-                "name" => "名称",
-                "status" => "状态",
-                "begin" => "开始日期",
-                "end" => "结束日期",
-                "desc" => "备注",
-                _ => "内容",
-            };
+            let label = execution_field_label(field);
             return Err(format!(
                 "禅道执行的{label}已被修改，请先重新同步并重新打开任务"
             ));
         }
     }
     Ok(())
+}
+
+fn execution_field_label(field: &str) -> &'static str {
+    match field {
+        "name" => "名称",
+        "project" => "所属项目",
+        "status" => "状态",
+        "begin" => "开始日期",
+        "end" => "结束日期",
+        "days" => "可用工作日",
+        "desc" => "备注",
+        _ => "内容",
+    }
 }
 
 fn apply_execution_result(
@@ -806,7 +812,10 @@ fn apply_execution_result(
             description::field_matches(base, field, &result[field], expected)
         };
         if !matches {
-            return Err("禅道已处理请求，但返回内容与修改不一致，请重新同步核对".into());
+            let label = execution_field_label(field);
+            return Err(format!(
+                "禅道已处理请求，但返回的{label}与提交值不一致，请先同步核对再编辑"
+            ));
         }
     }
     let status = execution_local_status(text(result, "status"))
@@ -1678,11 +1687,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn execution_description_expansion_keeps_conflict_and_result_checks() {
+    #[tokio::test]
+    async fn execution_description_expansion_keeps_conflict_and_result_checks() {
         let base = "https://example.test/zentao";
-        let raw = r#"<p>原文</p><img src="{708.png}" />"#;
-        let expanded = r#"<p>原文</p><img src="/zentao/file-read-708.png" />"#;
+        let raw = r#"<p>原文 https://docs.example.test/draft?a=1&amp;b=2</p><img src="{708.png}" /><p>http://preview.example.test:8082/demo 原型</p>"#;
+        let expanded = r#"<p>原文 <a href="https://docs.example.test/draft?a=1&amp;b=2" target="_blank">https://docs.example.test/draft?a=1&amp;b=2</a></p><img onload="setImageSize(this,0)" src="/zentao/file-read-708.png" /><p><a href="http://preview.example.test" target="_blank">http://preview.example.test</a>:8082/demo 原型</p>"#;
         let old = json!({"title":"原名","remoteStatus":"doing","remoteDescription":raw});
         let remote = json!({"name":"原名","status":"doing","desc":expanded,"project":3,"PM":{"account":"me"}});
         let patch = json!({"desc":raw.replace("原文", "新文")});
@@ -1707,13 +1716,28 @@ mod tests {
         .unwrap_err()
         .contains("状态已被修改"));
         let mut result = remote.clone();
-        result["desc"] = json!(expanded.replace("原文", "新文"));
+        result["id"] = json!(42);
+        result["desc"] = json!(expanded
+            .replace("原文", "新文")
+            .replace(r#" onload="setImageSize(this,0)""#, ""));
+        let (server_url, server) = auth_server(vec![(200, result)]);
+        let adapter =
+            Adapter::personal(&json!({"baseUrl":server_url}), "test-token".into()).unwrap();
+        let mut result = adapter.execution_request("42", Some(&patch)).await.unwrap();
+        let request = server.join().unwrap().pop().unwrap();
+        assert!(request.starts_with("PUT /api.php/v1/executions/42 HTTP/1.1"));
+        let sent: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(sent, patch);
         let mut saved = old.clone();
         apply_execution_result(base, &mut saved, &old, &result, &patch).unwrap();
         assert_eq!(saved["remoteDescription"], result["desc"]);
         assert_eq!(saved["notes"], result["desc"]);
         result["desc"] = json!(expanded.replace("原文", "错误返回"));
-        assert!(apply_execution_result(base, &mut saved, &old, &result, &patch).is_err());
+        assert!(
+            apply_execution_result(base, &mut saved, &old, &result, &patch)
+                .unwrap_err()
+                .contains("返回的备注与提交值不一致")
+        );
     }
 
     #[test]

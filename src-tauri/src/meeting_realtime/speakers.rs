@@ -1,6 +1,9 @@
 //! 用有限长度的滚动音频判断发言区间，整个录音会话内复用说话人编号。
 use super::{Events, Session, SAMPLE_RATE};
-use crate::meeting_speech;
+use crate::{
+    meeting_speech,
+    meetings::speaker_profiles::{embedding, matching_name, normalize, VoiceProfile},
+};
 use sherpa_onnx::{OfflineSpeakerDiarization, RecognizerResult, SpeakerEmbeddingExtractor};
 use std::{
     collections::HashMap,
@@ -18,6 +21,7 @@ const LOOKAHEAD_MS: i64 = 600;
 const REVISION_MS: i64 = 2_400;
 const MIN_VOICE_MS: i64 = 700;
 const MIN_NEW_SPEAKER_MS: i64 = 1_200;
+const MIN_PROFILE_MATCH_MS: i64 = 1_800;
 const MAX_SPEAKERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +180,12 @@ fn run(
             continue;
         };
         let turns = analyze_window(&diarizer, &extractor, &window, &mut roster);
+        let profiles = session
+            .profiles
+            .lock()
+            .map_err(|_| "说话人档案暂不可用")?
+            .clone();
+        let names = roster.recognized_names(&profiles);
         let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
         if current.ended || session.cancelled.load(Ordering::Acquire) {
             break;
@@ -184,7 +194,11 @@ fn run(
         let settled = (!window.final_window).then_some(confirmed_ms);
         let advanced = current.speaker_settled_ms != settled;
         current.speaker_settled_ms = settled;
-        if (changed || advanced) && (!current.segments.is_empty() || current.partial.is_some()) {
+        let names_changed = current.recognized_names != names;
+        current.recognized_names = names;
+        if (changed || advanced || names_changed)
+            && (!current.segments.is_empty() || current.partial.is_some())
+        {
             events.preview(&current);
         }
         if window.final_window {
@@ -275,17 +289,12 @@ fn analyze_window(
                 .filter(|&&(from, to, id)| id == cluster && to - from >= MIN_VOICE_MS)
                 .max_by_key(|&&(from, to, _)| to - from)?;
             let duration_ms = to - from;
-            let stream = extractor.create_stream()?;
             let (from, to) = (from as usize, to as usize);
-            stream.accept_waveform(
-                SAMPLE_RATE,
+            let voice = embedding(
+                extractor,
                 &window.samples[from * SAMPLES_PER_MS..to * SAMPLES_PER_MS],
-            );
-            stream.input_finished();
-            if !extractor.is_ready(&stream) {
-                return None;
-            }
-            roster.identify(extractor.compute(&stream)?, duration_ms)
+            )?;
+            roster.identify(voice, duration_ms)
         });
     }
     clean
@@ -331,7 +340,13 @@ fn exclusive_regions(regions: &[(i64, i64, i32)]) -> Vec<(i64, i64, i32)> {
 
 struct Roster {
     last_id: u32,
-    voices: Vec<(u32, Vec<f32>)>,
+    voices: Vec<Voice>,
+}
+
+struct Voice {
+    id: u32,
+    vector: Vec<f32>,
+    longest_ms: i64,
 }
 
 impl Roster {
@@ -346,8 +361,8 @@ impl Roster {
         normalize(&mut voice)?;
         let mut best = (0, -1.0_f32);
         let mut next = -1.0_f32;
-        for (index, (_, profile)) in self.voices.iter().enumerate() {
-            let score: f32 = profile.iter().zip(&voice).map(|(a, b)| a * b).sum();
+        for (index, profile) in self.voices.iter().enumerate() {
+            let score: f32 = profile.vector.iter().zip(&voice).map(|(a, b)| a * b).sum();
             if score > best.1 {
                 next = best.1;
                 best = (index, score);
@@ -356,30 +371,39 @@ impl Roster {
             }
         }
         if best.1 >= 0.56 && best.1 - next >= 0.08 {
-            let (id, profile) = &mut self.voices[best.0];
-            for (mean, value) in profile.iter_mut().zip(voice) {
+            let profile = &mut self.voices[best.0];
+            for (mean, value) in profile.vector.iter_mut().zip(voice) {
                 *mean = 0.85 * *mean + 0.15 * value;
             }
-            normalize(profile)?;
-            return Some(*id);
+            normalize(&mut profile.vector)?;
+            profile.longest_ms = profile.longest_ms.max(duration_ms);
+            return Some(profile.id);
         }
         // 短声纹可复用已知编号，创建新编号则需要更长的稳定发言。
         if duration_ms < MIN_NEW_SPEAKER_MS || best.1 > 0.40 || self.voices.len() >= MAX_SPEAKERS {
             return None;
         }
         self.last_id = self.last_id.checked_add(1)?;
-        self.voices.push((self.last_id, voice));
+        self.voices.push(Voice {
+            id: self.last_id,
+            vector: voice,
+            longest_ms: duration_ms,
+        });
         Some(self.last_id)
     }
-}
 
-fn normalize(vector: &mut [f32]) -> Option<()> {
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if !norm.is_finite() || norm <= f32::EPSILON {
-        return None;
+    fn recognized_names(&self, profiles: &[VoiceProfile]) -> HashMap<String, String> {
+        self.voices
+            .iter()
+            .filter_map(|voice| {
+                if voice.longest_ms < MIN_PROFILE_MATCH_MS {
+                    return None;
+                }
+                let name = matching_name(&voice.vector, profiles)?;
+                Some((speaker_key(voice.id), name.to_owned()))
+            })
+            .collect()
     }
-    vector.iter_mut().for_each(|value| *value /= norm);
-    Some(())
 }
 
 #[cfg(test)]

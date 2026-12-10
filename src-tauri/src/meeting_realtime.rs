@@ -1,7 +1,10 @@
 //! 本机流式识别只读取已写入 SQLite 的会议音频。推理在阻塞线程上运行。
 use crate::{
     meeting_speech::{self, r2t2, MeetingSpeechModel},
-    meetings,
+    meetings::{
+        self,
+        speaker_profiles::{self, VoiceProfile},
+    },
     storage::Store,
     AppState,
 };
@@ -11,7 +14,7 @@ use serde_json::{json, Value};
 use sherpa_onnx::{OnlineRecognizer, OnlineStream};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -54,6 +57,8 @@ struct Session {
     offset: i64,
     first_sequence: i64,
     tx: mpsc::Sender<Command>,
+    events: Option<Events>,
+    profiles: Mutex<Arc<[VoiceProfile]>>,
     result: Mutex<Transcript>,
     stopping: AtomicBool,
     cancelled: AtomicBool,
@@ -74,9 +79,18 @@ struct Transcript {
     turns: Vec<Turn>,
     coarse_timing: bool,
     speaker_settled_ms: Option<i64>,
+    recognized_names: HashMap<String, String>,
+    manual_speakers: Vec<ManualSpeaker>,
     processed: i64,
     error: Option<String>,
     ended: bool,
+}
+
+struct ManualSpeaker {
+    key: String,
+    name: String,
+    start_ms: i64,
+    end_ms: i64,
 }
 
 enum Command {
@@ -114,6 +128,85 @@ fn get(workspace: &str, id: &str, session_id: &str) -> Result<Arc<Session>, Stri
         return Err("实时转录会话已变化".into());
     }
     Ok(session.clone())
+}
+
+pub(crate) fn refresh_speaker_profiles(
+    workspace: &str,
+    generation: &Path,
+    profiles: Arc<[VoiceProfile]>,
+) {
+    if let Ok(all) = sessions().lock() {
+        for ((owner, _), session) in all.iter() {
+            if owner == workspace && session.generation == generation {
+                if let Ok(mut current) = session.profiles.lock() {
+                    *current = profiles.clone();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn mark_live_speaker(
+    store: &Store,
+    meeting: &str,
+    session_id: &str,
+    segment_id: &str,
+    (start_ms, end_ms): (i64, i64),
+    name: &str,
+    saved_names: &serde_json::Map<String, Value>,
+) -> Result<(i64, i64), String> {
+    let session = get(&store.workspace_id, meeting, session_id)?;
+    if session.generation != store.generation {
+        return Err("工作空间已恢复或切换，请重新打开会议".into());
+    }
+    let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
+    if current.ended && session.stopping.load(Ordering::Acquire) {
+        return Err("实时转录已收尾，请在已保存的转录中标记".into());
+    }
+    let entries = current.live_entries(session_id, session.offset);
+    let entry = entries
+        .iter()
+        .find(|entry| {
+            let shared = overlap(entry, start_ms, end_ms);
+            let longest = (entry.end_ms - entry.start_ms).max(end_ms - start_ms);
+            entry.id == segment_id
+                && (entry.start_ms == start_ms || (shared > 0 && shared * 2 >= longest))
+        })
+        .ok_or("此转录片段的边界已变化，请重新选择")?;
+    let start = entry.start_ms.max(start_ms);
+    let end = entry.end_ms.min(end_ms).max(start);
+    let speaker = entry
+        .speaker
+        .clone()
+        .unwrap_or_else(speaker_profiles::manual_key);
+    if let Some(mark) = current
+        .manual_speakers
+        .iter_mut()
+        .find(|mark| mark.key == speaker)
+    {
+        mark.name = name.into();
+    } else {
+        let new_names = current
+            .manual_speakers
+            .iter()
+            .filter(|mark| !saved_names.contains_key(&mark.key))
+            .count();
+        if !saved_names.contains_key(&speaker)
+            && saved_names.len() + new_names >= meetings::MAX_SPEAKER_NAMES
+        {
+            return Err("本场会议已达到说话人标记上限".into());
+        }
+        current.manual_speakers.push(ManualSpeaker {
+            key: speaker,
+            name: name.into(),
+            start_ms: start,
+            end_ms: end,
+        });
+    }
+    if let Some(events) = &session.events {
+        events.preview(&current);
+    }
+    Ok((start, end))
 }
 
 // 启动失败、收尾出错或调用被取消时均释放会话。阻塞推理会在当前解码步结束后退出。
@@ -169,6 +262,7 @@ impl Events {
             .collect::<Vec<_>>()
             .join("\n"));
         event["lines"] = json!(entries);
+        event["speakerNames"] = json!(current.speaker_names());
         let _ = self.channel.send(event);
     }
 }
@@ -182,6 +276,10 @@ struct TranscriptEntry {
     speaker: Option<String>,
     start_ms: i64,
     end_ms: i64,
+}
+
+fn overlap(entry: &TranscriptEntry, start: i64, end: i64) -> i64 {
+    (entry.end_ms.min(end) - entry.start_ms.max(start)).max(0)
 }
 
 struct Line<'a> {
@@ -284,15 +382,25 @@ impl Transcript {
             drop(draft);
             lines.extend(active);
         }
-        Self::render(lines, session, offset)
+        self.render(lines, session, offset)
     }
 
     fn entries(&self, session: &str, offset: i64) -> Vec<TranscriptEntry> {
-        Self::render(self.lines(), session, offset)
+        self.render(self.lines(), session, offset)
     }
 
-    fn render(lines: Vec<Line<'_>>, session: &str, offset: i64) -> Vec<TranscriptEntry> {
-        lines
+    fn speaker_names(&self) -> HashMap<String, String> {
+        let mut names = self.recognized_names.clone();
+        names.extend(
+            self.manual_speakers
+                .iter()
+                .map(|mark| (mark.key.clone(), mark.name.clone())),
+        );
+        names
+    }
+
+    fn render(&self, lines: Vec<Line<'_>>, session: &str, offset: i64) -> Vec<TranscriptEntry> {
+        let mut entries: Vec<_> = lines
             .into_iter()
             .enumerate()
             .map(|(index, line)| TranscriptEntry {
@@ -302,7 +410,22 @@ impl Transcript {
                 start_ms: offset + line.start_ms,
                 end_ms: offset + line.end_ms,
             })
-            .collect()
+            .collect();
+        // 实时尾段可能重切，按选中时的时间范围落到重叠最多的一段。
+        for mark in &self.manual_speakers {
+            let anchor = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let duration = overlap(entry, mark.start_ms, mark.end_ms);
+                    (duration > 0 || entry.start_ms == mark.start_ms).then_some((index, duration))
+                })
+                .max_by_key(|&(index, duration)| (duration, std::cmp::Reverse(index)));
+            if let Some((index, _)) = anchor {
+                entries[index].speaker = Some(mark.key.clone());
+            }
+        }
+        entries
     }
 }
 
@@ -400,7 +523,7 @@ pub async fn meeting_realtime_start(
     }
     let (tx, rx) = mpsc::channel(2);
     let session_key = key(&workspace_id, &id);
-    let (session, path, speaker_setup) = {
+    let (session, path, speaker_setup, profile_error) = {
         // 持有 Store 时登记，防止会议编辑、删除和工作空间迁移越过检查。
         let store = state.store.lock().map_err(|e| e.to_string())?;
         meetings::context(&store, &workspace_id, &store.generation)?;
@@ -416,13 +539,30 @@ pub async fn meeting_realtime_start(
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        let (profiles, profile_error): (Arc<[VoiceProfile]>, _) = if diarization {
+            match speaker_profiles::recognition_profiles(&conn, &workspace_id) {
+                Ok(profiles) => (profiles, None),
+                Err(error) => (Arc::from([]), Some(error)),
+            }
+        } else {
+            (Arc::from([]), None)
+        };
+        let events = Events {
+            channel: on_event,
+            workspace: workspace_id,
+            meeting: id,
+            session: session_id.clone(),
+            offset: value["durationMs"].as_i64().ok_or("录音时长无效")?,
+        };
         let session = Arc::new(Session {
             id: session_id,
             model,
             generation: store.generation.clone(),
-            offset: value["durationMs"].as_i64().ok_or("录音时长无效")?,
+            offset: events.offset,
             first_sequence: sequence,
             tx,
+            events: Some(events),
+            profiles: Mutex::new(profiles),
             result: Mutex::new(Transcript {
                 coarse_timing: model.audio_cpp_model().is_some(),
                 ..Transcript::default()
@@ -445,6 +585,7 @@ pub async fn meeting_realtime_start(
                     last_speaker_id(&value),
                 )
             }),
+            profile_error,
         )
     };
     let mut cleanup = SessionCleanup {
@@ -454,14 +595,7 @@ pub async fn meeting_realtime_start(
     };
     let (ready, startup) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let events = Events {
-            channel: on_event,
-            workspace: workspace_id,
-            meeting: id,
-            session: session.id.clone(),
-            offset: session.offset,
-        };
-        run(&path, session, rx, ready, events, speaker_setup);
+        run(&path, session, rx, ready, speaker_setup, profile_error);
     });
     tokio::time::timeout(Duration::from_secs(45), startup)
         .await
@@ -715,8 +849,8 @@ fn run(
     session: Arc<Session>,
     mut rx: mpsc::Receiver<Command>,
     ready: oneshot::Sender<Result<(), String>>,
-    events: Events,
     speaker_setup: Option<(Result<PathBuf, String>, u32)>,
+    profile_error: Option<String>,
 ) {
     let _model_guard = match meeting_speech::model_read_lock(path) {
         Ok(guard) => guard,
@@ -735,6 +869,12 @@ fn run(
     let mut decoder = Decoder::new(engine);
     if session.cancelled.load(Ordering::Acquire) || ready.send(Ok(())).is_err() {
         return;
+    }
+    let Some(events) = session.events.as_ref() else {
+        return;
+    };
+    if let Some(error) = profile_error {
+        events.send("speakerError", &format!("无法读取已保存的声纹，{error}"));
     }
     if let Some((path, last_id)) = speaker_setup {
         match path {
@@ -764,7 +904,7 @@ fn run(
                         let _ = ack.send(Err("实时音频片段顺序无效，请停止录音后重新转录".into()));
                         continue;
                     }
-                    let result = decoder.feed(&pcm, &session, &events);
+                    let result = decoder.feed(&pcm, &session, events);
                     if result.is_ok() {
                         expected += 1;
                         session
@@ -776,7 +916,7 @@ fn run(
                     let _ = ack.send(result.clone());
                     result?;
                 }
-                Command::Stop => return decoder.finish(&session, &events),
+                Command::Stop => return decoder.finish(&session, events),
             }
         }
         Ok(())
@@ -899,6 +1039,26 @@ fn commit_result(
     let entries = current.entries(&session.id, session.offset);
     for entry in &entries {
         meetings::insert_segment(&tx, id, &json!(entry), Some(&entry.id))?;
+    }
+    let names = value["speakerNames"]
+        .as_object_mut()
+        .ok_or("会议说话人格式无效")?;
+    let used: HashSet<_> = entries
+        .iter()
+        .filter_map(|entry| entry.speaker.as_deref())
+        .collect();
+    for mark in &current.manual_speakers {
+        if used.contains(mark.key.as_str()) {
+            names.insert(mark.key.clone(), json!(mark.name));
+        }
+    }
+    for (speaker, name) in &current.recognized_names {
+        if names.len() >= meetings::MAX_SPEAKER_NAMES {
+            break;
+        }
+        if used.contains(speaker.as_str()) {
+            names.entry(speaker.clone()).or_insert_with(|| json!(name));
+        }
     }
     drop(current);
     if !entries.is_empty() {

@@ -65,6 +65,10 @@
   overflow: auto;
   margin-top: 12px;
 }
+.meetings-page .meeting-speaker-manage {
+  justify-content: flex-start;
+  margin-top: 8px;
+}
 .meeting-list-item {
   width: 100%;
   display: flex !important;
@@ -534,13 +538,65 @@
 .meeting-segment time {
   font-variant-numeric: tabular-nums;
 }
-.meeting-segment input {
-  width: 100%;
-  font-size: 12px;
-  border: 1px solid transparent;
-  padding: 3px;
+.meetings-page .meeting-segment-speaker {
+  justify-content: flex-start;
+  align-self: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--lg-border);
+  border-radius: var(--lg-radius-card);
   background: transparent;
-  color: inherit;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.meeting-segment-speaker svg {
+  flex: none;
+}
+.meeting-segment-speaker span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.meetings-page .meeting-segment-speaker:hover:not(:disabled) {
+  background: var(--lg-card-hover-bg);
+  border-color: var(--lg-border-strong);
+}
+.meeting-speaker-form {
+  display: grid;
+  gap: 10px;
+}
+.meeting-speaker-form > input,
+.meeting-speaker-form > .glass-select-trigger {
+  width: 100%;
+}
+.meeting-speaker-form p {
+  margin-block: 0;
+}
+.meeting-speaker-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block-end: 4px;
+}
+.meeting-speaker-profiles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.meeting-speaker-profiles > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--lg-border);
+}
+.meeting-speaker-profiles > li:last-child {
+  border-bottom: 0;
+}
+.meeting-speaker-profiles > li > span {
+  overflow-wrap: anywhere;
 }
 .meeting-segment textarea {
   align-self: start;
@@ -554,7 +610,6 @@
   color: inherit;
   padding: 3px 6px;
 }
-.meeting-segment input:hover,
 .meeting-segment textarea:hover {
   border-color: var(--line);
 }
@@ -697,8 +752,8 @@
     flex-direction: row;
     align-items: center;
   }
-  .meeting-segment input {
-    max-width: 150px;
+  .meetings-page .meeting-segment-speaker {
+    align-self: auto;
   }
   .meetings-page .meeting-tabs > button {
     gap: 5px;

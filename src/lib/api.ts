@@ -46,6 +46,22 @@ export interface MeetingRealtimeEvent {
   type: "delta" | "error" | "speakerError";
   text?: string; message?: string;
   lines?: MeetingSegment[];
+  speakerNames?: Record<string, string>;
+}
+export interface MeetingSpeakerProfile {
+  id: string;
+  name: string;
+  revision: number;
+}
+export interface MeetingSpeakerMark {
+  segmentId: string;
+  startMs: number;
+  endMs: number;
+  sessionId?: string;
+  revision?: number;
+  name?: string;
+  profileId?: string;
+  remember: boolean;
 }
 export interface MeetingSpeechStatus {
   state: "missing" | "downloading" | "ready" | "error";
@@ -151,6 +167,14 @@ export const api = {
     command<MeetingSpeechStatus>("uninstall_meeting_speech_model", { model }),
   meetingDiarize: (workspaceId: string, id: string, revision: number) =>
     command<{ meeting: Meeting; assigned: number }>("meeting_diarize", { workspaceId, id, revision }),
+  meetingSpeakerProfiles: (workspaceId: string) =>
+    command<MeetingSpeakerProfile[]>("meeting_speaker_profiles", { workspaceId }),
+  meetingSpeakerProfileRename: (workspaceId: string, profileId: string, revision: number, name: string) =>
+    command<MeetingSpeakerProfile>("meeting_speaker_profile_rename", { workspaceId, profileId, revision, name }),
+  meetingSpeakerProfileDelete: (workspaceId: string, profileId: string, revision: number) =>
+    command<void>("meeting_speaker_profile_delete", { workspaceId, profileId, revision }),
+  meetingMarkSpeaker: (workspaceId: string, id: string, request: MeetingSpeakerMark) =>
+    command<{ meeting: Meeting; warning?: string }>("meeting_mark_speaker", { workspaceId, id, request }),
   meetingSpeechPreferences: (workspaceId: string) =>
     command<MeetingSpeechPreferences>("meeting_speech_preferences", { workspaceId }),
   saveMeetingSpeechPreferences: (workspaceId: string, value: MeetingSpeechPreferences) =>

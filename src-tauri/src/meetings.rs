@@ -11,8 +11,10 @@ const MAX_PCM: usize = 16000 * 2 * 60 * 120;
 const GROUP_PCM: usize = 20 * 1024 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const CONFLICT: &str = "会议已被修改，请刷新后重试";
+pub(crate) const MAX_SPEAKER_NAMES: usize = 500;
 mod workflow;
 pub(crate) mod speakers;
+pub(crate) mod speaker_profiles;
 pub(crate) use workflow::add_marker;
 fn db(error: rusqlite::Error) -> String {
     error.to_string()
@@ -63,6 +65,9 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Value, String> {
         .map_err(db)?
         .ok_or("会议不存在")?;
     let mut value: Value = serde_json::from_str(&raw).map_err(|_| "会议记录损坏")?;
+    if value["speakerNames"].is_null() {
+        value["speakerNames"] = json!({});
+    }
     let (count, duration): (i64, i64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(duration_ms),0) FROM meeting_audio_chunks WHERE meeting_id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(db)?;
     value["audioChunks"] = json!(count);
     value["durationMs"] = json!(duration);
@@ -156,7 +161,7 @@ fn save(store: &Store, workspace_id: &str, mut value: Value) -> Result<Value, St
         .get("speakerNames")
         .and_then(Value::as_object)
         .ok_or("说话人命名无效")?;
-    if names.len() > 500 {
+    if names.len() > MAX_SPEAKER_NAMES {
         return Err("说话人数超过限制".into());
     }
     for (key, name) in names {
