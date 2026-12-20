@@ -170,3 +170,67 @@ it("44.1kHz 输入的实时分片保持精确一秒，音频回调余量不重�
     expect(new DataView(bytes.buffer).getUint32(40, true)).toBe(32000);
   }
 });
+
+it("实时识别阻塞时继续落盘，停止后按保存顺序排空识别队列", async () => {
+  const mic = mockMicrophone();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  const saved: string[] = [], pushed: string[] = [];
+  const fail = vi.fn();
+  const recorder = new MeetingRecorder(async (id) => { saved.push(id); }, fail, 0.16, undefined, {
+    push: async (id) => { pushed.push(id); await wait; },
+    failed: fail,
+  });
+  await recorder.start();
+  for (let i = 0; i < 40; i++) {
+    mic.emit(2560);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+  }
+  await vi.waitFor(() => expect(saved).toHaveLength(40));
+  expect(pushed).toEqual([saved[0]]);
+  expect(mic.trackStop).not.toHaveBeenCalled();
+  mic.emit(64);
+  const stopping = recorder.stop();
+  expect(mic.trackStop).toHaveBeenCalledOnce();
+  release();
+  await stopping;
+  expect(saved).toHaveLength(41);
+  expect(pushed).toEqual(saved);
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it("实时识别失败只报告一次，继续保存后续录音且不重放", async () => {
+  const mic = mockMicrophone(), failed = vi.fn(), stop = vi.fn();
+  const saved = vi.fn(async () => {});
+  const push = vi.fn(async () => { throw new Error("识别超时"); });
+  const recorder = new MeetingRecorder(saved, stop, 0.16, undefined, { push, failed });
+  await recorder.start();
+  mic.emit(2560);
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+  mic.emit(5120);
+  await recorder.stop();
+  expect(saved).toHaveBeenCalledTimes(3);
+  expect(push).toHaveBeenCalledOnce();
+  expect(stop).not.toHaveBeenCalled();
+});
+
+it("识别队列超限仅中断识别，保存仍继续且停止时不重放积压请求", async () => {
+  const mic = mockMicrophone(), failed = vi.fn(), stop = vi.fn();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  const saved = vi.fn(async () => {});
+  const push = vi.fn(() => wait);
+  const recorder = new MeetingRecorder(saved, stop, 0.16, undefined, { push, failed });
+  await recorder.start();
+  for (let i = 0; i < 200; i++) {
+    mic.emit(2560);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+  }
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+  expect(mic.trackStop).not.toHaveBeenCalled();
+  release();
+  await recorder.stop();
+  expect(saved).toHaveBeenCalledTimes(200);
+  expect(push).toHaveBeenCalledOnce();
+  expect(stop).not.toHaveBeenCalled();
+});

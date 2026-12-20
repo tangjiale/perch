@@ -774,3 +774,21 @@
   height: 100%;
   min-height: 0;
 }
+
+.meeting-voice-sample {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.meeting-voice-sample label {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.meeting-voice-sample input[type="range"],
+.meeting-voice-sample audio {
+  min-width: 0;
+  width: 100%;
+  accent-color: var(--command);
+}

@@ -78,6 +78,7 @@ interface SpeakerTarget {
   startMs: number;
   endMs: number;
   initialName: string;
+  retry?: boolean;
 }
 
 const speechStatusLabels: Record<MeetingSpeechStatus["state"], string> = {
@@ -195,7 +196,15 @@ export default function Meetings({
   const [speakerDialog, setSpeakerDialog] = useState<
     { workspaceId: string; target?: SpeakerTarget } | undefined
   >();
-  const [speakerWarning, setSpeakerWarning] = useState<{ meetingId: string; message: string }>();
+  const [speakerWarning, setSpeakerWarning] = useState<{ target: SpeakerTarget; message: string }>();
+  const [diarizing, setDiarizing] = useState<string>();
+  const [diarizeSeconds, setDiarizeSeconds] = useState(0);
+  useEffect(() => {
+    if (!diarizing) return;
+    const start = Date.now();
+    const timer = window.setInterval(() => setDiarizeSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [diarizing]);
   const speakerMarkPromise = useRef<ReturnType<typeof api.meetingMarkSpeaker> | undefined>(undefined);
   const chunkTranscriptionPromise = useRef<Promise<void> | undefined>(undefined);
   const [markerText, setMarkerText] = useState("");
@@ -450,6 +459,7 @@ export default function Meetings({
     updatePendingTranscripts(() => []);
     setSpeakerDialog(undefined);
     setSpeakerWarning(undefined);
+    setDiarizing(undefined);
     setSpeakerError("");
     setRealtimeStatus("");
     if (native) void loadMeetings();
@@ -457,15 +467,17 @@ export default function Meetings({
       mounted.current = false;
       epoch.current++;
       const active = session.current;
+      const pendingMark = speakerMarkPromise.current;
       session.current = undefined;
       const rec = recorder.current;
       recorder.current = undefined;
-      void (async () => {
+      if (!stopping.current) void (async () => {
         try {
           await rec?.stop();
         } catch (e) {
           notify(`录音收尾失败：${String(e)}`);
         }
+        await pendingMark?.catch(() => undefined);
         if (active)
           await api
             .meetingRealtimeStop(
@@ -707,24 +719,7 @@ export default function Meetings({
             clearAudio();
             accept(saved);
           }
-          if (method === "realtime" && active && !active.failed) {
-            try {
-              await api.meetingRealtimePush(
-                workspaceId,
-                id,
-                active.sessionId,
-                chunkId,
-              );
-            } catch (e) {
-              active.failed = true;
-              if (valid()) {
-                setRealtimeStatus(
-                  "实时转录已中断，录音继续保存",
-                );
-                fail(`音频已保存，但实时转录失败：${String(e)}`);
-              }
-            }
-          } else if (method === "chunks" && !transcriptionFailed) {
+          if (method === "chunks" && !transcriptionFailed) {
             // 分片识别使用会议版本锁；已有打点先落库，识别期间不再写入标记。
             chunkTranscriptionLock.current = true;
             if (valid()) setChunkTranscribing(true);
@@ -756,6 +751,20 @@ export default function Meetings({
         },
         method === "realtime" ? 0.16 : 10,
         inputDeviceId,
+        active ? {
+          push: async (chunkId) => {
+            if (active && !active.failed)
+              await api.meetingRealtimePush(workspaceId, id, active.sessionId, chunkId);
+          },
+          failed: (error) => {
+            if (!active || active.failed) return;
+            active.failed = true;
+            if (valid()) {
+              setRealtimeStatus("实时转录已中断，录音继续保存");
+              fail(`音频已保存，但实时转录失败：${String(error)}`);
+            }
+          },
+        } : undefined,
       );
       recorder.current = rec;
       await rec.start();
@@ -804,12 +813,28 @@ export default function Meetings({
     });
   }
   async function recognizeSpeakers() {
-    if (!current || !speakerModelReady || dirty || locked) return;
-    await run("正在识别说话人…", async () => {
+    if (!current || !speakerModelReady || dirty || locked || diarizing) return;
+    const token = epoch.current;
+    const valid = () => mounted.current && epoch.current === token;
+    setDiarizeSeconds(0);
+    setDiarizing(current.id);
+    setError("");
+    try {
       const result = await api.meetingDiarize(workspaceId, current.id, current.revision);
-      accept(result.meeting);
+      if (!valid()) return;
+      // 后台识别期间可以浏览其他会议或继续校对。只合并发起时同一版本的草稿。
+      const latest = currentRef.current;
+      const draft = latest && latest.id === current.id && latest.revision === current.revision && latest !== current
+        ? { baseline: current, value: latest } : undefined;
+      accept(result.meeting, draft);
       notify(result.assigned ? `已标注 ${result.assigned} 段说话人` : "暂无可新增的说话人标注");
-    });
+    } catch (error) {
+      if (!valid()) return;
+      if (currentRef.current?.id === current.id) fail(error);
+      else notify(String(error));
+    } finally {
+      if (valid()) setDiarizing(undefined);
+    }
   }
   function speakerSegment(meeting: Meeting | undefined, target: SpeakerTarget) {
     if (meeting?.id !== target.meetingId) return;
@@ -857,8 +882,11 @@ export default function Meetings({
       if (!valid()) return;
       accept(result.meeting, draft);
       setSpeakerDialog(undefined);
-      setSpeakerWarning(result.warning ? { meetingId: target.meetingId, message: result.warning } : undefined);
-      notify(result.warning || "已保存说话人标记");
+      setSpeakerWarning(result.warning ? {
+        target: { ...target, initialName: choice.name ?? target.initialName, retry: true },
+        message: result.warning,
+      } : undefined);
+      notify(result.warning || (result.remembered ? "声纹已保存，可在说话人管理中查看" : "已保存本次说话人标记"));
     } catch (cause) {
       if (valid() && !sessionId && /会议已被修改/.test(String(cause))) {
         const latest = (await api.meetingList(workspaceId).catch(() => []))
@@ -1534,10 +1562,16 @@ export default function Meetings({
                   )}
                   {!activeMode && current.audioChunks > 0 && current.segments.length > 0 && localDiarization && (
                     <section className="meeting-retranscribe-bar" aria-label="本机说话人识别">
-                      <button disabled={locked || dirty || !speakerModelReady} onClick={() => void recognizeSpeakers()}>
+                      <button disabled={locked || dirty || !speakerModelReady || !!diarizing || current.segments.every((s) => !!s.speaker)} onClick={() => void recognizeSpeakers()}>
                         <AudioLines size={15} />识别说话人
                       </button>
-                      <span className="meeting-hint">为可以确认的转录片段补标说话人。</span>
+                      <span className="meeting-hint" role="status">
+                        {diarizing === current.id
+                          ? `正在后台识别说话人，已用 ${diarizeSeconds} 秒，可继续浏览和校对。`
+                          : diarizing ? "另一场会议正在识别说话人。"
+                          : current.segments.every((s) => !!s.speaker) ? "所有转录片段均已标记说话人。"
+                          : "只补标已有转录中的说话人，不会补录文字或保存声纹。"}
+                      </span>
                     </section>
                   )}
                   {!!current.markers?.length && (
@@ -1567,9 +1601,15 @@ export default function Meetings({
                   )}
                   {transcriptSegments.length > 0 && (
                     <>
-                      {speakerWarning?.meetingId === current.id && (
+                      {speakerWarning?.target.meetingId === current.id && (
                         <p className="meeting-notice" role="status">
-                          {speakerWarning.message} 可稍后打开该段，重新勾选“记住声纹”。
+                          {speakerWarning.message} 本次未新增说话人档案。
+                          {speakerModelReady && speakerSegment(current, speakerWarning.target) && (
+                            <button type="button" disabled={!canMarkSpeaker}
+                              onClick={() => setSpeakerDialog({ workspaceId, target: speakerWarning.target })}>
+                              重新选段登记
+                            </button>
+                          )}
                         </p>
                       )}
                       <div className="meeting-transcript-tools">
@@ -1825,6 +1865,8 @@ export default function Meetings({
             <MeetingSpeakerMarkDialog
               key={`${workspaceId}:${speakerTarget.meetingId}:${speakerTarget.segmentId}`}
               workspaceId={workspaceId}
+              meetingId={speakerTarget.meetingId}
+              retry={!!speakerTarget.retry}
               initialName={speakerTarget.initialName}
               startMs={speakerTarget.startMs}
               endMs={speakerTarget.endMs}

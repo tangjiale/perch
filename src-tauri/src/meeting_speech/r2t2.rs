@@ -45,6 +45,8 @@ impl AudioCppModel {
     fn extra_args(self) -> &'static [&'static str] {
         match self {
             Self::R2t2 => &[
+                "--language",
+                "Chinese",
                 "--session-option",
                 "confucius4_r2t2.chunk_size_ms=320",
                 "--session-option",
@@ -76,7 +78,11 @@ static QWEN3_ASR_06B_MODEL: ModelFile = ModelFile {
     sha256: "5c53bbb9a6b2ade85c16c290c560658ca18b78a23c323378528f1f945683fcbe",
 };
 
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 const RELEASE_URL: Option<&str> =
     Some("https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6");
 
@@ -158,14 +164,18 @@ pub(super) async fn install(
 
 const READY: &str = "audio_input=stdin format=s16le rate=16000 channels=1";
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-const INPUT_QUEUE_PACKETS: usize = 64;
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const PCM_BYTES_PER_SECOND: usize = 32_000;
 const SILENCE_BYTES: usize = PCM_BYTES_PER_SECOND * 4 / 10;
 // 上游单流音频长度有限。安静时接续，连续讲话也不超过硬上限。
 const WINDOW_TARGET_BYTES: usize = 24 * PCM_BYTES_PER_SECOND;
 const WINDOW_LIMIT_BYTES: usize = 32 * PCM_BYTES_PER_SECOND;
-const MAX_PACKET_BYTES: usize = 32_000;
+// 160 ms 录音分片会被解码器拆成 100 + 60 ms。统一按音频时长计量积压，
+// 外层可容纳两分钟，子进程只接收一个窗口，切换进程时不阻塞录音。
+const PACKET_BYTES: usize = PCM_BYTES_PER_SECOND * 80 / 1000;
+const INPUT_QUEUE_PACKETS: usize = 120 * PCM_BYTES_PER_SECOND / PACKET_BYTES;
+const WINDOW_PACKETS: usize = WINDOW_LIMIT_BYTES.div_ceil(PACKET_BYTES);
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
@@ -197,6 +207,7 @@ impl Output {
 }
 
 pub(crate) struct Stream {
+    pending: Vec<u8>,
     input: Option<SyncSender<Vec<u8>>>,
     output: Arc<Mutex<Output>>,
     cancelled: Arc<AtomicBool>,
@@ -255,6 +266,7 @@ impl Stream {
             })
             .map_err(|_| "无法启动 Confucius4-R2T2 转录线程")?;
         Ok(Self {
+            pending: Vec::with_capacity(PACKET_BYTES),
             input: Some(input),
             output,
             cancelled,
@@ -272,7 +284,20 @@ impl Stream {
         if let Some(result) = &self.completion {
             return result.clone().and(Err("Confucius4-R2T2 输入已结束".into()));
         }
-        send_audio(&self.input, pcm)
+        if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > PCM_BYTES_PER_SECOND {
+            return Err("本机转录音频分片格式无效".into());
+        }
+        let mut rest = pcm;
+        while !rest.is_empty() {
+            let count = rest.len().min(PACKET_BYTES - self.pending.len());
+            self.pending.extend_from_slice(&rest[..count]);
+            rest = &rest[count..];
+            if self.pending.len() == PACKET_BYTES {
+                send_audio(&self.input, &self.pending)?;
+                self.pending.clear();
+            }
+        }
+        Ok(())
     }
 
     fn poll_stop(&self) -> Option<Result<(), String>> {
@@ -290,10 +315,16 @@ impl Stream {
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), String> {
+        let tail = if self.pending.is_empty() {
+            Ok(())
+        } else {
+            send_audio(&self.input, &self.pending)
+        };
+        self.pending.clear();
         self.input.take();
         if let Some(worker) = self.worker.take() {
             if self.completion.is_none() {
-                self.completion = Some(match self.stopped.recv_timeout(FLUSH_TIMEOUT) {
+                self.completion = Some(match self.stopped.recv_timeout(DRAIN_TIMEOUT) {
                     Ok(result) => result,
                     Err(RecvTimeoutError::Timeout) => {
                         Err("Confucius4-R2T2 等待最后一段转录超时".into())
@@ -306,7 +337,7 @@ impl Stream {
             self.cancelled.store(true, Ordering::Release);
             let _ = worker.join();
         }
-        self.completion.clone().unwrap_or(Ok(()))
+        self.completion.clone().unwrap_or(Ok(())).and(tail)
     }
 }
 
@@ -411,15 +442,13 @@ fn take_delta(output: &Mutex<Output>, consumed: &mut usize) -> String {
 }
 
 fn send_audio(input: &Option<SyncSender<Vec<u8>>>, pcm: &[u8]) -> Result<(), String> {
-    if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > MAX_PACKET_BYTES {
-        return Err("Confucius4-R2T2 音频分片格式无效".into());
-    }
+    debug_assert!(!pcm.is_empty() && pcm.len() <= PACKET_BYTES);
     input
         .as_ref()
         .ok_or("Confucius4-R2T2 输入已结束")?
         .try_send(pcm.to_vec())
         .map_err(|error| match error {
-            TrySendError::Full(_) => "Confucius4-R2T2 处理跟不上录音速度".into(),
+            TrySendError::Full(_) => "本机转录积压已达两分钟，录音继续保存".into(),
             TrySendError::Disconnected(_) => "Confucius4-R2T2 音频管道意外关闭".into(),
         })
 }
@@ -498,7 +527,7 @@ impl Process {
                 .spawn(move || read_output(stdout, output, ready))
                 .map_err(|_| "无法启动转录输出线程")?,
         );
-        let (input, rx) = mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE_PACKETS);
+        let (input, rx) = mpsc::sync_channel::<Vec<u8>>(WINDOW_PACKETS);
         stream.input = Some(input);
         stream.writer = Some(
             thread::Builder::new()
@@ -694,7 +723,12 @@ mod tests {
 
     #[test]
     fn locked_asset_sha256_digests_are_valid_64_char_hex() {
-        for file in [&MODEL, &QWEN3_ASR_06B_MODEL, &MACOS_RUNTIME, &WINDOWS_RUNTIME] {
+        for file in [
+            &MODEL,
+            &QWEN3_ASR_06B_MODEL,
+            &MACOS_RUNTIME,
+            &WINDOWS_RUNTIME,
+        ] {
             assert_eq!(
                 file.sha256.len(),
                 64,
@@ -758,6 +792,25 @@ mod tests {
         assert!(stream.feed_pcm(&speaking).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn burst_across_windows_keeps_every_sample_including_short_tail() {
+        let mut stream = Stream::start_with(|cancelled| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo 'audio_input=stdin format=s16le rate=16000 channels=1'; sleep 0.05; echo text_output=$(wc -c | tr -d ' ')"]);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            Process::spawn(command, cancelled)
+        }).unwrap();
+        for _ in 0..700 {
+            stream.feed_pcm(&[1; 3200]).unwrap();
+            stream.feed_pcm(&[1; 1920]).unwrap();
+        }
+        stream.feed_pcm(&[1; 32]).unwrap();
+        stream.finish().unwrap();
+        // 每窗追加 320 ms 尾静音，112 秒跨四窗。
+        assert_eq!(stream.take_delta(), "1034240\n1034240\n1034240\n522272");
+    }
+
     #[test]
     #[ignore = "使用锁定的运行包、权重和公开 16 kHz PCM 实测长录音"]
     fn native_pcm_crosses_runtime_window_and_flushes() {
@@ -773,7 +826,9 @@ mod tests {
             samples += packet.len() / 2;
             let captured = Duration::from_micros(samples as u64 * 1_000_000 / 16_000);
             thread::sleep(captured.saturating_sub(started.elapsed()));
-            stream.feed_pcm(packet).unwrap();
+            for frame in packet.chunks(3_200) {
+                stream.feed_pcm(frame).unwrap();
+            }
             let delta = stream.take_delta();
             if !delta.is_empty() && first.is_none() {
                 first = Some(started.elapsed());
@@ -784,6 +839,12 @@ mod tests {
         stream.finish().unwrap();
         let tail = stream.take_delta();
         transcript.push_str(&tail);
+        if let Ok(keyword) = std::env::var("PERCH_TEST_R2T2_KEYWORD") {
+            assert!(transcript.contains(&keyword));
+            for line in transcript.lines() {
+                assert!(line.chars().any(|ch| ('一'..='鿿').contains(&ch)));
+            }
+        }
         assert!(first.is_some());
         assert!(transcript.lines().count() >= 2, "未得到跨窗口转录");
         eprintln!(

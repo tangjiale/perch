@@ -57,6 +57,9 @@ export class MeetingRecorder {
   private samples = 0;
   private queue = Promise.resolve();
   private pending = 0;
+  private recognition = Promise.resolve();
+  private pendingRecognition = 0;
+  private recognitionFailed = false;
   private stopped = false;
   private failure?: unknown;
   private trackEnded = () => {
@@ -73,6 +76,10 @@ export class MeetingRecorder {
     private onFailure: (error: unknown) => void,
     private chunkSeconds = 10,
     private inputDeviceId?: string,
+    private realtime?: {
+      push: (id: string) => Promise<void>;
+      failed: (error: unknown) => void;
+    },
   ) {}
   async start() {
     try {
@@ -116,6 +123,30 @@ export class MeetingRecorder {
       throw error;
     }
   }
+  // 只排队已落盘的分片 ID，模型或声纹处理变慢时仍能继续保存音频。
+  private enqueueRecognition(id: string) {
+    const realtime = this.realtime;
+    if (!realtime || this.recognitionFailed) return;
+    const interrupt = (error: unknown) => {
+      if (this.recognitionFailed) return;
+      this.recognitionFailed = true;
+      realtime.failed(error);
+    };
+    if (this.pendingRecognition >= Math.ceil(30 / this.chunkSeconds)) {
+      interrupt(new Error("实时识别请求已积压 30 秒"));
+      return;
+    }
+    this.pendingRecognition++;
+    this.recognition = this.recognition.then(async () => {
+      try {
+        if (!this.recognitionFailed) await realtime.push(id);
+      } catch (error) {
+        interrupt(error);
+      } finally {
+        this.pendingRecognition--;
+      }
+    });
+  }
   private flush(limit = this.samples) {
     if (!this.samples || !this.context) return;
     const count = Math.min(limit, this.samples);
@@ -134,6 +165,7 @@ export class MeetingRecorder {
     this.queue = this.queue.then(async () => {
       try {
         await this.onChunk(id, base64);
+        this.enqueueRecognition(id);
       } catch (error) {
         this.failure = error;
         this.onFailure(error);
@@ -142,10 +174,10 @@ export class MeetingRecorder {
         this.pending--;
       }
     });
-    if (this.pending >= Math.max(6, Math.ceil(3 / this.chunkSeconds))) {
+    if (this.pending >= Math.max(6, Math.ceil((this.realtime ? 30 : 3) / this.chunkSeconds))) {
       this.onFailure(
         new Error(
-          "转录处理较慢，已暂停录音。已采集音频会继续保存，请稍后继续。",
+          "录音分片处理较慢，已停止采集。已采集音频会继续保存，请稍后继续。",
         ),
       );
       void this.stop().catch(() => undefined);
@@ -164,6 +196,7 @@ export class MeetingRecorder {
       await this.context?.close();
     }
     await this.queue;
+    await this.recognition;
     if (this.failure) throw this.failure;
   }
 }

@@ -1,9 +1,10 @@
 //! 按本机说话人分离结果标注已有转录，保留正文和人工标记。
 use super::{context, db, read, stale_analysis, workspace, write_metadata, CONFLICT, MAX_PCM};
 use crate::{data::text, meeting_realtime, meeting_speech, AppState};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::{ops::Range, time::Duration};
 use tauri::{AppHandle, State};
 use tokio::sync::Semaphore;
 
@@ -16,6 +17,166 @@ struct Turn {
     speaker: i32,
 }
 
+const CONTEXT_MS: i64 = 2_000;
+const GAP_MS: i64 = 500;
+const NO_AUDIO: &str = "当前会议没有可用于说话人识别的录音";
+
+#[derive(Debug, PartialEq)]
+struct Window {
+    source: Range<i64>,
+    offset: i64,
+}
+
+fn audio_windows(meeting: &Value) -> Result<Vec<Window>, String> {
+    let segments = meeting["segments"]
+        .as_array()
+        .filter(|s| !s.is_empty())
+        .ok_or("请先完成会议转录")?;
+    if segments.iter().all(|s| !text(s, "speaker").is_empty()) {
+        return Ok(vec![]);
+    }
+    let duration = meeting["durationMs"]
+        .as_i64()
+        .filter(|d| (1..=(MAX_PCM / 32) as i64).contains(d))
+        .ok_or(NO_AUDIO)?;
+    let mut ranges = Vec::new();
+    let mut anchors = HashMap::<&str, Range<i64>>::new();
+    for segment in segments {
+        let speaker = text(segment, "speaker");
+        let (Some(start), Some(end)) = (segment["startMs"].as_i64(), segment["endMs"].as_i64())
+        else {
+            continue;
+        };
+        let end = end.min(duration);
+        if start < 0 || start >= end {
+            continue;
+        }
+        if speaker.is_empty() {
+            ranges.push(start..end);
+        } else if speaker.starts_with(LOCAL_PREFIX) {
+            // 每个本地身份取最长的一段作锚点，避免续录时重跑全部历史。
+            let best = anchors.entry(speaker).or_insert(start..end);
+            if end - start > best.end - best.start {
+                *best = start..end;
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return Err(NO_AUDIO.into());
+    }
+    ranges.extend(anchors.into_values());
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut windows: Vec<Window> = Vec::new();
+    for range in ranges {
+        let source = (range.start - CONTEXT_MS).max(0)..(range.end + CONTEXT_MS).min(duration);
+        let mut offset = 0;
+        if let Some(last) = windows.last_mut() {
+            if source.start <= last.source.end + GAP_MS {
+                last.source.end = last.source.end.max(source.end);
+                continue;
+            }
+            offset = last.offset + last.source.end - last.source.start + GAP_MS;
+        }
+        windows.push(Window { source, offset });
+    }
+    Ok(windows)
+}
+
+pub(super) fn read_interval(
+    conn: &Connection,
+    id: &str,
+    source: Range<i64>,
+) -> Result<Vec<u8>, String> {
+    read_pcm(conn, id, &[Window { source, offset: 0 }])
+}
+
+// 只扫描分片时长，按交集截取 PCM。窗口间插入静音，所有身份在同一次推理中聚类。
+fn read_pcm(conn: &Connection, id: &str, windows: &[Window]) -> Result<Vec<u8>, String> {
+    let mut chunks = conn
+        .prepare(
+            "SELECT sequence,duration_ms FROM meeting_audio_chunks
+         WHERE meeting_id=?1 ORDER BY sequence",
+        )
+        .map_err(db)?;
+    let mut rows = chunks.query([id]).map_err(db)?;
+    let mut slice = conn
+        .prepare(
+            "SELECT substr(pcm,?3,?4) FROM meeting_audio_chunks
+         WHERE meeting_id=?1 AND sequence=?2",
+        )
+        .map_err(db)?;
+    let mut pcm = Vec::new();
+    let mut chunk_end = 0;
+    let mut chunk_start = 0;
+    let mut sequence = 0i64;
+    for window in windows {
+        pcm.resize(window.offset as usize * 32, 0);
+        let mut pos = window.source.start;
+        while pos < window.source.end {
+            while chunk_end <= pos {
+                let row = rows.next().map_err(db)?.ok_or(NO_AUDIO)?;
+                sequence = row.get(0).map_err(db)?;
+                let length: i64 = row.get(1).map_err(db)?;
+                chunk_start = chunk_end;
+                chunk_end = chunk_start
+                    .checked_add(length)
+                    .filter(|_| length > 0)
+                    .ok_or(NO_AUDIO)?;
+            }
+            let end = chunk_end.min(window.source.end);
+            let len = (end - pos) * 32;
+            let bytes: Vec<u8> = slice
+                .query_row(
+                    params![id, sequence, (pos - chunk_start) * 32 + 1, len],
+                    |row| row.get(0),
+                )
+                .map_err(db)?;
+            if bytes.len() != len as usize {
+                return Err(NO_AUDIO.into());
+            }
+            pcm.extend(bytes);
+            pos = end;
+        }
+    }
+    Ok(pcm)
+}
+
+fn restore_timeline(windows: &[Window], turns: Vec<Turn>) -> Vec<Turn> {
+    let mut restored = Vec::new();
+    for turn in turns {
+        let first =
+            windows.partition_point(|w| w.offset + (w.source.end - w.source.start) <= turn.start);
+        for w in windows[first..].iter().take_while(|w| w.offset < turn.end) {
+            let shift = w.source.start - w.offset;
+            restored.push(Turn {
+                start: (turn.start + shift).max(w.source.start),
+                end: (turn.end + shift).min(w.source.end),
+                speaker: turn.speaker,
+            });
+        }
+    }
+    restored.sort_by_key(|t| t.start);
+    restored
+}
+
+// 原生推理无法强制中断。超时只丢弃结果，后台线程退出前仍持有许可，写库仅在成功返回后执行。
+async fn infer(
+    slot: tokio::sync::SemaphorePermit<'static>,
+    timeout: Duration,
+    work: impl FnOnce() -> Result<Vec<Value>, String> + Send + 'static,
+) -> Result<(tokio::sync::SemaphorePermit<'static>, Vec<Value>), String> {
+    tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            let updates = work()?;
+            Ok((slot, updates))
+        }),
+    )
+    .await
+    .map_err(|_| "本机说话人识别超时，未写入结果，后台任务结束后可重试")?
+    .map_err(|_| "本机说话人识别任务异常退出")?
+}
+
 #[tauri::command]
 pub async fn meeting_diarize(
     app: AppHandle,
@@ -24,11 +185,7 @@ pub async fn meeting_diarize(
     id: String,
     revision: i64,
 ) -> Result<Value, String> {
-    let slot = RUN
-        .try_acquire()
-        .map_err(|_| "已有会议正在识别说话人，请稍后重试")?;
-    let model_path = meeting_speech::speaker_model_path(&app)?;
-    let (generation, meeting, pcm) = {
+    let (generation, meeting, slot, windows, pcm) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         workspace(&store, &workspace_id)?;
         meeting_realtime::ensure_idle(&workspace_id, &id)?;
@@ -37,33 +194,19 @@ pub async fn meeting_diarize(
         if meeting["revision"].as_i64() != Some(revision) {
             return Err(CONFLICT.into());
         }
-        if meeting["segments"].as_array().is_none_or(Vec::is_empty) {
-            return Err("请先完成会议转录".into());
+        let windows = audio_windows(&meeting)?;
+        if windows.is_empty() {
+            return Ok(json!({ "meeting": meeting, "assigned": 0 }));
         }
-        let size: usize = conn
-            .query_row(
-                "SELECT COALESCE(SUM(length(pcm)),0) FROM meeting_audio_chunks WHERE meeting_id=?1",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(db)?;
-        if size == 0 || size > MAX_PCM {
-            return Err("当前会议没有可用于说话人识别的录音".into());
-        }
-        let mut query = conn
-            .prepare("SELECT pcm FROM meeting_audio_chunks WHERE meeting_id=?1 ORDER BY sequence")
-            .map_err(db)?;
-        let rows = query
-            .query_map([&id], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(db)?;
-        let mut pcm = Vec::with_capacity(size);
-        for row in rows {
-            pcm.extend(row.map_err(db)?);
-        }
-        (store.generation.clone(), meeting, pcm)
+        let slot = RUN
+            .try_acquire()
+            .map_err(|_| "已有会议正在识别说话人，请稍后重试")?;
+        let pcm = read_pcm(&conn, &id, &windows)?;
+        (store.generation.clone(), meeting, slot, windows, pcm)
     };
-    let updates = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+    let model_path = meeting_speech::speaker_model_path(&app)?;
+    let timeout = Duration::from_secs((30 + pcm.len() as u64 / 64_000).clamp(60, 600));
+    let (_slot, updates) = infer(slot, timeout, move || {
         let _model_guard = meeting_speech::model_read_lock(&model_path)?;
         let diarizer = meeting_speech::load_speaker_model(&model_path)?;
         if diarizer.sample_rate() != 16_000 || !pcm.len().is_multiple_of(2) {
@@ -96,10 +239,12 @@ pub async fn meeting_diarize(
                     })
             })
             .collect();
-        Ok::<_, String>(speaker_updates(&meeting, &turns))
+        Ok(speaker_updates(
+            &meeting,
+            &restore_timeline(&windows, turns),
+        ))
     })
-    .await
-    .map_err(|_| "本机说话人识别任务异常退出")??;
+    .await?;
 
     let store = state.store.lock().map_err(|e| e.to_string())?;
     context(&store, &workspace_id, &generation)?;
@@ -212,6 +357,112 @@ fn speaker_updates(meeting: &Value, turns: &[Turn]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fully_labeled_skips_audio_even_without_recording() {
+        let meeting = json!({"segments":[{"speaker":"人工"},{"speaker":"local-speaker:1"}]});
+        assert!(audio_windows(&meeting).unwrap().is_empty());
+        assert!(audio_windows(&json!({"segments":[]})).is_err());
+    }
+
+    #[test]
+    fn short_transcript_excludes_long_tail() {
+        let meeting = json!({"durationMs":2028000,"segments":[
+            {"startMs":0,"endMs":30000},{"startMs":30000,"endMs":60000},
+            {"startMs":60000,"endMs":90000},{"startMs":90000,"endMs":120000}
+        ]});
+        assert_eq!(
+            audio_windows(&meeting).unwrap(),
+            [Window {
+                source: 0..122000,
+                offset: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn sparse_audio_keeps_anchor_and_restores_identity_across_gap() {
+        let meeting = json!({"durationMs":40000,"segments":[
+            {"speaker":"local-speaker:5","startMs":0,"endMs":1000},
+            {"speaker":"人工","startMs":10000,"endMs":11000},
+            {"id":"b","startMs":29000,"endMs":31000}
+        ]});
+        let windows = audio_windows(&meeting).unwrap();
+        assert_eq!(
+            windows,
+            [
+                Window {
+                    source: 0..3000,
+                    offset: 0
+                },
+                Window {
+                    source: 27000..33000,
+                    offset: 3500
+                }
+            ]
+        );
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meeting_audio_chunks(meeting_id TEXT,sequence INTEGER,duration_ms INTEGER,pcm BLOB)").unwrap();
+        for seq in 0..4 {
+            // 空洞处故意不提供有效 PCM。
+            let bytes = if seq == 1 {
+                vec![]
+            } else {
+                vec![seq as u8 + 1; 320000]
+            };
+            conn.execute(
+                "INSERT INTO meeting_audio_chunks VALUES('m',?1,10000,?2)",
+                params![seq, bytes],
+            )
+            .unwrap();
+        }
+        let pcm = read_pcm(&conn, "m", &windows).unwrap();
+        assert_eq!(
+            pcm,
+            [
+                vec![1; 96000],
+                vec![0; 16000],
+                vec![3; 96000],
+                vec![4; 96000]
+            ]
+            .concat()
+        );
+        let turns = restore_timeline(
+            &windows,
+            vec![Turn {
+                start: 0,
+                end: 9500,
+                speaker: 2,
+            }],
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!((turns[0].end, turns[1].start), (3000, 27000));
+        let updates = speaker_updates(&meeting, &turns);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["speaker"], "local-speaker:5");
+    }
+
+    #[tokio::test]
+    async fn timeout_discards_late_updates_and_holds_slot_until_exit() {
+        static TEST_RUN: Semaphore = Semaphore::const_new(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let result = infer(
+            TEST_RUN.try_acquire().unwrap(),
+            Duration::from_millis(20),
+            move || {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(vec![json!({"speaker":"late"})])
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(message) if message.contains("超时")));
+        assert!(TEST_RUN.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _slot = tokio::time::timeout(Duration::from_secs(2), TEST_RUN.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn labels_distinct_speakers_preserves_names_and_skips_mixed_turns() {

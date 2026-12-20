@@ -32,12 +32,14 @@ function ProfileLoadStatus({ loading, error, reload }: ReturnType<typeof useSpea
   );
 }
 
-export type SpeakerChoice = Pick<MeetingSpeakerMark, "name" | "profileId" | "remember">;
+export type SpeakerChoice = Pick<MeetingSpeakerMark, "name" | "profileId" | "remember" | "sampleRange">;
 
 export function MeetingSpeakerMarkDialog({
-  workspaceId, initialName, startMs, endMs, canRemember, available, onClose, onMark,
+  workspaceId, meetingId, initialName, startMs, endMs, canRemember, retry, available, onClose, onMark,
 }: {
   workspaceId: string;
+  meetingId: string;
+  retry: boolean;
   initialName: string;
   startMs: number;
   endMs: number;
@@ -49,13 +51,32 @@ export function MeetingSpeakerMarkDialog({
   const saved = useSpeakerProfiles(workspaceId);
   const [profileId, setProfileId] = useState("");
   const [name, setName] = useState(initialName);
-  const [remember, setRemember] = useState(false);
+  const [remember, setRemember] = useState(retry);
+  const [sampleStart, setSampleStart] = useState(startMs);
+  const [sampleEnd, setSampleEnd] = useState(Math.min(endMs, startMs + 20_000));
+  const [previewing, setPreviewing] = useState(false);
+  const [preview, setPreview] = useState("");
+  const sampleRange = { startMs: sampleStart, endMs: sampleEnd };
+  const canTrim = endMs - startMs >= 2_500;
+  useEffect(() => { setPreview(""); }, [sampleStart, sampleEnd, profileId, remember]);
+  async function previewSample() {
+    setPreviewing(true);
+    setError("");
+    try {
+      const audio = await api.meetingAudio(workspaceId, meetingId, sampleRange);
+      setPreview(`data:audio/wav;base64,${audio.audioBase64}`);
+    } catch (cause) {
+      setError(String(cause));
+    } finally {
+      setPreviewing(false);
+    }
+  }
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const locked = useRef(false);
   const nameId = useId();
   const rememberHintId = useId();
-  const busy = pending;
+  const busy = pending || previewing;
   const start = meetingTime(startMs);
   const end = meetingTime(endMs);
   const canSubmit = !!(available && (profileId
@@ -73,7 +94,10 @@ export function MeetingSpeakerMarkDialog({
         try {
           await onMark(profileId
             ? { profileId, remember: false }
-            : { name: name.trim(), remember: canRemember && remember });
+            : {
+              name: name.trim(), remember: canRemember && remember,
+              ...(canRemember && remember && canTrim ? { sampleRange } : {}),
+            });
         } catch (cause) {
           setError(String(cause));
           if (profileId) saved.reload();
@@ -107,8 +131,30 @@ export function MeetingSpeakerMarkDialog({
                   记住声纹
                 </label>
                 <p id={rememberHintId} className="meeting-hint">
-                  声纹仅在本机用于跨会议匹配。音频不足或声纹保存失败时会保留本次姓名标记，可稍后重试。
+                  {remember
+                    ? "声纹仅在本机用于跨会议匹配。请选择约 3–20 秒清晰单人发言，姓名仍标记整段。"
+                    : "只保存姓名不会加入说话人管理。勾选后将尝试登记声纹。"}
                 </p>
+                {remember && (canTrim ? (
+                  <div className="meeting-voice-sample">
+                    <label>起点 {meetingTime(sampleStart)}
+                      <input type="range" min={startMs} max={endMs - 2500} step={1} value={sampleStart}
+                        disabled={busy} onChange={(e) => {
+                          const start = e.target.valueAsNumber;
+                          setSampleStart(start);
+                          setSampleEnd(Math.min(endMs, start + sampleEnd - sampleStart));
+                        }} />
+                    </label>
+                    <label>终点 {meetingTime(sampleEnd)}
+                      <input type="range" min={sampleStart + 2500} max={Math.min(endMs, sampleStart + 20000)}
+                        step={1} value={sampleEnd} disabled={busy} onChange={(e) => setSampleEnd(e.target.valueAsNumber)} />
+                    </label>
+                    {preview ? <audio aria-label="声纹选段试听" controls autoPlay src={preview} /> :
+                      <button type="button" disabled={busy || !available} onClick={() => void previewSample()}>
+                        {previewing ? "正在读取…" : `试听选段（${((sampleEnd - sampleStart) / 1000).toFixed(1)} 秒）`}
+                      </button>}
+                  </div>
+                ) : <p className="meeting-hint">本段不足 2.5 秒，只能保存本次姓名。请选更长的发言登记声纹。</p>)}
               </div>
             )}
           </>
@@ -118,7 +164,7 @@ export function MeetingSpeakerMarkDialog({
         <div className="meeting-dialog-actions">
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
           <button className="primary" type="submit" disabled={busy || !canSubmit}>
-            {busy ? "正在标记…" : "保存标记"}
+            {pending ? (remember && !profileId ? "正在登记声纹…" : "正在标记…") : "保存标记"}
           </button>
         </div>
       </form>

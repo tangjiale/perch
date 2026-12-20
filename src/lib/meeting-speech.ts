@@ -31,7 +31,7 @@ export const localMeetingSpeechModels: Record<LocalMeetingSpeechModelId, {
     name: "有道 Confucius4-R2T2",
     devices: "Apple 芯片 Mac · Metal / Windows x64 · CPU",
     speed: "按 320 ms 音频块处理，出字速度取决于设备性能和语音内容。",
-    accuracy: "支持中英文流式转录。有道公开会议评测的字错误率为 6.74%，与本机量化版的实际结果可能不同。",
+    accuracy: "固定按中文识别，适合中文会议。中英混说可选 X-ASR 或 Qwen3-ASR。",
     sizeNote: "模型权重约 1.19 GB，另需下载运行包。",
     recommended: true,
   },

@@ -310,7 +310,7 @@ fn analyze_window(
 }
 
 // 两个及以上发言重叠的区域不分配给任一方。
-fn exclusive_regions(regions: &[(i64, i64, i32)]) -> Vec<(i64, i64, i32)> {
+pub(crate) fn exclusive_regions(regions: &[(i64, i64, i32)]) -> Vec<(i64, i64, i32)> {
     let mut edges: Vec<_> = regions
         .iter()
         .flat_map(|&(start, end, _)| [start, end])

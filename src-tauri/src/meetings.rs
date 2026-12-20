@@ -512,11 +512,16 @@ pub fn meeting_audio(
     state: State<AppState>,
     workspace_id: String,
     id: String,
+    sample_range: Option<speaker_profiles::SampleRange>,
 ) -> Result<Value, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     workspace(&store, &workspace_id)?;
     let conn = store.conn.lock().map_err(|e| e.to_string())?;
     read(&conn, &id)?;
+    if let Some(range) = sample_range {
+        let pcm = speaker_profiles::sample_pcm(&conn, &id, range)?;
+        return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
+    }
     let mut pcm = Vec::new();
     for (_, bytes) in audio_chunks(&conn, &id)? {
         if pcm.len() + bytes.len() > MAX_PCM {

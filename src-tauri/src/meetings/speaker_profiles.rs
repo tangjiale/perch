@@ -15,7 +15,6 @@ const KEY: &str = "meeting-speaker-profiles";
 const PURPOSE: &str = "settings:meeting-speaker-profiles";
 const MAX_PROFILES: usize = 128;
 const SAMPLE_RATE: i32 = 16_000;
-const PCM_BYTES_PER_MS: i64 = 32;
 const MAX_SAMPLE_MS: i64 = 20_000;
 const MIN_SAMPLE_MS: i64 = 2_500;
 const PROFILE_CONFLICT: &str = "说话人已变更，请刷新后重试";
@@ -202,7 +201,15 @@ fn change_profile(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SampleRange {
+    start_ms: i64,
+    end_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MarkRequest {
+    sample_range: Option<SampleRange>,
     segment_id: String,
     start_ms: i64,
     end_ms: i64,
@@ -261,9 +268,16 @@ pub async fn meeting_mark_speaker(
             tx.commit().map_err(db)?;
             range
         };
-        let sample = request
-            .remember
-            .then(|| read_sample(&conn, &id, start, end));
+        let sample = request.remember.then(|| {
+            let range = request.sample_range.unwrap_or(SampleRange {
+                start_ms: start,
+                end_ms: end.min(start.saturating_add(MAX_SAMPLE_MS)),
+            });
+            if range.start_ms < start || range.end_ms > end {
+                return Err("所选声纹范围已超出当前发言，请重新选取".into());
+            }
+            read_sample(&conn, &id, range)
+        });
         (store.generation.clone(), meeting, name, sample)
     };
 
@@ -285,7 +299,8 @@ pub async fn meeting_mark_speaker(
             }
         }
     }
-    let mut result = json!({"meeting":meeting});
+    let mut result =
+        json!({"meeting":meeting, "remembered": request.remember && warning.is_none()});
     if let Some(warning) = warning {
         result["warning"] = json!(warning);
     }
@@ -345,42 +360,28 @@ pub(crate) fn manual_key() -> String {
     format!("manual-speaker:{}", uuid::Uuid::now_v7())
 }
 
-fn read_sample(conn: &Connection, id: &str, start: i64, end: i64) -> Result<Vec<f32>, String> {
-    let end = end.min(start.saturating_add(MAX_SAMPLE_MS));
+pub(super) fn sample_pcm(
+    conn: &Connection,
+    id: &str,
+    range: SampleRange,
+) -> Result<Vec<u8>, String> {
+    let (start, end) = (range.start_ms, range.end_ms);
+    if start < 0 || end <= start || end - start > MAX_SAMPLE_MS {
+        return Err("请在当前发言中选择不超过 20 秒的录音".into());
+    }
     if end - start < MIN_SAMPLE_MS {
         return Err(SHORT_SAMPLE.into());
     }
-    // 只取所选区间的 PCM，避免将整场录音读入内存。
-    let mut query = conn
-        .prepare(
-            "WITH spans AS (
-                SELECT sequence, duration_ms, SUM(duration_ms) OVER (ORDER BY sequence) AS end_ms
-                FROM meeting_audio_chunks WHERE meeting_id=?1
-            )
-            SELECT substr(audio.pcm, 1 + MAX(0, ?2 - (span.end_ms-span.duration_ms))*32,
-                          (MIN(span.end_ms, ?3) - MAX(span.end_ms-span.duration_ms, ?2))*32)
-            FROM spans AS span
-            JOIN meeting_audio_chunks AS audio ON audio.meeting_id=?1 AND audio.sequence=span.sequence
-            WHERE span.end_ms > ?2 AND span.end_ms-span.duration_ms < ?3 ORDER BY span.end_ms",
-        )
-        .map_err(db)?;
-    let rows = query
-        .query_map(params![id, start, end], |row| row.get::<_, Vec<u8>>(0))
-        .map_err(db)?;
-    let mut samples = Vec::new();
-    for row in rows {
-        let pcm = row.map_err(db)?;
-        samples.extend(
-            pcm.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&bytes| f32::from(i16::from_le_bytes(bytes)) / 32768.0),
-        );
-    }
-    if samples.len() < (MIN_SAMPLE_MS * PCM_BYTES_PER_MS / 2) as usize {
-        return Err(SHORT_SAMPLE.into());
-    }
-    Ok(samples)
+    super::speakers::read_interval(conn, id, start..end)
+}
+
+fn read_sample(conn: &Connection, id: &str, range: SampleRange) -> Result<Vec<f32>, String> {
+    Ok(sample_pcm(conn, id, range)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| f32::from(i16::from_le_bytes(bytes)) / 32768.0)
+        .collect())
 }
 
 async fn enroll(
@@ -393,16 +394,18 @@ async fn enroll(
 ) -> Result<(), String> {
     let sample = sample?;
     let path = meeting_speech::speaker_model_path(app)?;
-    let voice = tokio::task::spawn_blocking(move || {
+    let extraction = tokio::task::spawn_blocking(move || {
         let _slot = ENROLLMENT
             .try_lock()
             .map_err(|_| "正在登记另一份声纹，请稍后重试")?;
         let _model = meeting_speech::model_read_lock(&path)?;
         let (diarizer, extractor) = meeting_speech::load_live_speaker_models(&path)?;
         enrollment_voice(&diarizer, &extractor, &sample)
-    })
-    .await
-    .map_err(|_| "声纹提取任务异常退出")??;
+    });
+    let voice = tokio::time::timeout(std::time::Duration::from_secs(30), extraction)
+        .await
+        .map_err(|_| "声纹提取超时，请稍后重试")?
+        .map_err(|_| "声纹提取任务异常退出")??;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     context(&store, workspace_id, generation)?;
     let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
@@ -448,34 +451,86 @@ fn enrollment_voice(
     samples: &[f32],
 ) -> Result<Vec<f32>, String> {
     let result = diarizer.process(samples).ok_or("无法分析这段录音")?;
-    let turns = result.sort_by_start_time();
-    let valid =
-        |start: f32, end: f32| start.is_finite() && end.is_finite() && start >= 0.0 && end > start;
-    let main = turns
-        .iter()
-        .filter(|turn| valid(turn.start, turn.end))
-        .max_by(|a, b| (a.end - a.start).total_cmp(&(b.end - b.start)))
-        .ok_or(SHORT_SAMPLE)?;
-    if turns.iter().any(|turn| {
-        turn.speaker != main.speaker
-            && valid(turn.start, turn.end)
-            && (turn.end - turn.start >= 0.3
-                || (turn.end.min(main.end) - turn.start.max(main.start)) > 0.0)
-    }) {
-        return Err("这段录音可能包含多人发言，请改选清晰的单人片段".into());
+    let duration_ms = (samples.len() / 16) as i64;
+    let regions: Vec<_> = result
+        .sort_by_start_time()
+        .into_iter()
+        .filter(|t| t.speaker >= 0 && t.start.is_finite() && t.end.is_finite())
+        .filter_map(|t| {
+            let start = ((t.start * 1000.0).round() as i64).clamp(0, duration_ms);
+            let end = ((t.end * 1000.0).round() as i64).clamp(0, duration_ms);
+            (end > start).then_some((start, end, t.speaker))
+        })
+        .collect();
+    let ranges = enrollment_ranges(&regions)?;
+    let mut clean = Vec::new();
+    for (start, end) in ranges {
+        clean.extend_from_slice(&samples[start as usize * 16..end as usize * 16]);
     }
-    let start = ((main.start * SAMPLE_RATE as f32).round() as usize).min(samples.len());
-    let end = ((main.end * SAMPLE_RATE as f32).round() as usize).min(samples.len());
-    if end.saturating_sub(start) < (MIN_SAMPLE_MS * PCM_BYTES_PER_MS / 2) as usize {
+    embedding(extractor, &clean).ok_or_else(|| SHORT_SAMPLE.into())
+}
+
+// 跳过交叠语音与短暂插话，合并同一人被停顿分开的发言。身份不明确时由用户试听选段。
+fn enrollment_ranges(regions: &[(i64, i64, i32)]) -> Result<Vec<(i64, i64)>, String> {
+    let clean = meeting_realtime::exclusive_regions(regions);
+    let mut durations = std::collections::HashMap::new();
+    for &(start, end, speaker) in &clean {
+        *durations.entry(speaker).or_insert(0i64) += end - start;
+    }
+    let (&speaker, &duration) = durations
+        .iter()
+        .max_by_key(|(_, ms)| **ms)
+        .ok_or(SHORT_SAMPLE)?;
+    let others = durations.values().sum::<i64>() - duration;
+    if others > 1000 || others * 5 > duration {
+        return Err("有多人发言，请试听并选取目标说话人的单人区间".into());
+    }
+    if duration < MIN_SAMPLE_MS {
         return Err(SHORT_SAMPLE.into());
     }
-    embedding(extractor, &samples[start..end]).ok_or_else(|| SHORT_SAMPLE.into())
+    Ok(clean
+        .into_iter()
+        .filter_map(|(start, end, id)| (id == speaker).then_some((start, end)))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::Store;
+
+    #[test]
+    fn enrollment_skips_overlap_and_interjections_but_rejects_ambiguous_voices() {
+        assert_eq!(
+            enrollment_ranges(&[(0, 2000, 1), (1600, 2400, 2), (2600, 4700, 1)]).unwrap(),
+            vec![(0, 1600), (2600, 4700)]
+        );
+        assert!(enrollment_ranges(&[(0, 4000, 1), (4000, 7000, 2)]).is_err());
+        assert!(enrollment_ranges(&[(0, 3000, 1), (1000, 3000, 2)]).is_err());
+        assert!(enrollment_ranges(&[]).is_err());
+    }
+
+    #[test]
+    #[ignore = "使用临时目录内的本机模型与单人语音样例"]
+    fn local_voice_roundtrips_through_encrypted_profiles() {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("PERCH_TEST_SPEAKER_MODEL_DIR").unwrap());
+        let wave =
+            sherpa_onnx::Wave::read(&std::env::var("PERCH_TEST_SINGLE_WAV").unwrap()).unwrap();
+        let (diarizer, extractor) = meeting_speech::load_live_speaker_models(&path).unwrap();
+        let voice = enrollment_voice(&diarizer, &extractor, wave.samples()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_at(root.path().join("fixture")).unwrap();
+        let conn = store.conn.lock().unwrap();
+        save_profiles(
+            &conn,
+            &store.workspace_id,
+            vec![profile("测试", voice.clone())],
+        )
+        .unwrap();
+        let saved = profiles(&conn, &store.workspace_id).unwrap();
+        assert_eq!(matching_name(&voice, &saved), Some("测试"));
+    }
 
     fn profile(name: &str, voice: Vec<f32>) -> VoiceProfile {
         VoiceProfile {
@@ -582,6 +637,7 @@ mod tests {
         )
         .unwrap();
         let request = MarkRequest {
+            sample_range: None,
             segment_id: "segment".into(),
             start_ms: 1_000,
             end_ms: 3_600,
@@ -600,8 +656,19 @@ mod tests {
         assert_eq!(updated["speakerNames"][key], "林晓");
         assert_eq!(updated["analysis"]["stale"], true);
         assert_eq!(updated["revision"], 2);
-        let samples = read_sample(&conn, "meeting", start, end).unwrap();
+        let samples = read_sample(
+            &conn,
+            "meeting",
+            SampleRange {
+                start_ms: start,
+                end_ms: end,
+            },
+        )
+        .unwrap();
         assert_eq!(samples.len(), 2_600 * 16);
+        for (start_ms, end_ms) in [(-1, 3000), (0, 2400), (0, 20001), (1_000, 4500)] {
+            assert!(sample_pcm(&conn, "meeting", SampleRange { start_ms, end_ms }).is_err());
+        }
         assert_eq!(samples[1_000 * 16 - 1], 0.25);
         assert_eq!(samples[1_000 * 16], 0.5);
         assert!(mark_saved(&conn, "meeting", &mut meeting, &request, "迟到的编辑").is_err());

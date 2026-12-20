@@ -54,6 +54,7 @@ export interface MeetingSpeakerProfile {
   revision: number;
 }
 export interface MeetingSpeakerMark {
+  sampleRange?: { startMs: number; endMs: number };
   segmentId: string;
   startMs: number;
   endMs: number;
@@ -174,7 +175,7 @@ export const api = {
   meetingSpeakerProfileDelete: (workspaceId: string, profileId: string, revision: number) =>
     command<void>("meeting_speaker_profile_delete", { workspaceId, profileId, revision }),
   meetingMarkSpeaker: (workspaceId: string, id: string, request: MeetingSpeakerMark) =>
-    command<{ meeting: Meeting; warning?: string }>("meeting_mark_speaker", { workspaceId, id, request }),
+    command<{ meeting: Meeting; warning?: string; remembered: boolean }>("meeting_mark_speaker", { workspaceId, id, request }),
   meetingSpeechPreferences: (workspaceId: string) =>
     command<MeetingSpeechPreferences>("meeting_speech_preferences", { workspaceId }),
   saveMeetingSpeechPreferences: (workspaceId: string, value: MeetingSpeechPreferences) =>
@@ -190,7 +191,7 @@ export const api = {
   meetingActionComplete: (workspaceId: string, id: string, actionId: string, completed: boolean, revision: number) => command<Meeting>("meeting_action_complete", { workspaceId, id, actionId, completed, revision }),
   meetingActionTask: (workspaceId: string, id: string, actionId: string, revision: number) => command<{ meeting: Meeting; task: import("./types").Task }>("meeting_action_task", { workspaceId, id, actionId, revision }),
   meetingAddMarker: (workspaceId: string, id: string, markerId: string, atMs: number, text: string) => command<Meeting>("meeting_add_marker", { workspaceId, id, markerId, atMs, text }),
-  meetingAudio: (workspaceId: string, id: string) => command<{ audioBase64: string; mimeType: "audio/wav" }>("meeting_audio", { workspaceId, id }),
+  meetingAudio: (workspaceId: string, id: string, sampleRange?: MeetingSpeakerMark["sampleRange"]) => command<{ audioBase64: string; mimeType: "audio/wav" }>("meeting_audio", { workspaceId, id, sampleRange }),
   promptList: () => command<PromptEntry[]>("prompt_list"),
   promptSave: (value: PromptEntry) => command<PromptEntry>("prompt_save", { value }),
   promptDelete: (id: string, revision?: number) => command<void>("prompt_delete", { id, revision }),

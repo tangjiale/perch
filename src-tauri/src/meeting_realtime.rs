@@ -26,6 +26,7 @@ use tauri::{ipc::Channel, AppHandle, State};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 mod speakers;
+pub(crate) use speakers::exclusive_regions;
 use speakers::{speaker_key, Turn, Word, Worker};
 
 const MODEL_ID: &str = "local";
@@ -1002,8 +1003,13 @@ pub async fn meeting_realtime_stop(
         .lock()
         .map_err(|_| "实时转录状态不可用")?
         .ended;
+    let timeout = if session.model.audio_cpp_model().is_some() {
+        r2t2::DRAIN_TIMEOUT + Duration::from_secs(10)
+    } else {
+        Duration::from_secs(20)
+    };
     let timed_out = !ended
-        && tokio::time::timeout(Duration::from_secs(20), async {
+        && tokio::time::timeout(timeout, async {
             let _ = session.tx.send(Command::Stop).await;
             session.finished.notified().await;
         })

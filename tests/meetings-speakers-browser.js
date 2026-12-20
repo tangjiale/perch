@@ -30,7 +30,11 @@
   let conflict = false;
   let delayMark = false;
   let releaseMark;
+  let blockedPush;
+  let releaseDiarize;
   native.invoke = async (name, args) => {
+    if (name === "meeting_realtime_push" && blockedPush) await blockedPush;
+    if (name === "meeting_diarize") await new Promise((resolve) => { releaseDiarize = resolve; });
     switch (name) {
       case "meeting_speaker_profiles":
         return structuredClone(profiles);
@@ -75,6 +79,10 @@
         }
         const saved = structuredClone(meeting);
         if (delayMark) await new Promise((resolve) => { releaseMark = resolve; });
+        if (request.remember && request.sampleRange?.startMs === 14000) {
+          profiles.push({ id: "new", name: label, revision: 1 });
+          return { meeting: saved, remembered: true };
+        }
         return { meeting: saved, warning: request.remember ? "已标记本次发言。未记住声纹，音频不足。" : undefined };
       }
       case "meeting_realtime_stop": {
@@ -96,12 +104,22 @@
   action("取消").click();
 
   window.__speakerModel.state = "ready";
+  window.__meetingSpeechPreferences.localSpeakerDiarization = true;
+  delete window.__meetings[0].segments[1].speaker;
   document.querySelector(".meeting-speech-link").click();
   await until(() => [...document.querySelectorAll("a")].some((item) => item.textContent === "返回会议"), "语音设置页");
   [...document.querySelectorAll("a")].find((item) => item.textContent === "返回会议").click();
   await until(() => !button("继续录音")?.disabled && !!speaker("本周先完成"), "重新读取已安装模型");
 
+  await until(() => button("识别说话人") && !button("识别说话人").disabled, "可以开始识别");
+  button("识别说话人").click();
+  await until(() => releaseDiarize && document.body.textContent.includes("正在后台识别说话人"), "后台识别提示");
+  assert(!button("继续录音").disabled && !speaker("本周先完成").disabled, "后台识别不锁住录音和发言标记");
   fill(document.querySelector('[aria-label="会议名称"]'), "未保存标题");
+  await until(() => !button("保存修改").disabled, "允许校对");
+  releaseDiarize();
+  await until(() => document.body.textContent.includes("所有转录片段均已标记"), "识别结果返回");
+  assert(document.querySelector('[aria-label="会议名称"]').value === "未保存标题", "后台识别保留编辑中的标题");
   fill(row("本周先完成").querySelector("textarea"), "未保存校对内容");
   await until(() => speaker("未保存校对内容"), "转录草稿");
   speaker("未保存校对内容").click();
@@ -185,6 +203,16 @@
   delayMark = true;
   action("保存标记").click();
   await until(() => !!releaseMark, "实时标记已发出");
+  const before = window.__audioChunks.size;
+  const recognized = session.chunks;
+  let resumePush;
+  blockedPush = new Promise((resolve) => { resumePush = resolve; });
+  window.__emitAudio(4);
+  await until(() => window.__audioChunks.size === before + 25, "识别等待期间持续落盘");
+  assert(window.__micActive && session.chunks === recognized, "登记声纹和实时识别同时等待时，麦克风仍在录音");
+  blockedPush = undefined;
+  resumePush();
+  await until(() => session.chunks === recognized + 25, "识别恢复后按顺序追上已保存的音频");
   window.__disconnectMicrophone();
   await until(() => !window.__micActive, "关闭模拟麦克风");
   assert(!window.__calls.some((call) => call.name === "meeting_realtime_stop"), "收尾等待已发出的实时标记");
@@ -232,5 +260,28 @@
   action("确认移除").click();
   await until(() => dialog().textContent.includes("暂无已保存说话人"), "档案已移除");
   assert(profiles.length === 0, "档案改名后用最新档案 revision 确认移除");
+  dialog().querySelector('[aria-label="关闭"]')?.click();
+  if (dialog()) dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
+  await until(() => !dialog(), "关闭管理");
+  speaker("未保存校对内容").click();
+  await until(() => !!nameInput(), "登记声纹");
+  fill(nameInput(), "选段登记测试");
+  dialog().querySelector('input[type="checkbox"]').click();
+  action("保存标记").click();
+  await until(() => !dialog() && button("重新选段登记"), "声纹未登记可重试");
+  button("重新选段登记").click();
+  await until(() => dialog()?.querySelector('input[type="range"]'), "重试自动开启选段");
+  assert(nameInput().value === "选段登记测试" && profiles.length === 0, "失败不虚构档案，重试保留姓名");
+  fill(dialog().querySelector('input[type="range"]'), "14000");
+  await until(() => action("试听选段（9.0 秒）"), "更改声纹选段");
+  action("试听选段（9.0 秒）").click();
+  await until(() => dialog()?.querySelector("audio"), "加载试听");
+  action("保存标记").click();
+  await until(() => !dialog() && !button("重新选段登记"), "登记完成");
+  const req = marks().at(-1).args.request;
+  assert(req.startMs === 12000 && req.sampleRange.startMs === 14000 && req.sampleRange.endMs === 23000,
+    "试听选区与整段标注范围独立");
+  button("说话人管理").click();
+  await until(() => dialog()?.textContent.includes("选段登记测试"), "管理中显示新声纹");
   return { passed: true, checks };
 })();
