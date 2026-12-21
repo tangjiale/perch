@@ -3,6 +3,8 @@ import { native } from "../lib/api";
 import { QueryClientContext } from "@tanstack/react-query";
 import { Fragment, useContext, useEffect, useId, useRef, useState } from "react";
 import DOMPurify from "dompurify";
+import { prepareRemoteRequirement } from "../lib/requirement-task";
+import { RequirementAttachments } from "../components/RequirementContent";
 import TaskRichTextEditor from "../components/TaskRichTextEditor";
 import TaskAssignmentDetails from "../components/TaskAssignmentDetails";
 import TaskCompletionReview from "./TaskCompletionReview";
@@ -219,11 +221,16 @@ async function refreshTaskSnapshot(refresh: PageProps["refresh"]) {
 
 export function TaskEditor({
   task,
+  requirementOrigin,
   data,
   onClose,
   refresh,
   notify,
-}: { task: Task; onClose: () => void } & PageProps) {
+}: {
+  task: Task;
+  requirementOrigin?: { id: string; revision: number; workspaceId: string };
+  onClose: () => void;
+} & PageProps) {
   useExpiryRefresh();
   const initialExecution =
     !task.revision &&
@@ -302,7 +309,7 @@ export function TaskEditor({
     setError("");
     setBusy(true);
     try {
-      if (creatingExecution && /data:image\//i.test(value.notes || ""))
+      if (creatingExecution && !requirementOrigin && /data:image\//i.test(value.notes || ""))
         throw Error("请先移除本地图片并保存禅道执行，再通过插入图片上传到禅道");
       if (creatingExecution && (!start || !end))
         throw Error("创建禅道执行需要填写计划开始和结束日期");
@@ -312,7 +319,8 @@ export function TaskEditor({
         if (!(await api.taskReminderPermission()))
           throw Error("请在系统设置允许栖点通知后再保存到期提醒");
       }
-      await retryWhileSyncing(() => api.save("task", { ...value, schedule }));
+      const draft = creatingExecution && requirementOrigin ? prepareRemoteRequirement(value) : value;
+      await retryWhileSyncing(() => api.save("task", { ...draft, schedule, requirementOrigin }));
       setWriteBlocked(true);
       try {
         await refreshTaskSnapshot(refresh);
@@ -622,6 +630,15 @@ export function TaskEditor({
             onChange={(notes) => setValue(previous => ({ ...previous, notes }))}
             onBusyChange={setMediaBusy} />
         </div>
+        {creatingExecution && requirementOrigin && (
+          <p className="muted">正文会随执行提交到禅道，图片和附件只保存在栖点本地任务中。</p>
+        )}
+        {!!value.attachments?.length && (
+          <div className="task-notes-field">
+            <span>需求附件（本地）</span>
+            <RequirementAttachments attachments={value.attachments} disabled={busy} />
+          </div>
+        )}
         {error && (
           <p role="alert" className="error">
             {error}

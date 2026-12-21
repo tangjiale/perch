@@ -274,7 +274,15 @@ html[data-theme="dark"] .bugs-title:hover:not(:disabled) {
   font-size: 12px;
 }
 .bugs-detail-footer {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.bugs-detail-footer button {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding-inline: 11px;
+  gap: 5px;
+  font-size: 13px;
 }
 .bug-mailto-list {
   display: flex;
@@ -316,4 +324,32 @@ html[data-theme="dark"] .bugs-title:hover:not(:disabled) {
 .bugs-sort-button:focus-visible {
   outline: 2px solid var(--command);
   outline-offset: 2px;
+}
+
+.bugs-copy,
+.bugs-copy-agent {
+  position: relative;
+  display: inline-flex;
+}
+.bugs-copy-tip {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: 150px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--lg-popover-bg);
+  color: var(--command);
+  box-shadow: var(--lg-shadow-popover);
+  pointer-events: none;
+  animation: lg-toast-in var(--dur-mid) var(--ease-spring);
+}
+.bugs-copy-tip svg {
+  flex-shrink: 0;
 }

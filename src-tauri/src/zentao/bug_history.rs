@@ -36,6 +36,76 @@ fn date(value: &Value, offset: Option<chrono::FixedOffset>) -> Option<String> {
         })?;
     Some(when.format("%Y-%m-%d %H:%M:%S").to_string())
 }
+fn infer_server_offset(remote: &Value, actions: &[Value]) -> Option<chrono::FixedOffset> {
+    if let Some(opened_dt) = remote["openedDate"]
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+    {
+        for action in actions {
+            let is_open = action["action"]
+                .as_str()
+                .is_some_and(|code| {
+                    code.eq_ignore_ascii_case("opened") || code.eq_ignore_ascii_case("created")
+                });
+            if !is_open {
+                continue;
+            }
+            if let Some(naive) = action["date"]
+                .as_str()
+                .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok())
+            {
+                let diff = naive.and_utc().timestamp() - opened_dt.timestamp();
+                if diff % 900 == 0 && (-43200..=50400).contains(&diff) {
+                    return chrono::FixedOffset::east_opt(diff as i32);
+                }
+            }
+        }
+    }
+    remote["assignedDate"]
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|when| *when.offset())
+}
+fn dates_consistent(
+    assigned_raw: &Value,
+    action_raw: &Value,
+    inferred_offset: Option<chrono::FixedOffset>,
+) -> bool {
+    let Some(assigned_fmt) = date(assigned_raw, inferred_offset) else {
+        return true;
+    };
+    let assigned_rfc = assigned_raw
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok());
+    let action_rfc = action_raw
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok());
+    if let (Some(a), Some(b)) = (assigned_rfc, action_rfc) {
+        return a.timestamp() == b.timestamp();
+    }
+    let action_fmt = date(action_raw, inferred_offset);
+    if action_fmt.as_deref() == Some(assigned_fmt.as_str()) {
+        return true;
+    }
+    if let Some(assigned_dt) = assigned_rfc {
+        if assigned_dt.offset().local_minus_utc() == 0
+            && inferred_offset.is_none_or(|off| off.local_minus_utc() == 0)
+        {
+            if let Some(naive_action) = action_raw
+                .as_str()
+                .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok())
+            {
+                let local_fmt = assigned_dt
+                    .with_timezone(chrono::Local::now().offset())
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                let action_str = naive_action.format("%Y-%m-%d %H:%M:%S").to_string();
+                return local_fmt == action_str;
+            }
+        }
+    }
+    false
+}
 pub(super) fn history(remote: &Value, id: &str) -> Result<Value, String> {
     if remote_id(&remote["id"]).ok().as_deref() != Some(id)
         || remote["deleted"] == true
@@ -46,12 +116,9 @@ pub(super) fn history(remote: &Value, id: &str) -> Result<Value, String> {
     let actions = remote["actions"]
         .as_array()
         .ok_or("禅道响应缺少有效 BUG 操作历史")?;
-    // BUG assignedDate 经官方 time 格式器带时区；动作 date 保留服务器 SQL 时间。
-    // 用远端显式时区统一 RFC3339 动作，SQL 时间始终按服务器业务时钟比较。
-    let offset = remote["assignedDate"]
-        .as_str()
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-        .map(|when| *when.offset());
+    // BUG openedDate / assignedDate 经官方格式器带时区；动作 date 保留服务器 SQL 时间。
+    // 优先用 openedDate 与 opened/created 动作的整刻钟偏移推导服务器业务时区。
+    let offset = infer_server_offset(remote, actions);
     let mut seen = HashSet::new();
     let mut entries = vec![];
     let mut latest = None;
@@ -105,7 +172,18 @@ pub(super) fn history(remote: &Value, id: &str) -> Result<Value, String> {
         entries.push((order, json!({"id":aid.to_string(),"actor":person(&action["actor"]).unwrap_or_default(),"action":code,"date":when,"extra":scalar(&action["extra"])?,"comment":scalar(&action["comment"])? ,"changes":changes})));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut output = json!({"assignedBy":null,"assignedAt":null,"createdBy":person(&remote["openedBy"]),"entries":entries.into_iter().map(|(_,entry)|entry).collect::<Vec<_>>()});
+    let created_by_account = remote["openedBy"]
+        .as_str()
+        .or_else(|| remote["openedBy"]["account"].as_str())
+        .filter(|account| !account.is_empty());
+    let mut output = json!({
+        "assignedBy": null,
+        "assignedByAccount": null,
+        "assignedAt": null,
+        "createdBy": person(&remote["openedBy"]),
+        "createdByAccount": created_by_account,
+        "entries": entries.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>()
+    });
     if let Some((_, action, target)) = latest {
         let target = person(target);
         let owner = &remote["assignedTo"];
@@ -115,10 +193,13 @@ pub(super) fn history(remote: &Value, id: &str) -> Result<Value, String> {
                 || owner["realname"].as_str() == Some(s)
         });
         let when = date(&action["date"], offset);
-        let consistent_date = date(&remote["assignedDate"], offset)
-            .is_none_or(|assigned| when.as_deref() == Some(assigned.as_str()));
+        let consistent_date = dates_consistent(&remote["assignedDate"], &action["date"], offset);
         if matches && consistent_date {
             output["assignedBy"] = json!(person(&action["actor"]));
+            output["assignedByAccount"] = json!(action["actor"]["account"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()));
             output["assignedAt"] = json!(when);
         }
     }
@@ -140,11 +221,7 @@ impl Adapter<'_> {
         serde_json::from_slice(&bytes).map_err(|_| "BUG 历史响应无效".into())
     }
 }
-#[tauri::command]
-pub async fn zentao_bug_history(
-    state: State<'_, AppState>,
-    bug_id: String,
-) -> Result<Value, String> {
+pub(crate) async fn read_bug_history(state: &AppState, bug_id: String) -> Result<Value, String> {
     let (old, connection, workspace, generation) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let snapshot = store.snapshot()?;
@@ -181,7 +258,7 @@ pub async fn zentao_bug_history(
         .get_password()
         .map_err(|_| "请先保存禅道令牌")?;
     let adapter = Adapter::personal(&connection, token)?.with_auth(
-        crate::zentao_auth::AutoAuth::new(&state, &workspace, &generation, &connection)?,
+        crate::zentao_auth::AutoAuth::new(state, &workspace, &generation, &connection)?,
     );
     unchanged()?;
     let account = adapter.account().await?;
@@ -193,6 +270,13 @@ pub async fn zentao_bug_history(
     unchanged()?;
     super::history_media_cache::put_history(cache_key, output.clone());
     Ok(output)
+}
+#[tauri::command]
+pub async fn zentao_bug_history(
+    state: State<'_, AppState>,
+    bug_id: String,
+) -> Result<Value, String> {
+    read_bug_history(&state, bug_id).await
 }
 #[cfg(test)]
 mod tests {
@@ -215,7 +299,9 @@ mod tests {
         .unwrap();
         assert_eq!(value["entries"][0]["id"], "3");
         assert_eq!(value["assignedBy"], "指派者");
+        assert!(value["assignedByAccount"].is_null());
         assert_eq!(value["createdBy"], "创建者");
+        assert_eq!(value["createdByAccount"], "creator");
         assert!(
             history(&remote(json!([action(1, "opened", "")])), "42").unwrap()["assignedBy"]
                 .is_null()
@@ -229,12 +315,11 @@ mod tests {
         a["history"] = json!([{"field":"assignedTo","old":"other","new":{"account":"me"}}]);
         let value = history(&remote(json!([a.clone()])), "42").unwrap();
         assert_eq!(value["assignedBy"], "负责人");
+        assert_eq!(value["assignedByAccount"], "boss");
         assert_eq!(value["entries"][0]["changes"][0]["new"], "me");
-        assert!(
-            history(&remote(json!([a, action(2, "assigned", "别人")])), "42").unwrap()
-                ["assignedBy"]
-                .is_null()
-        );
+        let other = history(&remote(json!([a, action(2, "assigned", "别人")])), "42").unwrap();
+        assert!(other["assignedBy"].is_null());
+        assert!(other["assignedByAccount"].is_null());
     }
     #[test]
     fn missing_malformed_and_foreign_history_are_rejected() {
@@ -270,6 +355,46 @@ mod tests {
         assert_eq!(history(&data, "42").unwrap()["assignedBy"], "boss");
         data["actions"][0]["date"] = json!("2026-10-08T04:00:01Z");
         assert!(history(&data, "42").unwrap()["assignedBy"].is_null());
+    }
+    #[test]
+    fn utc_bug_dates_match_server_local_action_dates() {
+        let mut data = json!({
+            "id": 593,
+            "openedDate": "2026-12-21T09:09:10Z",
+            "assignedDate": "2026-12-21T09:09:10Z",
+            "openedBy": { "account": "xieqian", "realname": "谢倩" },
+            "assignedTo": { "account": "tangjiale", "realname": "唐家乐" },
+            "actions": [
+                {
+                    "id": 8509,
+                    "objectType": "bug",
+                    "objectID": 593,
+                    "actor": "谢倩",
+                    "action": "opened",
+                    "date": "2026-12-21 17:09:10",
+                    "comment": "",
+                    "extra": "",
+                    "history": []
+                },
+                {
+                    "id": 8510,
+                    "objectType": "bug",
+                    "objectID": 593,
+                    "actor": "谢倩",
+                    "action": "assigned",
+                    "date": "2026-12-21 17:09:10",
+                    "comment": "",
+                    "extra": "唐家乐",
+                    "history": []
+                }
+            ]
+        });
+        let value = history(&data, "593").unwrap();
+        assert_eq!(value["assignedBy"], "谢倩");
+        assert_eq!(value["assignedAt"], "2026-12-21 17:09:10");
+
+        data["assignedDate"] = json!("2026-12-21T09:09:11Z");
+        assert!(history(&data, "593").unwrap()["assignedBy"].is_null());
     }
     #[test]
     fn cached_baseline_rejects_transferred_and_changed_remote_bug() {

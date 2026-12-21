@@ -153,6 +153,7 @@ pub(super) async fn save_new(
     project: Value,
     expected_workspace: &str,
     expected_generation: &std::path::Path,
+    origin: Option<&crate::requirements::Origin>,
 ) -> Result<Value, String> {
     let (connection, workspace, generation) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -188,7 +189,10 @@ pub(super) async fn save_new(
     let remote_project = adapter.create_project(&project_id).await?;
     let request = payload(&value, &project_id, &account)?;
     validate_project_dates(&request, &remote_project)?;
-    let intent_key = format!("zentao-create:{}:{}", connection_id, text(&value, "id"));
+    let intent_key = match origin {
+        Some(origin) => origin.key(),
+        None => format!("zentao-create:{}:{}", connection_id, text(&value, "id")),
+    };
     let cached = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         validate_context(
@@ -199,7 +203,13 @@ pub(super) async fn save_new(
             &project,
             &value,
         )?;
+        if let Some(origin) = origin {
+            origin.check(&store, true)?;
+        }
         if let Some(saved) = intent(&store, &intent_key)? {
+            if origin.is_some() && saved["connectionId"] != connection_id {
+                return Err("该需求已向其他禅道连接提交，请先同步核对".into());
+            }
             if saved["request"] != request {
                 return Err("该草稿已提交过禅道创建请求，请先同步核对，不能修改后重复创建".into());
             }
@@ -211,7 +221,7 @@ pub(super) async fn save_new(
             set_intent(
                 &store,
                 &intent_key,
-                &json!({"request":request,"result":null}),
+                &json!({"connectionId":connection_id,"request":request,"result":null}),
             )?;
             None
         }
@@ -227,7 +237,7 @@ pub(super) async fn save_new(
         set_intent(
             &store,
             &intent_key,
-            &json!({"request":request,"result":result}),
+            &json!({"connectionId":connection_id,"request":request,"result":result}),
         )?;
         result
     };
@@ -257,10 +267,28 @@ pub(super) async fn save_new(
         "execution",
         text(&value, "remoteId"),
     ) {
+        if let Some(origin) = origin {
+            let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let mut linked = imported.clone();
+            // 先同步导入的执行也要保留需求附件，避免删除需求后丢失本地文件。
+            if value["attachments"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+            {
+                linked["attachments"] = value["attachments"].clone();
+                crate::requirement_files::store_for_task(&tx, &mut linked)?;
+                linked =
+                    Store::save_in_transaction(&tx, &store.workspace_id, "tasks", linked, true)?;
+            }
+            origin.link(&tx, &store.workspace_id, text(&linked, "id"))?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(linked);
+        }
         return Ok(imported.clone());
     }
     store
-        .save("task", value)
+        .save_with_origin("tasks", value, origin)
         .map_err(|error| format!("禅道已创建执行，本地保存失败，请先同步核对：{error}"))
 }
 fn validate_context(
@@ -399,6 +427,62 @@ mod tests {
         value["schedule"]["kind"] = json!("timed");
         assert!(payload(&value, "12", "me").is_err());
     }
+    #[test]
+    fn requirement_conversion_stores_verified_execution_and_local_attachments() {
+        use crate::requirements::Origin;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(dir.path().into()).unwrap();
+        store.save("project", project()).unwrap();
+        let mut value = draft();
+        let id = text(&value, "id").to_owned();
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO requirements(id,title,description,priority,created_at,updated_at,revision)
+             VALUES(?1,'需求','','normal',1,1,1)", [&id],
+        ).unwrap();
+        value["requirementOrigin"] = json!({"workspaceId":store.workspace_id,"id":id,"revision":1});
+        value["attachments"] =
+            json!([{"name":"a.txt","dataUrl":"data:application/octet-stream;base64,YQ=="}]);
+        let origin = Origin::take(&mut value).unwrap().unwrap();
+        origin.check(&store, true).unwrap();
+        let expected = payload(&value, "12", "me").unwrap();
+        assert!(expected.get("attachments").is_none());
+        apply_created(
+            "https://example.test/zentao",
+            &mut value,
+            &project(),
+            &created(),
+            &expected,
+            "me",
+        )
+        .unwrap();
+        let saved = store
+            .save_with_origin("tasks", value, Some(&origin))
+            .unwrap();
+        assert_eq!(saved["remoteId"], "99");
+        assert_eq!(saved["attachments"][0]["name"], "a.txt");
+        assert!(saved["attachments"][0].get("dataUrl").is_none());
+        let file_id = saved["attachments"][0]["fileId"].as_str().unwrap();
+        assert_eq!(
+            crate::requirement_files::read_file(&store.conn.lock().unwrap(), file_id)
+                .unwrap()
+                .1,
+            b"a"
+        );
+        assert!(saved.get("requirementOrigin").is_none());
+        let linked: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT task_id FROM requirements WHERE id=?1 AND revision=2",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, id);
+        assert!(origin.check(&store, true).is_err());
+    }
+
     #[test]
     fn created_mapping_persists_and_next_sync_reuses_same_task() {
         let dir = tempfile::tempdir().unwrap();

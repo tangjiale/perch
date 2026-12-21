@@ -1,0 +1,107 @@
+.requirement-pool .toolbar > .primary {
+  margin-left: auto;
+}
+.requirement-pool .segmented span {
+  font-variant-numeric: tabular-nums;
+}
+.requirement-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.requirement-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--lg-border);
+  border-radius: var(--lg-radius-card);
+  background: var(--lg-card-bg);
+  box-shadow: var(--lg-shadow-card);
+  transition: transform var(--dur-mid) var(--ease-spring),
+    box-shadow var(--dur-mid) var(--ease-snappy),
+    background-color var(--dur-fast) var(--ease-snappy);
+}
+.requirement-list li:hover {
+  background: var(--lg-card-hover-bg);
+  box-shadow: var(--lg-shadow-card-hover);
+}
+@media (prefers-reduced-motion: no-preference) and (hover: hover) {
+  .requirement-list li:hover {
+    transform: translateY(-2px);
+  }
+}
+.requirement-list button.requirement-detail,
+.requirement-list button.requirement-detail:hover {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  padding: 0;
+  gap: 5px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.requirement-detail:focus-visible {
+  outline: 3px solid var(--lg-focus-ring);
+  outline-offset: 4px;
+}
+.requirement-heading,
+.requirement-meta,
+.requirement-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.requirement-heading strong,
+.requirement-summary,
+.requirement-meta span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.requirement-heading strong {
+  font-size: 14px;
+}
+.requirement-priority {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--command);
+  border: 1px solid var(--lg-border-strong);
+}
+.requirement-priority[data-priority="high"] {
+  background: var(--lg-pill-active-bg);
+  font-weight: 700;
+}
+.requirement-priority[data-priority="low"] {
+  color: var(--muted);
+}
+.requirement-meta {
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-size: 12px;
+}
+.requirement-actions {
+  flex: none;
+}
+.requirement-view > strong,
+.requirement-confirm {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 960px) {
+  .requirement-list li {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 12px;
+  }
+  .requirement-actions {
+    justify-content: flex-end;
+  }
+}

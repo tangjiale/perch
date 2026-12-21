@@ -1,24 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import GlassSelect from "./GlassSelect";
 import { api } from "../lib/api";
 import type { ZentaoAssignee } from "../lib/types";
 
-export default function ZentaoAssigneeSelect({ bugId, value, currentName, onChange, active = true, disabled, label = "BUG 指派给" }: {
+export default function ZentaoAssigneeSelect({ bugId, value, currentName, onChange, onPeopleLoaded, active = true, disabled, label = "BUG 指派给" }: {
   bugId: string; value: string; currentName?: string;
   onChange: (account: string, realname: string) => void;
+  onPeopleLoaded?: (people: ZentaoAssignee[]) => void;
   active?: boolean; disabled?: boolean; label?: string;
 }) {
   const [people, setPeople] = useState<ZentaoAssignee[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const onPeopleLoadedRef = useRef(onPeopleLoaded);
+  onPeopleLoadedRef.current = onPeopleLoaded;
   useEffect(() => {
     if (!active) return;
     let current = true;
     setLoading(true); setError(""); setPeople([]);
-    api.bugAssignees(bugId).then(rows => { if (current) setPeople([...rows].sort((a, b) =>
-      (a.realname || a.account).localeCompare(b.realname || b.account, "zh-CN") || a.account.localeCompare(b.account)
-    )); })
+    api.bugAssignees(bugId).then(rows => {
+      if (!current) return;
+      const sorted = [...rows].sort((a, b) =>
+        (a.realname || a.account).localeCompare(b.realname || b.account, "zh-CN") || a.account.localeCompare(b.account)
+      );
+      setPeople(sorted);
+      onPeopleLoadedRef.current?.(sorted);
+    })
       .catch(cause => { if (current) setError(cause instanceof Error ? cause.message : "人员列表加载失败"); })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };

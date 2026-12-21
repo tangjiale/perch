@@ -21,10 +21,12 @@ import {
 import {
   House,
   FolderKanban,
+  ListTodo,
   SquareCheckBig,
   Bug,
   LayoutGrid,
   Link2,
+  Package,
   KeyRound,
   Wrench,
   MessagesSquare,
@@ -74,6 +76,7 @@ function lazyRoute<T extends React.ComponentType<any>>(
 
 const Mail = lazyRoute(() => import("./features/Mail"));
 const Meetings = lazyRoute(() => import("./features/Meetings"));
+const RequirementPool = lazyRoute(() => import("./features/RequirementPool"));
 const Work = lazyRoute(() => import("./features/Work"));
 const Bugs = lazyRoute(() => import("./features/Bugs"));
 const Projects = lazyRoute(() =>
@@ -83,6 +86,7 @@ const Apps = lazyRoute(() =>
   import("./features/Resources").then((m) => ({ default: m.Apps })),
 );
 const SharedTables = lazyRoute(() => import("./features/SharedTables"));
+const OpenSourceTools = lazyRoute(() => import("./features/OpenSourceTools"));
 const PasswordVault = lazyRoute(() => import("./features/PasswordVault"));
 const Settings = lazyRoute(() => import("./features/Settings"));
 const Chat = lazyRoute(() => import("./features/Chat"));
@@ -115,10 +119,12 @@ function preventFileNavigation(event: React.DragEvent) {
 const navigation = [
   ["/", "总览", House],
   ["/projects", "项目", FolderKanban],
+  ["/requirements", "需求池", ListTodo],
   ["/tasks", "我的任务", SquareCheckBig],
   ["/bugs", "BUG 修复", Bug],
   ["/apps", "应用中心", LayoutGrid],
   ["/shared-tables", "共享链接", Link2],
+  ["/open-source-tools", "开源工具", Package],
   ["/password-vault", "密码库", KeyRound],
   ["/tools", "工具箱", Wrench],
   ["/chat", "聊天", MessagesSquare],
@@ -373,7 +379,7 @@ function App() {
             <Search size={16} />
             <input
               aria-label="全局搜索"
-              placeholder="搜索任务、BUG、项目或应用"
+              placeholder={location.pathname === "/requirements" ? "搜索需求" : "搜索任务、BUG、项目或应用"}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -383,12 +389,23 @@ function App() {
             title="刷新数据"
             onClick={() => {
               void refetch();
+              if (location.pathname === "/requirements") {
+                void client.invalidateQueries({ queryKey: ["requirements", info.workspaceId] });
+              }
               if (location.pathname === "/shared-tables") {
                 void client.invalidateQueries({
                   queryKey: ["shared-tables", info.workspaceId, info.dataRoot],
                 });
                 void client.invalidateQueries({
                   queryKey: ["shared-table-groups", info.workspaceId, info.dataRoot],
+                });
+              }
+              if (location.pathname === "/open-source-tools") {
+                void client.invalidateQueries({
+                  queryKey: ["open-source-tools", info.workspaceId, info.dataRoot],
+                });
+                void client.invalidateQueries({
+                  queryKey: ["open-source-tool-categories", info.workspaceId, info.dataRoot],
                 });
               }
               if (location.pathname === "/password-vault") {
@@ -454,6 +471,10 @@ function App() {
                   element={<Work key={`${info.workspaceId}:${info.dataRoot}`} {...props} page="overview" search={search} />}
                 />
                 <Route
+                  path="/requirements"
+                  element={<RequirementPool key={`${info.workspaceId}:${info.dataRoot}`} {...props} search={search} />}
+                />
+                <Route
                   path="/tasks"
                   element={<Work key={`${info.workspaceId}:${info.dataRoot}`} {...props} search={search} />}
                 />
@@ -480,6 +501,18 @@ function App() {
                       key={`${info.workspaceId}:${info.dataRoot}`}
                       workspaceId={info.workspaceId}
                       dataRoot={info.dataRoot}
+                      notify={notify}
+                    />
+                  }
+                />
+                <Route
+                  path="/open-source-tools"
+                  element={
+                    <OpenSourceTools
+                      key={`${info.workspaceId}:${info.dataRoot}`}
+                      workspaceId={info.workspaceId}
+                      dataRoot={info.dataRoot}
+                      search={search}
                       notify={notify}
                     />
                   }

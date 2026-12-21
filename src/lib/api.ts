@@ -7,10 +7,16 @@ import type { BackupSaveInput, BackupState } from "./backup-types";
 import type { ExchangeRateSnapshot } from "./exchange-rates";
 import type { AppCredentials, AppExcelPreview, AppExcelSource, Application, BrowserBookmarkAppInput, BrowserBookmarkImportResult, BrowserBookmarks } from "./types";
 import type { SharedTable, SharedTableGroup, SharedTableGroupInput, SharedTableInput } from "./types";
+import type {
+  OpenSourceTool,
+  OpenSourceToolCategory,
+  OpenSourceToolCategoryInput,
+  OpenSourceToolInput,
+} from "./types";
 import type { NatappAccountInput, NatappConfigureTargetInput, NatappFreeTunnelInput, NatappTunnelTarget } from "./types";
 import type { PasswordVaultCopyField, PasswordVaultDraft, PasswordVaultEntry, PasswordVaultImportResult, PasswordVaultKind, PasswordVaultPreview, PasswordVaultVersion } from "./types";
 import type { BugDraft, ZentaoBug, ZentaoBugCreateOptions, ZentaoBugDraft } from "./types";
-import type { EntityKind, Base, Snapshot, StorageInfo, ZentaoTaskAssignment, ZentaoBugHistory, ZentaoAssignee, NatappState, NatappSaveInput, NatappLogs } from "./types";
+import type { EntityKind, Base, Snapshot, Requirement, TaskAttachment, RequirementDraft, RequirementSummary, StorageInfo, ZentaoTaskAssignment, ZentaoBugHistory, ZentaoAssignee, NatappState, NatappSaveInput, NatappLogs } from "./types";
 import type { TaskPageQuery, TaskPageResult } from "./task-page";
 export const native = isTauri();
 export const appVersion = version;
@@ -75,7 +81,19 @@ export interface MeetingSpeechStatus {
   modelPath: string;
   canUninstall: boolean;
 }
+export interface EnvironmentSnapshot {
+  revision: string;
+  entries: { name: string; source: "zshrc" | "process" | "complex" }[];
+  writable: boolean;
+}
+
 export const api = {
+  environmentApply: (revision: string) => command<void>("environment_apply", { revision }),
+  environmentList: () => command<EnvironmentSnapshot>("environment_list"),
+  environmentReveal: (revision: string, names: string[]) =>
+    command<[string, string | null][]>("environment_reveal", { revision, names }),
+  environmentChange: (revision: string, name: string, value: string | null) =>
+    command<EnvironmentSnapshot>("environment_change", { revision, name, value }),
   listPasswordVault: (workspaceId: string, kind: PasswordVaultKind) =>
     command<PasswordVaultEntry[]>("list_password_vault", { workspaceId, kind }),
   savePasswordVault: (workspaceId: string, input: PasswordVaultDraft) =>
@@ -259,6 +277,34 @@ export const api = {
     native
       ? command<Snapshot>("workspace_snapshot")
       : Promise.resolve(emptySnapshot),
+  downloadRequirementAttachment: (file: TaskAttachment) =>
+    command<boolean>("download_requirement_attachment", { file }),
+  listRequirements: (workspaceId: string) =>
+    command<RequirementSummary[]>("list_requirements", { workspaceId }),
+  getRequirement: (workspaceId: string, id: string) =>
+    command<Requirement>("get_requirement", { workspaceId, id }),
+  saveRequirement: (workspaceId: string, value: RequirementDraft) =>
+    command<void>("save_requirement", { workspaceId, value }),
+  deleteRequirement: (workspaceId: string, id: string, revision: number) =>
+    command<void>("delete_requirement", { workspaceId, id, revision }),
+  listOpenSourceTools: (workspaceId: string) =>
+    native
+      ? command<OpenSourceTool[]>("list_open_source_tools", { workspaceId })
+      : Promise.resolve([]),
+  saveOpenSourceTool: (workspaceId: string, value: OpenSourceToolInput) =>
+    command<OpenSourceTool>("save_open_source_tool", { workspaceId, value }),
+  deleteOpenSourceTool: (workspaceId: string, id: string, revision: number) =>
+    command<void>("delete_open_source_tool", { workspaceId, id, revision }),
+  listOpenSourceToolCategories: (workspaceId: string) =>
+    native
+      ? command<OpenSourceToolCategory[]>("list_open_source_tool_categories", { workspaceId })
+      : Promise.resolve([]),
+  saveOpenSourceToolCategory: (workspaceId: string, value: OpenSourceToolCategoryInput) =>
+    command<OpenSourceToolCategory>("save_open_source_tool_category", { workspaceId, value }),
+  deleteOpenSourceToolCategory: (workspaceId: string, id: string, revision: number) =>
+    command<void>("delete_open_source_tool_category", { workspaceId, id, revision }),
+  exportOpenSourceToolsMarkdown: (destination: string, content: string) =>
+    command<void>("export_open_source_tools_markdown", { destination, content }),
   taskPage: (query: TaskPageQuery) =>
     command<TaskPageResult>("task_page", { query }),
   info: () =>

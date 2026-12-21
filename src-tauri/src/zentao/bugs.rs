@@ -86,6 +86,30 @@ pub(super) fn normalized(
     if let Some(name) = remote["assignedTo"]["realname"].as_str() {
         value["assignedToName"] = json!(name);
     }
+    let opened_by = remote.get("openedBy").and_then(|raw| {
+        raw.as_str()
+            .or_else(|| raw["account"].as_str())
+            .filter(|account| !account.is_empty())
+    });
+    if let Some(account) = opened_by {
+        value["openedBy"] = json!(account);
+    } else if let Some(prev) = old.and_then(|row| row.get("openedBy")) {
+        if !prev.is_null() {
+            value["openedBy"] = prev.clone();
+        }
+    }
+    if let Some(name) = remote["openedBy"]["realname"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+    {
+        value["openedByName"] = json!(name);
+    } else if opened_by.is_none() {
+        if let Some(prev) = old.and_then(|row| row.get("openedByName")) {
+            if !prev.is_null() {
+                value["openedByName"] = prev.clone();
+            }
+        }
+    }
     // 只保留冲突校验所需版本，避免把远端 action 历史和文件正文复制进工作空间。
     value["remoteEditedDate"] = remote["lastEditedDate"].clone();
     Ok(value)
@@ -564,7 +588,7 @@ fn persist_write_result(
 }
 
 async fn mutate(
-    state: State<'_, AppState>,
+    state: &AppState,
     id: String,
     revision: i64,
     edit: Option<Value>,
@@ -597,7 +621,7 @@ async fn mutate(
         .get_password()
         .map_err(|_| "请先保存禅道令牌")?;
     let adapter = Adapter::personal(&connection, key)?.with_auth(
-        crate::zentao_auth::AutoAuth::new(&state, &workspace, &generation, &connection)?,
+        crate::zentao_auth::AutoAuth::new(state, &workspace, &generation, &connection)?,
     );
     let account = adapter.account().await?;
     let remote_id = remote_id(&old["remoteId"])?;
@@ -679,13 +703,22 @@ async fn mutate(
 #[tauri::command]
 pub async fn zentao_bug_save(state: State<'_, AppState>, value: Value) -> Result<Value, String> {
     mutate(
-        state,
+        &state,
         text(&value, "id").into(),
         value["revision"].as_i64().ok_or("BUG 缺少版本")?,
         Some(value),
         None,
     )
     .await
+}
+pub(crate) async fn transition_bug(
+    state: &AppState,
+    id: String,
+    revision: i64,
+    action: String,
+    payload: Value,
+) -> Result<Value, String> {
+    mutate(state, id, revision, None, Some((action, payload))).await
 }
 #[tauri::command]
 pub async fn zentao_bug_transition(
@@ -695,7 +728,7 @@ pub async fn zentao_bug_transition(
     action: String,
     payload: Value,
 ) -> Result<Value, String> {
-    mutate(state, id, revision, None, Some((action, payload))).await
+    transition_bug(&state, id, revision, action, payload).await
 }
 
 #[cfg(test)]
@@ -1404,5 +1437,26 @@ mod tests {
         assert_eq!(remaining["bugs"].as_array().unwrap().len(), 1);
         assert_eq!(remaining["bugs"][0]["connectionId"], "other");
         assert!(store.save_bug_snapshot(vec![], &c).is_err());
+    }
+
+    #[test]
+    fn normalized_preserves_opened_by_account_and_name() {
+        let mut with_object = bug(1, "me");
+        with_object["openedBy"] = json!({"account": "reporter", "realname": "测试同学"});
+        let saved = normalized(&with_object, "c", None).unwrap();
+        assert_eq!(saved["openedBy"], "reporter");
+        assert_eq!(saved["openedByName"], "测试同学");
+
+        let mut sparse = bug(1, "me");
+        sparse.as_object_mut().unwrap().remove("openedBy");
+        let kept = normalized(&sparse, "c", Some(&saved)).unwrap();
+        assert_eq!(kept["openedBy"], "reporter");
+        assert_eq!(kept["openedByName"], "测试同学");
+
+        let mut with_string = bug(2, "me");
+        with_string["openedBy"] = json!("creator_str");
+        let saved_str = normalized(&with_string, "c", None).unwrap();
+        assert_eq!(saved_str["openedBy"], "creator_str");
+        assert!(saved_str.get("openedByName").is_none());
     }
 }

@@ -27,10 +27,17 @@ import BugSteps from "../components/BugSteps";
 import BugHistory from "../components/BugHistory";
 import BugComposer from "./BugComposer";
 import { BugRichTextEditor } from "../components/TaskRichTextEditor";
-import { command, native } from "../lib/api";
-import type { PageProps, ZentaoBug } from "../lib/types";
+import { api, command, native } from "../lib/api";
+import type { PageProps, ZentaoAssignee, ZentaoBug } from "../lib/types";
 import { bugGroupKey, buildBugProjectIndex } from "../lib/bug-projects";
 import { sortBugs, type BugSortField, type BugSortDirection } from "../lib/bug-sort";
+import {
+  resolveDefaultBugAssignee,
+  toBugHistoryMeta,
+  type BugHistoryMeta,
+} from "../lib/bug-assignee";
+import BugCopyButton from "./BugCopyButton";
+import { bugDetailUrl } from "../lib/bug-copy";
 import "./bugs.css";
 
 const statusNames = { active: "待解决", resolved: "已解决", closed: "已关闭" };
@@ -127,7 +134,7 @@ export default function Bugs({
     if (!requestedBugId) { openedNotificationId.current = null; return; }
     if (openedNotificationId.current === notificationTarget) return;
     const bug = data.bugs?.find(value => value.id === requestedBugId);
-    if (bug) { openedNotificationId.current = notificationTarget; setEdit({...bug}); setEditing(false); setAction(null); setError(""); }
+    if (bug) { openedNotificationId.current = notificationTarget; setEdit({...bug}); setHistoryMeta(null); setAssignPeople(null); assigneeTouched.current = false; setEditing(false); setAction(null); setError(""); }
   }, [requestedBugId, notificationTarget, data.bugs]);
   useEffect(() => {
     if (!edit?.id || edit.source === "local") { readNotificationTarget.current = ""; return; }
@@ -146,9 +153,36 @@ export default function Bugs({
   const [duplicate, setDuplicate] = useState("");
   const [comment, setComment] = useState("");
   const [assignee, setAssignee] = useState("");
+  const [historyMeta, setHistoryMeta] = useState<BugHistoryMeta | null>(null);
+  const [assignPeople, setAssignPeople] = useState<{ bugId: string; people: ZentaoAssignee[] } | null>(null);
+  const assigneeTouched = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
+  useEffect(() => {
+    if (!edit || action !== "assign" || historyMeta?.bugId === edit.id) return;
+    let active = true;
+    const bugId = edit.id;
+    api
+      .bugHistory(bugId)
+      .then((details) => {
+        if (active) setHistoryMeta(toBugHistoryMeta(bugId, details));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [edit, action, historyMeta?.bugId]);
+  useEffect(() => {
+    if (!edit || (action !== "assign" && action !== "resolve") || assigneeTouched.current) return;
+    const target = resolveDefaultBugAssignee({
+      action,
+      bug: edit,
+      history: historyMeta?.bugId === edit.id ? historyMeta : null,
+      people: assignPeople?.bugId === edit.id ? assignPeople.people : [],
+    });
+    if (target.resolved && target.account) setAssignee(target.account);
+  }, [edit, action, historyMeta, assignPeople]);
   const connection = data.connections[0];
   const createProjects = data.projects.filter(project =>
     project.source === "zentao" && project.remoteId &&
@@ -238,6 +272,9 @@ export default function Bugs({
 
   function openDetail(bug: ZentaoBug) {
     setEdit({ ...bug });
+    setHistoryMeta(null);
+    setAssignPeople(null);
+    assigneeTouched.current = false;
     setEditing(false);
     setAction(null);
     setError("");
@@ -245,6 +282,9 @@ export default function Bugs({
   function onComposerSaved(message: string, status?: ZentaoBug["status"]) {
     setCreateOpen(false);
     setEdit(null);
+    setHistoryMeta(null);
+    setAssignPeople(null);
+    assigneeTouched.current = false;
     if (status) {
       const next = new URLSearchParams(params);
       next.set("status", status);
@@ -269,7 +309,16 @@ export default function Bugs({
     setBuild(next === "activate" ? "" : "trunk");
     setDuplicate("");
     setComment("");
-    setAssignee(edit?.assignedTo || edit?.lastAssignedTo || "");
+    assigneeTouched.current = false;
+    const target = edit
+      ? resolveDefaultBugAssignee({
+          action: next,
+          bug: edit,
+          history: historyMeta?.bugId === edit.id ? historyMeta : null,
+          people: assignPeople?.bugId === edit.id ? assignPeople.people : [],
+        })
+      : { account: "" };
+    setAssignee(target.account);
     setError("");
   }
   async function transition(event: FormEvent) {
@@ -311,15 +360,7 @@ export default function Bugs({
       return;
     }
     try {
-      const url = new URL("index.php", `${source.baseUrl.replace(/\/$/, "")}/`);
-      if (!["http:", "https:"].includes(url.protocol))
-        throw new Error("禅道地址必须使用 HTTP 或 HTTPS");
-      url.search = new URLSearchParams({
-        m: "bug",
-        f: "view",
-        bugID: edit.remoteId,
-      }).toString();
-      await openUrl(url.toString());
+      await openUrl(bugDetailUrl(source.baseUrl, edit.remoteId).href);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -589,6 +630,9 @@ export default function Bugs({
           busy={busy}
           onClose={() => {
             setEdit(null);
+            setHistoryMeta(null);
+            setAssignPeople(null);
+            assigneeTouched.current = false;
             setAction(null);
           }}
         >
@@ -647,14 +691,37 @@ export default function Bugs({
                   />
                 </label>
               )}
-              {action !== "close" && action !== "confirm" && (
-                <label>
-                  {action === "assign" ? "指派给" : "处理后指派给"}
-                  <ZentaoAssigneeSelect key={edit.id} bugId={edit.id} value={assignee} currentName={edit.assignedToName}
-                    label={action === "assign" ? "指派给" : "处理后指派给"} disabled={busy} onChange={account => setAssignee(account)} />
-                  <small>可按姓名或账号搜索。转派后，只有由你解决的 BUG 仍会显示。</small>
-                </label>
-              )}
+              {action !== "close" && action !== "confirm" && (() => {
+                const defaultTarget = resolveDefaultBugAssignee({
+                  action,
+                  bug: edit,
+                  history: historyMeta?.bugId === edit.id ? historyMeta : null,
+                  people: assignPeople?.bugId === edit.id ? assignPeople.people : [],
+                });
+                const currentName =
+                  defaultTarget.account && assignee === defaultTarget.account
+                    ? defaultTarget.name
+                    : edit.assignedToName;
+                return (
+                  <label>
+                    {action === "assign" ? "指派给" : "处理后指派给"}
+                    <ZentaoAssigneeSelect
+                      key={edit.id}
+                      bugId={edit.id}
+                      value={assignee}
+                      currentName={currentName}
+                      label={action === "assign" ? "指派给" : "处理后指派给"}
+                      disabled={busy}
+                      onChange={(account) => {
+                        assigneeTouched.current = true;
+                        setAssignee(account);
+                      }}
+                      onPeopleLoaded={(people) => setAssignPeople({ bugId: edit.id, people })}
+                    />
+                    <small>可按姓名或账号搜索。转派后，只有由你解决的 BUG 仍会显示。</small>
+                  </label>
+                );
+              })()}
               <label className="bugs-full">
                 操作备注
                 <textarea
@@ -808,8 +875,30 @@ export default function Bugs({
                   <span>解决：{dateLabel(edit.resolvedDate)}</span>
                 )}
               </div>
-              {!editing && <BugHistory key={`${edit.id}:${edit.revision}`} bugId={edit.id} revision={edit.revision} />}
+              {!editing && (
+                <BugHistory
+                  key={`${edit.id}:${edit.revision}`}
+                  bugId={edit.id}
+                  revision={edit.revision}
+                  onLoaded={(details) => setHistoryMeta(toBugHistoryMeta(edit.id, details))}
+                />
+              )}
               <footer className="bugs-detail-footer">
+                {!editing && (
+                  <>
+                    <BugCopyButton
+                      key={`${edit.id}:agent`}
+                      bug={edit}
+                      variant="agent"
+                      baseUrl={data.connections.find(item => item.id === edit.connectionId)?.baseUrl}
+                    />
+                    <BugCopyButton
+                      key={edit.id}
+                      bug={edit}
+                      baseUrl={data.connections.find(item => item.id === edit.connectionId)?.baseUrl}
+                    />
+                  </>
+                )}
                 {editing ? (
                   <>
                     <button

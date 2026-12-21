@@ -45,6 +45,33 @@
   document.querySelector(".bugs-title").click();
   await wait();
   let dialog = document.querySelector("dialog");
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  let copied = "";
+  try {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async value => { copied = value; },
+    } });
+    const copy = button("复制BUG", dialog);
+    check(copy?.parentElement.nextElementSibling === button("编辑 BUG", dialog), "复制按钮在编辑按钮左侧");
+    copy.click();
+    await wait();
+    const tip = () => dialog.querySelector(".bugs-copy [role=status]");
+    check(tip().textContent === "复制成功" && tip().firstElementChild.getBoundingClientRect().bottom <= copy.getBoundingClientRect().top, "弹窗内按钮上方显示复制成功");
+    check(dialog.open && copied === [
+      "禅道地址：https://invalid.example/zentao/index.php?m=bug&f=view&bugID=100",
+      "bugId：100", "标题：登录页面测试 BUG", "复现步骤：",
+      "图片：https://invalid.example/zentao/index.php?m=file&f=read&fileID=708",
+    ].join("\n"), "复制 BUG 信息和附件地址，保持详情打开");
+    await new Promise(resolve => setTimeout(resolve, 2100));
+    check(!tip().textContent, "成功提示自动消失");
+    navigator.clipboard.writeText = async () => { throw Error("denied"); };
+    copy.click();
+    await wait();
+    check(tip().textContent.startsWith("复制失败"), "写入失败时显示错误提示");
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else delete navigator.clipboard;
+  }
   check(
     dialog.querySelector(".bugs-steps").textContent.includes("附件加载失败"),
     "纯截图复现步骤失败时显示提示，不能留空",

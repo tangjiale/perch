@@ -11,7 +11,7 @@ use std::{
 };
 
 const DEFAULT_DATA_DIR: &str = ".perch";
-pub(crate) const SCHEMA_VERSION: i64 = 17;
+pub(crate) const SCHEMA_VERSION: i64 = 20;
 const LEGACY_DATA_DIR: &str = ".self-workbanch";
 const ENCRYPTION_CHECK_KEY: &str = "credential-encryption-check";
 const ENCRYPTION_CHECK_PURPOSE: &str = "settings:credential-encryption-check";
@@ -1244,6 +1244,55 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
+        if version < 18 {
+            let sql = include_str!("../migrations/018_requirements.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(18,?1,?2)",
+                params![
+                    format!("{:x}", Sha256::digest(sql.as_bytes())),
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=18")
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 19 {
+            let sql = include_str!("../migrations/019_requirement_media.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            crate::requirements::upgrade_media(&tx).map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(19,?1,?2)",
+                params![
+                    format!("{:x}", Sha256::digest(sql.as_bytes())),
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=19")
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 20 {
+            let sql = include_str!("../migrations/020_open_source_tools.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(20,?1,?2)",
+                params![
+                    format!("{:x}", Sha256::digest(sql.as_bytes())),
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=20")
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         let integrity: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -1552,9 +1601,28 @@ impl Store {
     }
 
     fn save_table(&self, table: &str, value: Value) -> Result<Value, String> {
+        self.save_with_origin(table, value, None)
+    }
+
+    pub(crate) fn save_with_origin(
+        &self,
+        table: &str,
+        value: Value,
+        origin: Option<&crate::requirements::Origin>,
+    ) -> Result<Value, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut value = value;
+        if origin.is_some() {
+            crate::requirement_files::store_for_task(&tx, &mut value)?;
+        }
         let output = Self::save_in_transaction(&tx, &self.workspace_id, table, value, false)?;
+        if let Some(origin) = origin {
+            if table != "tasks" || output["revision"] != 1 || output["id"] != origin.id {
+                return Err("需求只能转换为新任务".into());
+            }
+            origin.link(&tx, &self.workspace_id, &origin.id)?;
+        }
         // 本机主动创建的禅道执行不属于新指派；仅更新已有账号基线。
         if table == "tasks" && text(&output, "source") == "zentao" {
             tx.execute("INSERT OR IGNORE INTO assignment_members(connection_id,account,kind,remote_id) SELECT connection_id,account,kind,?1 FROM assignment_scopes WHERE connection_id=?2 AND account=?3 AND kind='task'", params![text(&output,"remoteId"),text(&output,"connectionId"),text(&output,"remoteExecutionOwnerAccount")]).map_err(|e|e.to_string())?;

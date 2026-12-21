@@ -1,0 +1,88 @@
+.env-panel {
+  padding: 16px 20px;
+  background: var(--lg-card-bg);
+  border: 1px solid var(--lg-border);
+  border-radius: var(--lg-radius-card);
+  box-shadow: var(--lg-shadow-card);
+}
+.env-toolbar,
+.env-command,
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.env-toolbar,
+.env-command {
+  flex-wrap: wrap;
+}
+.env-toolbar input,
+.env-command > div,
+.env-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.env-command {
+  padding: 10px 12px;
+  background: var(--lg-bar-bg);
+  border-radius: var(--lg-radius-card);
+  font-size: 13px;
+}
+.env-command > div {
+  flex-basis: 220px;
+}
+.env-row {
+  border-top: 1px solid var(--lg-border);
+  padding: 10px 0;
+}
+.env-row small {
+  margin-left: 10px;
+  color: var(--muted);
+}
+.env-panel code {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  color: var(--command);
+}
+.env-panel,
+.env-form {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.env-form > button {
+  align-self: flex-start;
+}
+.env-sync {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.env-sync summary {
+  cursor: pointer;
+  color: var(--command);
+}
+.env-sync pre {
+  max-height: 160px;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.env-toolbar input {
+  flex-basis: 160px;
+}
+.env-row button {
+  flex-shrink: 0;
+}
+
+.env-command p {
+  margin: 4px 0 0;
+}
+.env-command p:not([role]) {
+  color: var(--muted);
+}
+.env-command .env-applied {
+  color: var(--command);
+  font-weight: 600;
+}

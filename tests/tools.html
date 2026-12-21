@@ -33,6 +33,15 @@
         invoke: async (name, args) => {
           window.__calls.push({ name, args });
           if (window.__fail) throw "模拟操作失败";
+          if (name === "environment_apply") {
+            if (window.__applyError) throw window.__applyError;
+            return null;
+          }
+          if (name === "environment_list") return {
+            writable: true, revision: "fixture",
+            entries: [{ name: "MY_VAR", source: "zshrc" }, { name: "SYSTEM_VAR", source: "process" }, { name: "EMPTY", source: "zshrc" }],
+          };
+          if (name === "environment_reveal") return args.names.map(key => [key, key === "EMPTY" ? "" : "test-value-" + key]);
           if (name === "natapp_state") return structuredClone(window.__state);
           if (name === "natapp_account_configured") return params.has("bound");
           if (name === "natapp_sync_tunnels") return structuredClone(window.__state);

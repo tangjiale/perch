@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>点击环境变量的“立即生效”时，栖点需要控制系统终端，在当前空闲的 zsh 标签页重新加载配置。</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>栖点使用麦克风检测输入音量和录制会议，并根据你选择的语音模型转录会议内容。</string>
   <key>NSAppTransportSecurity</key>

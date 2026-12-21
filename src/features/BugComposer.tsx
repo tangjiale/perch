@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import BugCopyButton from "./BugCopyButton";
 import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import TaskRichTextEditor from "../components/TaskRichTextEditor";
@@ -257,6 +258,7 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
           />
         </section>
         <footer className="bugs-detail-footer">
+          {bug && <BugCopyButton bug={{ ...bug, title: draft.title, steps: draft.steps }} />}
           <button type="button" onClick={close} disabled={locked}>取消</button>
           <button type="submit" className="primary" disabled={locked || !canSave}>
             {busy ? "正在保存…" : project ? "提交到禅道" : "保存本地 BUG"}

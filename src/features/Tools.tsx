@@ -23,7 +23,9 @@ import {
   RefreshCw,
   ArrowLeftRight,
   WandSparkles,
+  Terminal,
 } from "lucide-react";
+import EnvironmentTool from "./EnvironmentTool";
 import ExchangeRateTool from "./ExchangeRateTool";
 import PromptOptimizer from "./PromptOptimizer";
 import Modal from "../components/Modal";
@@ -81,6 +83,7 @@ export default function Tools({
           >
             <ArrowLeft size={18} />
           </button>
+          {kind === "environment" && <h1>环境变量</h1>}
           {kind === "natapp" && (
             <>
               <a
@@ -110,12 +113,20 @@ export default function Tools({
         <TotpTool notify={notify} />
       ) : kind === "natapp" ? (
         <NatappTool key={info.workspaceId} info={info} notify={notify} />
+      ) : kind === "environment" ? (
+        <EnvironmentTool notify={notify} />
       ) : kind === "exchange" ? (
         <ExchangeRateTool key={`${info.workspaceId}:${info.dataRoot}`} info={info} notify={notify} />
       ) : kind === "prompts" ? (
         <PromptOptimizer key={`${info.workspaceId}:${info.dataRoot}`} notify={notify} />
       ) : (
         <div className="tool-grid">
+          <button className="tool-card" onClick={() => navigate("/tools/environment")}>
+            <span className="tool-icon"><Terminal size={25} /></span>
+            <h2>环境变量</h2>
+            <p>查看栖点继承的环境，在 macOS 管理 zsh 环境变量。</p>
+            <span className="tool-card-link">打开工具 →</span>
+          </button>
           <button className="tool-card" onClick={() => navigate("/tools/prompts")}>
             <span className="tool-icon"><WandSparkles size={25} /></span>
             <h2>提示词优化</h2>

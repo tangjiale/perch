@@ -983,11 +983,21 @@ pub(crate) async fn delete_task(
 pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<Value, String> {
     crate::data::validate_task_reminder(&value)?;
     let placement = board::take_placement(&mut value)?;
+    let origin = crate::requirements::Origin::take(&mut value)?;
     let create_project = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let snapshot = store.snapshot()?;
         board::validate_placement(&snapshot, &value, &placement)?;
-        create::new_remote_project(&snapshot, &value)?.map(|project| {
+        let project = create::new_remote_project(&snapshot, &value)?;
+        if let Some(origin) = &origin {
+            origin.check(&store, project.is_some())?;
+            if project.is_none() {
+                return store.save_with_origin("tasks", value, Some(origin));
+            }
+        } else if value["revision"].as_i64().unwrap_or(0) == 0 {
+            crate::requirements::check_plain_draft(&store, text(&value, "id"))?;
+        }
+        project.map(|project| {
             (
                 project,
                 store.workspace_id.clone(),
@@ -996,7 +1006,8 @@ pub async fn save_task(state: State<'_, AppState>, mut value: Value) -> Result<V
         })
     };
     if let Some((project, workspace, generation)) = create_project {
-        return create::save_new(&state, value, project, &workspace, &generation).await;
+        return create::save_new(&state, value, project, &workspace, &generation, origin.as_ref())
+            .await;
     }
     let (old, connection, source_project, target_project, workspace, generation) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;

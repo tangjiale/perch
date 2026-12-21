@@ -11,6 +11,7 @@ mod bug_steps;
 mod credential_vault;
 mod data;
 mod dingtalk_calendar;
+mod environment;
 mod exchange_rates;
 mod image_actions;
 mod integrations;
@@ -20,15 +21,19 @@ mod local_skills;
 mod mail;
 mod mail_history;
 mod mcp;
+mod mcp_server;
 mod meetings;
 mod meeting_realtime;
 mod meeting_speech;
 mod natapp;
+mod open_source_tools;
 mod parser;
 mod password_vault;
 mod password_vault_excel;
 mod prompt_optimizer;
 mod provider_models;
+mod requirement_files;
+mod requirements;
 mod s3_backup;
 mod shared_tables;
 pub mod storage;
@@ -139,6 +144,7 @@ pub(crate) fn ensure_background_idle() -> Result<(), String> {
     dingtalk_calendar::ensure_idle()?;
     mail::ensure_idle()?;
     meeting_realtime::ensure_all_idle()?;
+    mcp_server::ensure_idle()?;
     Ok(())
 }
 #[tauri::command]
@@ -155,6 +161,7 @@ async fn storage_move(app: tauri::AppHandle, target: String) -> Result<Value, St
         let next = store.migrate_copy(std::path::Path::new(&target))?;
         let _ = natapp::close_console(&app);
         app_credentials::close_embedded_apps(&app);
+        app.state::<mcp_server::McpServerManager>().stop();
         next.activate_default_bootstrap()?;
         *store = next;
         Ok::<Value, String>(store.info())
@@ -184,6 +191,7 @@ async fn data_restore(
         )?;
         let _ = natapp::close_console(&app);
         app_credentials::close_embedded_apps(&app);
+        app.state::<mcp_server::McpServerManager>().stop();
         next.activate_default_bootstrap()?;
         *store = next;
         Ok::<Value, String>(store.info())
@@ -197,6 +205,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(natapp::NatappManager::default())
         .manage(app_credentials::EmbeddedManager::default())
+        .manage(mcp_server::McpServerManager::default())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("desktop-interaction")
                 // 在文档加载前覆盖所有 frame，不放宽邮件 iframe 的沙箱限制。
@@ -239,11 +248,16 @@ pub fn run() {
             task_reminders::start(app.handle().clone());
             assignment_notifications::start(app.handle().clone());
             backup::start(app.handle().clone());
+            mcp_server::start_if_enabled(app.handle().clone());
             Ok(())
         })
         .on_window_event(tray::on_window_event)
         .invoke_handler({
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+            environment::environment_list,
+            environment::environment_reveal,
+            environment::environment_change,
+            environment::environment_apply,
             assignment_notifications::assignment_notification_list,
             assignment_notifications::assignment_notification_read,
             assignment_notifications::assignment_notification_read_entity,
@@ -300,6 +314,15 @@ pub fn run() {
             mcp::mcp_list,
             mcp::mcp_save,
             mcp::mcp_delete,
+            mcp_server::mcp_server_status,
+            mcp_server::mcp_server_save_config,
+            mcp_server::mcp_server_start,
+            mcp_server::mcp_server_stop,
+            mcp_server::mcp_server_reveal_token,
+            mcp_server::mcp_server_regenerate_token,
+            mcp_server::mcp_server_copy_snippet,
+            mcp_server::mcp_server_quick_install,
+            mcp_server::mcp_server_quick_uninstall,
             dingtalk_calendar::dingtalk_calendar_state,
             dingtalk_calendar::dingtalk_calendar_save,
             dingtalk_calendar::dingtalk_calendar_sync,
@@ -322,6 +345,10 @@ pub fn run() {
             natapp::natapp_stop,
             natapp::natapp_open_inspection,
             natapp::natapp_logs,
+            requirements::list_requirements,
+            requirements::get_requirement,
+            requirements::save_requirement,
+            requirements::delete_requirement,
             save_task,
             delete_task,
             save_project,
@@ -399,6 +426,7 @@ pub fn run() {
             zentao::media::zentao_bug_history_image_read,
             image_actions::image_clipboard_write,
             image_actions::image_download,
+            requirement_files::download_requirement_attachment,
             zentao::media::zentao_task_image_upload,
             local_bugs::local_bug_save,
             shared_tables::list_shared_tables,
@@ -407,6 +435,13 @@ pub fn run() {
             shared_tables::list_shared_table_groups,
             shared_tables::save_shared_table_group,
             shared_tables::delete_shared_table_group,
+            open_source_tools::list_open_source_tools,
+            open_source_tools::save_open_source_tool,
+            open_source_tools::delete_open_source_tool,
+            open_source_tools::list_open_source_tool_categories,
+            open_source_tools::save_open_source_tool_category,
+            open_source_tools::delete_open_source_tool_category,
+            open_source_tools::export_open_source_tools_markdown,
             password_vault::list_password_vault,
             password_vault::save_password_vault,
             password_vault::delete_password_vault,
@@ -450,6 +485,7 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<natapp::NatappManager>().shutdown();
+                app.state::<mcp_server::McpServerManager>().shutdown();
             }
             tray::on_run_event(app, event);
         });

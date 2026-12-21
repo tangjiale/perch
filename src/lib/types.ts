@@ -27,6 +27,7 @@ export interface Schedule {
   end?: string;
 }
 export interface Task extends Base {
+  attachments?: TaskAttachment[];
   title: string;
   notes: string;
   source: "local" | "zentao";
@@ -50,6 +51,36 @@ export interface Task extends Base {
   completedAtSource?: "local" | "remote";
   closedWithoutCompletion?: boolean;
 }
+export interface RequirementAttachment {
+  name: string;
+  dataUrl: string;
+}
+
+export type TaskAttachment = RequirementAttachment | { name: string; fileId: string; size: number };
+
+export interface RequirementDraft {
+  attachments?: RequirementAttachment[];
+  id: string;
+  revision: number;
+  title: string;
+  description: string;
+  priority: Task["priority"];
+  projectId?: string | null;
+  estimatedStart?: string | null;
+}
+
+export interface Requirement extends RequirementDraft {
+  createdAt: number;
+  updatedAt: number;
+  taskId?: string | null;
+  convertedAt?: number | null;
+}
+
+export type RequirementSummary = Omit<Requirement, "description" | "attachments"> & {
+  summary: string;
+  attachmentCount: number;
+};
+
 export interface ZentaoTaskAssignment {
   assignedBy: string | null;
   assignedAt: string | null;
@@ -66,8 +97,10 @@ export interface ZentaoBugHistoryEntry {
 }
 export interface ZentaoBugHistory {
   assignedBy: string | null;
+  assignedByAccount?: string | null;
   assignedAt: string | null;
   createdBy: string | null;
+  createdByAccount?: string | null;
   entries: ZentaoBugHistoryEntry[];
 }
 export interface Project extends Base {
@@ -112,6 +145,35 @@ export interface SharedTableGroup {
   revision: number;
 }
 export type SharedTableGroupInput = Pick<SharedTableGroup, "name"> & SharedTableWriteVersion;
+export type OpenSourceToolKind = "opensource" | "plugin" | "software" | "tool";
+export interface OpenSourceTool {
+  id: string;
+  name: string;
+  kind: OpenSourceToolKind;
+  categoryId: string | null;
+  url: string;
+  description: string;
+  tags: string[];
+  logo: string;
+  favorite: boolean;
+  createdAt: string;
+  updatedAt: string;
+  revision: number;
+}
+export type OpenSourceToolInput = Pick<
+  OpenSourceTool,
+  "name" | "kind" | "categoryId" | "url" | "description" | "tags" | "logo" | "favorite"
+> &
+  SharedTableWriteVersion;
+export interface OpenSourceToolCategory {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  revision: number;
+}
+export type OpenSourceToolCategoryInput = Pick<OpenSourceToolCategory, "name"> &
+  SharedTableWriteVersion;
 export interface Category extends Base {
   name: string;
 }
@@ -323,6 +385,8 @@ export interface ZentaoBug extends Base {
   assignedTo: string;
   assignedToName?: string;
   lastAssignedTo?: string;
+  openedBy?: string;
+  openedByName?: string;
   severity: number;
   priority: number;
   productId?: string;

@@ -2,8 +2,8 @@ use super::*;
 
 #[derive(serde::Serialize, Debug, PartialEq)]
 pub struct Assignee {
-    account: String,
-    realname: String,
+    pub(crate) account: String,
+    pub(crate) realname: String,
 }
 
 pub(super) fn user_account(row: &Value) -> Result<&str, String> {
@@ -80,25 +80,32 @@ fn unchanged(state: &AppState, ctx: &Context) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub async fn zentao_bug_assignees(
-    state: State<'_, AppState>,
+pub(crate) async fn read_bug_assignees(
+    state: &AppState,
     bug_id: String,
 ) -> Result<Vec<Assignee>, String> {
-    let ctx = context(&state, &bug_id)?;
+    let ctx = context(state, &bug_id)?;
     let token = credential(&ctx.workspace, text(&ctx.connection, "id"))?
         .get_password()
         .map_err(|_| "请先保存禅道令牌")?;
     let adapter =
         Adapter::personal(&ctx.connection, token)?.with_auth(crate::zentao_auth::AutoAuth::new(
-            &state,
+            state,
             &ctx.workspace,
             &ctx.generation,
             &ctx.connection,
         )?);
     let result = read_assignees(&adapter).await?;
-    unchanged(&state, &ctx)?;
+    unchanged(state, &ctx)?;
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn zentao_bug_assignees(
+    state: State<'_, AppState>,
+    bug_id: String,
+) -> Result<Vec<Assignee>, String> {
+    read_bug_assignees(&state, bug_id).await
 }
 
 #[cfg(test)]

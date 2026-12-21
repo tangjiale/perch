@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DateTime } from "luxon";
 import { api } from "../lib/api";
 import type { ZentaoBugHistory, ZentaoBugHistoryEntry } from "../lib/types";
@@ -34,16 +34,25 @@ function actionLabel(entry: ZentaoBugHistoryEntry) {
   return actions[entry.action.toLowerCase()] || `执行操作「${entry.action}」`;
 }
 
-export default function BugHistory({ bugId, revision }: { bugId: string; revision?: number }) {
+export default function BugHistory({ bugId, revision, onLoaded }: {
+  bugId: string;
+  revision?: number;
+  onLoaded?: (details: ZentaoBugHistory) => void;
+}) {
   const [details, setDetails] = useState<ZentaoBugHistory | null>(null);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
   useEffect(() => {
     let active = true;
     setDetails(null);
     setError("");
     api.bugHistory(bugId).then(result => {
-      if (active) setDetails(result);
+      if (active) {
+        setDetails(result);
+        onLoadedRef.current?.(result);
+      }
     }).catch(cause => {
       if (active) setError(cause instanceof Error ? cause.message : String(cause));
     });

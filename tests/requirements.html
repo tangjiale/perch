@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>需求池隔离测试</title>
+<body>
+<div id="root" style="padding:20px"></div>
+<script>
+  globalThis.isTauri = true;
+  window.items = [];
+  window.tasks = [];
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (name, args) => {
+      const value = args?.value;
+      switch (name) {
+        case "list_requirements": return window.items.map(({description, attachments, ...row}) =>
+          ({ ...row, summary: "模拟摘要", attachmentCount: attachments.length }));
+        case "get_requirement": return structuredClone(window.items.find(item => item.id === args.id));
+        case "save_requirement": {
+          const entry = { ...value, revision: value.revision + 1, createdAt: Date.now() };
+          window.items = [entry, ...window.items.filter(item => item.id !== value.id)];
+          return structuredClone(entry);
+        }
+        case "delete_requirement":
+          window.items = window.items.filter(item => item.id !== args.id);
+          return;
+        case "download_requirement_attachment":
+          window.downloaded = args.file;
+          return true;
+        case "save_task": {
+          if (window.failTask) throw "模拟任务保存失败";
+          const row = window.items.find(item => item.id === value.requirementOrigin.id);
+          if (!row || row.taskId || row.revision !== value.requirementOrigin.revision) throw "需求版本异常";
+          row.taskId = value.id;
+          row.convertedAt = Date.now();
+          window.tasks.push(structuredClone(value));
+          return value;
+        }
+        default: throw new Error("未模拟的 IPC " + name);
+      }
+    }
+  };
+</script>
+<script type="module" src="./RequirementsFixture.tsx"></script>
+</body>
+</html>

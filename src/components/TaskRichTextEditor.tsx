@@ -35,7 +35,7 @@ function draftImageData(value: string): string | undefined {
   return matchesFormat ? `data:image/${format};base64,${encoded}` : undefined;
 }
 
-function draftBugHtml(value: string, onImageRejected?: () => void): string {
+function localDraftHtml(value: string, onImageRejected?: () => void): string {
   // 在惰性模板中移除外部图片，再把 HTML 交给编辑器，避免浏览器请求原始 src。
   const template = document.createElement("template");
   template.innerHTML = value;
@@ -100,19 +100,24 @@ export default function TaskRichTextEditor(props: TaskEditorProps | BugDraftEdit
   return <RichTextEditor {...props} />;
 }
 
+export function RequirementRichTextEditor(props: EditorProps & { readOnly: boolean }) {
+  return <RichTextEditor {...props} requirement initialStepsFormat="html" />;
+}
+
 export function BugRichTextEditor(props: {
   bugId: string; value: string; disabled: boolean; onChange: (html: string) => void;
 }) {
   return <RichTextEditor {...props} remoteDraft={false} onBusyChange={() => {}} />;
 }
 
-function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disabled, remoteDraft, onChange, onBusyChange }: EditorProps & {
-  task?: Task; bugId?: string; bugDraft?: true; initialStepsFormat?: "html"; remoteDraft?: boolean;
+function RichTextEditor({ task, bugId, bugDraft, requirement, readOnly, initialStepsFormat, value, disabled, remoteDraft, onChange, onBusyChange }: EditorProps & {
+  task?: Task; bugId?: string; bugDraft?: true; requirement?: true; readOnly?: boolean; initialStepsFormat?: "html"; remoteDraft?: boolean;
 }) {
   const bugSteps = bugDraft || Boolean(bugId);
+  const localDraft = bugDraft || requirement;
   const [initialContent] = useState<string | JSONContent>(() => {
-    if (!bugDraft) return taskRichHtml(value);
-    if (initialStepsFormat === "html") return draftBugHtml(value);
+    if (!localDraft) return taskRichHtml(value);
+    if (initialStepsFormat === "html") return localDraftHtml(value);
     // 旧本地 BUG 保存的是纯文本，尖括号等源码字符须原样显示。
     return {
       type: "doc",
@@ -141,7 +146,7 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
       if (transaction.docChanged) onChange(editor.getHTML());
     },
     editorProps: {
-      attributes: { role: "textbox", "aria-label": bugSteps ? "BUG 复现步骤富文本" : "任务备注富文本", "aria-multiline": "true" },
+      attributes: { role: "textbox", "aria-label": requirement ? "需求内容富文本" : bugSteps ? "BUG 复现步骤富文本" : "任务备注富文本", "aria-multiline": "true" },
       handleDOMEvents: {
         click: (view, event) => {
           if (!view.editable || event.button !== 0 || event.detail !== 1 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
@@ -162,8 +167,8 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
           return true;
         },
       },
-      transformPastedHTML: bugDraft
-        ? html => draftBugHtml(html, () => setError("已忽略外部图片或无效、超过 5 MB 的图片，请选择本地图片文件。"))
+      transformPastedHTML: localDraft
+        ? html => localDraftHtml(html, () => setError("已忽略外部图片或无效、超过 5 MB 的图片，请选择本地图片文件。"))
         : taskRichHtml,
       handlePaste: (_view, event) => {
         const files = [...(event.clipboardData?.files ?? [])];
@@ -173,7 +178,7 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
       handleDrop: (view, event) => {
         const files = [...(event.dataTransfer?.files ?? [])];
         if (!files.length) return false;
-        const position = bugDraft ? view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos : undefined;
+        const position = localDraft ? view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos : undefined;
         event.preventDefault(); uploadRef.current(files[0], position); return true;
       },
     },
@@ -189,7 +194,7 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
   }, []);
   async function upload(file: File, position?: number) {
     if (!editor || inFlight.current || disabled) return;
-    if (!task && !bugDraft) { setError("新增 BUG 图片请在禅道中上传；可在此编辑文字和预览已有截图"); return; }
+    if (!task && !localDraft) { setError("新增 BUG 图片请在禅道中上传；可在此编辑文字和预览已有截图"); return; }
     if (remoteDraft) { setError("请先保存禅道执行，再上传图片"); return; }
     if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type) || file.size > maxImageBytes) {
       setError("请选择不超过 5 MB 的 PNG、JPG、GIF 或 WebP 图片"); return;
@@ -204,10 +209,10 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
         reader.onabort = () => reject(Error("读取图片已取消"));
         reader.readAsDataURL(file);
       });
-      let src = bugDraft ? draftImageData(dataUrl) : safeImageData(dataUrl) ? dataUrl : undefined;
+      let src = localDraft ? draftImageData(dataUrl) : safeImageData(dataUrl) ? dataUrl : undefined;
       if (!src) throw Error("图片数据无效");
       if (!mounted.current || editor.isDestroyed) return;
-      if (!bugDraft && task?.source === "zentao") {
+      if (!localDraft && task?.source === "zentao") {
         const result = await command<{ source: string }>("zentao_task_image_upload", { taskId: task.id, name: file.name, dataUrl });
         if (!mounted.current || editor.isDestroyed) return;
         src = result.source;
@@ -215,16 +220,16 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
       }
       const attrs = { src, alt: file.name };
       const selection = editor.state.selection;
-      if (bugDraft && selection instanceof NodeSelection && selection.node.type.name === "image") {
+      if (localDraft && selection instanceof NodeSelection && selection.node.type.name === "image") {
         position ??= selection.to;
       }
       const chain = editor.chain().focus();
       const inserted = position === undefined
         ? chain.setImage(attrs).run()
         : chain.insertContentAt(position, { type: "image", attrs }).run();
-      if (bugDraft && !inserted) throw Error("无法插入图片，请将光标移到正文后重试");
+      if (localDraft && !inserted) throw Error("无法插入图片，请将光标移到正文后重试");
     } catch (cause) {
-      if (mounted.current) setError(cause instanceof Error ? cause.message : bugDraft ? "读取图片失败" : "图片上传失败");
+      if (mounted.current) setError(cause instanceof Error ? cause.message : localDraft ? "读取图片失败" : "图片上传失败");
     } finally {
       readerRef.current = null;
       inFlight.current = false;
@@ -236,7 +241,7 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
   const { childCount, firstChild } = editor.state.doc;
   const emptyParagraph = childCount === 1 && firstChild?.type.name === "paragraph" && firstChild.content.size === 0;
   return <div className="task-rich-text">
-    <div className="task-rich-toolbar" role="toolbar" aria-label={bugSteps ? "复现步骤格式" : "备注格式"}>
+    {!readOnly && <div className="task-rich-toolbar" role="toolbar" aria-label={requirement ? "需求内容格式" : bugSteps ? "复现步骤格式" : "备注格式"}>
       {[
         ["加粗", Bold, () => editor.chain().focus().toggleBold().run()],
         ["斜体", Italic, () => editor.chain().focus().toggleItalic().run()],
@@ -249,18 +254,18 @@ function RichTextEditor({ task, bugId, bugDraft, initialStepsFormat, value, disa
         const ButtonIcon = Icon as typeof Bold;
         return <button type="button" key={String(label)} title={String(label)} aria-label={String(label)} disabled={disabled || uploading} onClick={action as () => void}><ButtonIcon size={15}/></button>;
       })}
-      {(task || bugDraft) && <button type="button" title="插入图片" aria-label="插入图片" disabled={disabled || uploading || remoteDraft} onClick={() => fileInput.current?.click()}><ImagePlus size={16}/></button>}
+      {(task || localDraft) && <button type="button" title="插入图片" aria-label="插入图片" disabled={disabled || uploading || remoteDraft} onClick={() => fileInput.current?.click()}><ImagePlus size={16}/></button>}
       <button type="button" title="删除选中的图片" aria-label="删除选中的图片" disabled={disabled || uploading || !editor.isActive("image")} onClick={() => editor.chain().focus().deleteSelection().run()}><Trash2 className="danger" size={15}/></button>
-      {uploading && <span className="muted" role="status">{bugDraft ? "正在读取图片…" : "正在上传图片…"}</span>}
-    </div>
+      {uploading && <span className="muted" role="status">{localDraft ? "正在读取图片…" : "正在上传图片…"}</span>}
+    </div>}
     <input ref={fileInput} type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" onChange={event => { const file = event.target.files?.[0]; if (file) void upload(file); event.target.value = ""; }}/>
-    <MediaContext.Provider value={{ taskId: !bugDraft && task?.source === "zentao" ? task.id : undefined, bugId, bugSteps, previews, onPreview: setImagePreview }}>
+    <MediaContext.Provider value={{ taskId: !localDraft && task?.source === "zentao" ? task.id : undefined, bugId, bugSteps, previews, onPreview: setImagePreview }}>
       <EditorContent className="task-rich-body" data-empty={emptyParagraph || undefined} editor={editor}/>
     </MediaContext.Provider>
-    <p className="task-rich-hint">{bugDraft
+    {!requirement && <p className="task-rich-hint">{localDraft
       ? "建议填写步骤、实际结果和预期结果。可粘贴、拖入或插入图片，单张不超过 5 MB，最多 8 张，合计不超过 12 MB。点击图片可放大。"
-      : bugId ? "支持文字排版和已有截图预览，新增图片请在禅道中上传；保存后同步复现步骤。" : <>可粘贴或插入图片，点击图片可放大，关闭预览后可删除选中的图片。{task?.source === "zentao" ? "保存任务后同步正文；上传成功但取消编辑的文件仍保留在禅道。" : remoteDraft ? "请先保存禅道执行，再上传图片。" : "图片随任务保存在本地。"}</>}</p>
-    {imagePreview && <ImageViewer src={imagePreview} alt={bugSteps ? "BUG 复现步骤放大预览" : "任务图片放大预览"} onClose={() => setImagePreview("")} />}
+      : bugId ? "支持文字排版和已有截图预览，新增图片请在禅道中上传；保存后同步复现步骤。" : <>可粘贴或插入图片，点击图片可放大，关闭预览后可删除选中的图片。{task?.source === "zentao" ? "保存任务后同步正文；上传成功但取消编辑的文件仍保留在禅道。" : remoteDraft ? "请先保存禅道执行，再上传图片。" : "图片随任务保存在本地。"}</>}</p>}
+    {imagePreview && <ImageViewer src={imagePreview} alt={requirement ? "需求图片放大预览" : bugSteps ? "BUG 复现步骤放大预览" : "任务图片放大预览"} onClose={() => setImagePreview("")} />}
     {error && <p role="alert" className="error">{error}</p>}
   </div>;
 }
