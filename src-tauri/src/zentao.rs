@@ -270,7 +270,7 @@ impl<'a> Adapter<'a> {
                     query.append_pair("involved", "1");
                 }
                 if self.personal && resource == "executions" {
-                    query.append_pair("fields", "PM,desc,closedDate");
+                    query.append_pair("fields", "PM,desc,closedDate,product");
                 }
                 let (page_name, size_name) = if self.version == "v2" {
                     ("pageID", "recPerPage")

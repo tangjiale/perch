@@ -269,6 +269,139 @@ async fn project_products(
     ))
 }
 
+fn is_parent_flag(row: &Value) -> bool {
+    matches!(row.get("isParent"), Some(Value::Bool(true)))
+        || row["isParent"] == 1
+        || row["isParent"] == "1"
+}
+
+fn parse_product_ids(value: &Value) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    match value {
+        Value::Null => {}
+        Value::Array(items) => {
+            for item in items {
+                if item.is_null() || item == 0 || item == "0" || item == "" {
+                    continue;
+                }
+                ids.push(reference(item)?);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if item.is_null() || item == 0 || item == "0" || item == "" {
+                    continue;
+                }
+                if item.is_object() || item.is_number() {
+                    ids.push(reference(item)?);
+                } else if let Some(text) = item.as_str() {
+                    if text.bytes().all(|c| c.is_ascii_digit()) {
+                        ids.push(reference(item)?);
+                    } else if let Ok(key_id) = remote_id(&json!(key)) {
+                        ids.push(key_id);
+                    } else {
+                        ids.push(reference(item)?);
+                    }
+                } else {
+                    ids.push(reference(item)?);
+                }
+            }
+        }
+        Value::String(csv) => {
+            for part in csv.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() || trimmed == "0" {
+                    continue;
+                }
+                ids.push(remote_id(&json!(trimmed))?);
+            }
+        }
+        _ => return Err("禅道执行关联产品数据格式无效".into()),
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn execution_matches_product(product_ids: &[String], product_id: &str) -> bool {
+    product_ids.is_empty() || product_ids.iter().any(|id| id == product_id)
+}
+
+fn collect_parent_ids(rows: &[Value]) -> HashSet<String> {
+    let mut parent_ids = HashSet::new();
+    for row in rows.iter().filter(|row| !unavailable(row)) {
+        if is_parent_flag(row) {
+            if let Ok(id) = remote_id(&row["id"]) {
+                parent_ids.insert(id);
+            }
+        }
+        if let Ok(parent) = reference(&row["parent"]) {
+            parent_ids.insert(parent);
+        }
+    }
+    parent_ids
+}
+
+fn row_execution_option(
+    row: &Value,
+    from_project_endpoint: bool,
+    single: bool,
+) -> Result<Option<Value>, String> {
+    if from_project_endpoint && !single && row.get("product").is_some_and(Value::is_string) {
+        let mut option = named_option(row)?;
+        option["productIds"] = json!(parse_product_ids(&row["product"])?);
+        return Ok(Some(option));
+    }
+    if text(row, "type") == "kanban" {
+        let raw_products = row
+            .get("products")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                row.get("product")
+                    .filter(|v| v.is_array() || v.is_object() || v.is_string())
+            })
+            .unwrap_or(&Value::Null);
+        let mut option = named_option(row)?;
+        option["productIds"] = json!(parse_product_ids(raw_products)?);
+        return Ok(Some(option));
+    }
+    Ok(None)
+}
+
+async fn project_execution_rows(
+    adapter: &Adapter<'_>,
+    project_id: &str,
+    single: bool,
+) -> Result<(Vec<Value>, bool), String> {
+    let rows: Vec<Value> = adapter
+        .read_pages(
+            &format!("projects/{project_id}/executions"),
+            "executions",
+            single,
+        )
+        .await?
+        .into_iter()
+        .filter(Value::is_object)
+        .collect();
+    let has_mismatch = rows.iter().any(|row| {
+        !unavailable(row) && reference(&row["project"]).ok().as_deref() != Some(project_id)
+    });
+    if has_mismatch {
+        let catalog = adapter.all("executions", "executions").await?;
+        let mut filtered = Vec::new();
+        for row in catalog {
+            if !row.is_object() {
+                continue;
+            }
+            if reference(&row["project"])? == project_id {
+                filtered.push(row);
+            }
+        }
+        return Ok((filtered, false));
+    }
+    Ok((rows, true))
+}
+
 async fn execution_option(
     adapter: &Adapter<'_>,
     project_id: &str,
@@ -281,15 +414,7 @@ async fn execution_option(
     if unavailable(&row) {
         return Ok(None);
     }
-    let products = row["products"]
-        .as_array()
-        .ok_or("禅道执行缺少关联产品数据")?;
-    let mut product_ids = products
-        .iter()
-        .map(reference)
-        .collect::<Result<Vec<_>, _>>()?;
-    product_ids.sort_unstable();
-    product_ids.dedup();
+    let product_ids = parse_product_ids(row.get("products").unwrap_or(&Value::Null))?;
     let mut option = named_option(&row)?;
     option["productIds"] = json!(product_ids);
     Ok(Some(option))
@@ -300,49 +425,91 @@ async fn executions(
     project_id: &str,
     single: bool,
 ) -> Result<Vec<Value>, String> {
-    let rows = adapter
-        .read_pages(
-            &format!("projects/{project_id}/executions"),
-            "executions",
-            single,
-        )
-        .await?;
-    let ids = rows
-        .iter()
-        .filter(|row| !unavailable(row))
-        .map(|row| {
-            if reference(&row["project"])? != project_id {
-                return Err("禅道项目执行列表的归属不一致".into());
-            }
-            remote_id(&row["id"])
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let mut options = futures_util::stream::iter(ids)
-        .map(|id| async move { execution_option(adapter, project_id, &id).await })
-        .buffered(5);
-    let mut output = Vec::new();
-    while let Some(option) = options.next().await {
-        if let Some(option) = option? {
-            output.push(option);
+    let (rows, from_project_endpoint) =
+        project_execution_rows(adapter, project_id, single).await?;
+    let parent_ids = collect_parent_ids(&rows);
+    let mut pending = Vec::new();
+    let mut slots: Vec<Option<Value>> = Vec::new();
+    for row in rows.iter().filter(|row| !unavailable(row)) {
+        if reference(&row["project"])? != project_id {
+            return Err("禅道项目执行列表的归属不一致".into());
+        }
+        let id = remote_id(&row["id"])?;
+        if parent_ids.contains(&id) {
+            continue;
+        }
+        let idx = slots.len();
+        if let Some(option) = row_execution_option(row, from_project_endpoint, single)? {
+            slots.push(Some(option));
+        } else {
+            slots.push(None);
+            pending.push((idx, id));
         }
     }
-    Ok(output)
+    let mut fetched = futures_util::stream::iter(pending)
+        .map(|(idx, id)| async move {
+            let option = execution_option(adapter, project_id, &id).await?;
+            Ok::<_, String>((idx, option))
+        })
+        .buffered(5);
+    while let Some(item) = fetched.next().await {
+        let (idx, option) = item?;
+        slots[idx] = option;
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+fn product_ids_from_option(option: &Value) -> Vec<String> {
+    option["productIds"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn verify_choices(adapter: &Adapter<'_>, project: &str, draft: &Draft) -> Result<(), String> {
-    let (products, _) = project_products(adapter, project).await?;
+    let (products, single) = project_products(adapter, project).await?;
     if !products.iter().any(|row| row["id"] == draft.product_id) {
         return Err("所选产品不属于该禅道项目，或已关闭".into());
     }
     if let Some(id) = &draft.execution_id {
-        let execution = execution_option(adapter, project, id)
-            .await?
-            .ok_or("所选执行已关闭")?;
-        if !execution["productIds"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == &draft.product_id))
-        {
-            return Err("所选执行未关联该产品".into());
+        match execution_option(adapter, project, id).await {
+            Ok(Some(execution)) => {
+                let ids = product_ids_from_option(&execution);
+                if !execution_matches_product(&ids, &draft.product_id) {
+                    return Err("所选执行未关联该产品".into());
+                }
+            }
+            Ok(None) => return Err("所选执行已关闭".into()),
+            Err(detail_err) => {
+                let (rows, from_project_endpoint) =
+                    project_execution_rows(adapter, project, single)
+                        .await
+                        .map_err(|_| detail_err.clone())?;
+                let parent_ids = collect_parent_ids(&rows);
+                let Some(row) = rows.iter().find(|row| {
+                    remote_id(&row["id"]).ok().as_deref() == Some(id.as_str())
+                        && text(row, "type") == "kanban"
+                }) else {
+                    return Err(detail_err);
+                };
+                if unavailable(row) || parent_ids.contains(id) {
+                    return Err("所选执行已关闭或不可用".into());
+                }
+                if reference(&row["project"]).ok().as_deref() != Some(project) {
+                    return Err("禅道执行归属与所选项目不一致".into());
+                }
+                let option =
+                    row_execution_option(row, from_project_endpoint, single)?.ok_or(detail_err)?;
+                let ids = product_ids_from_option(&option);
+                if !execution_matches_product(&ids, &draft.product_id) {
+                    return Err("所选执行未关联该产品".into());
+                }
+            }
         }
     }
     for id in draft.opened_build.iter().filter(|id| *id != "trunk") {
@@ -1272,5 +1439,206 @@ mod tests {
             response[key] = value;
             assert!(verify_created(&response, "53", "27", &draft, "me").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn executions_reads_product_csv_skips_parent_stages_and_handles_kanban() {
+        let (base, server) = auth_server(vec![(
+            200,
+            json!({
+                "page":1,
+                "total":5,
+                "limit":100,
+                "executions":[
+                    {"id":"31","project":27,"name":"迭代 A","status":"doing","product":"11,12"},
+                    {"id":"32","project":27,"name":"未关联产品迭代","status":"doing","product":""},
+                    {"id":"40","project":27,"name":"父阶段","type":"stage","isParent":1,"status":"doing","product":"11"},
+                    {"id":"41","project":27,"name":"子阶段","type":"stage","parent":40,"status":"doing","product":"11"},
+                    {"id":"55","project":27,"name":"看板执行","type":"kanban","status":"doing","product":"11"}
+                ]
+            }),
+        )]);
+        let (_root, _state, _ctx, adapter) = fixture(&base, "v1");
+        let list = executions(&adapter, "27", false).await.unwrap();
+        assert_eq!(
+            list,
+            vec![
+                json!({"id":"31","name":"迭代 A","productIds":["11","12"]}),
+                json!({"id":"32","name":"未关联产品迭代","productIds":[]}),
+                json!({"id":"41","name":"子阶段","productIds":["11"]}),
+                json!({"id":"55","name":"看板执行","productIds":["11"]}),
+            ]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api.php/v1/projects/27/executions?"));
+        assert!(requests[0].contains("fields=PM%2Cdesc%2CclosedDate%2Cproduct"));
+    }
+
+    #[tokio::test]
+    async fn executions_falls_back_to_catalog_when_project_list_has_cross_project_rows() {
+        let (base, server) = auth_server(vec![
+            (
+                200,
+                json!({
+                    "page":1,
+                    "total":1,
+                    "limit":100,
+                    "executions":[{"id":"99","project":99,"name":"其他项目执行","status":"doing"}]
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "page":1,
+                    "total":2,
+                    "limit":100,
+                    "executions":[
+                        {"id":"32","project":27,"name":"执行 A","status":"doing"},
+                        {"id":"99","project":99,"name":"其他项目执行","status":"doing"}
+                    ]
+                }),
+            ),
+            execution(11),
+        ]);
+        let (_root, _state, _ctx, adapter) = fixture(&base, "v1");
+        assert_eq!(
+            executions(&adapter, "27", false).await.unwrap(),
+            vec![json!({"id":"32","name":"执行 A","productIds":["11"]})]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /api.php/v1/projects/27/executions?"));
+        assert!(requests[1].starts_with("GET /api.php/v1/executions?"));
+        assert!(requests[2].starts_with("GET /api.php/v1/executions/32 "));
+    }
+
+    #[tokio::test]
+    async fn execution_option_accepts_empty_object_and_null_products_and_allows_unlinked_create() {
+        let responses = vec![
+            (
+                200,
+                json!({"id":"32","project":"27","name":"空产品数组","status":"doing","products":[]}),
+            ),
+            (
+                200,
+                json!({"id":"32","project":"27","name":"对象格式","status":"doing","products":{"11":{"id":11},"12":"产品 B"}}),
+            ),
+            (
+                200,
+                json!({"id":"32","project":"27","name":"缺失产品字段","status":"doing","products":null}),
+            ),
+            creator(),
+            project(),
+            (
+                200,
+                json!({"id":"32","project":"27","name":"未关联产品迭代","status":"doing","products":[]}),
+            ),
+            creator(),
+            (
+                200,
+                json!({"page":1,"limit":100,"total":2,"users":[
+                    {"account":"me","realname":"我"},{"account":"other","realname":"同事"}
+                ]}),
+            ),
+            (201, remote("me")),
+        ];
+        let (base, server) = auth_server(responses);
+        let (_root, state, ctx, adapter) = fixture(&base, "v1");
+        assert_eq!(
+            execution_option(&adapter, "27", "32").await.unwrap(),
+            Some(json!({"id":"32","name":"空产品数组","productIds":[]}))
+        );
+        assert_eq!(
+            execution_option(&adapter, "27", "32").await.unwrap(),
+            Some(json!({"id":"32","name":"对象格式","productIds":["11","12"]}))
+        );
+        assert_eq!(
+            execution_option(&adapter, "27", "32").await.unwrap(),
+            Some(json!({"id":"32","name":"缺失产品字段","productIds":[]}))
+        );
+        let draft = Draft::parse(draft("me")).unwrap();
+        assert_eq!(
+            create_with_adapter(&state, &ctx, &adapter, &draft)
+                .await
+                .unwrap(),
+            json!({"remoteId":"53","assignedToSelf":true})
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| r.starts_with("POST ")).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_choices_supports_kanban_execution_when_detail_returns_html() {
+        let (base, server) = media::tests::request_server(vec![
+            (
+                200,
+                "application/json".into(),
+                project().1.to_string().into_bytes(),
+            ),
+            (200, "text/html".into(), b"<div>kanban</div>".to_vec()),
+            (
+                200,
+                "application/json".into(),
+                json!({
+                    "page":1,
+                    "total":1,
+                    "limit":100,
+                    "executions":[{"id":"55","project":27,"name":"看板执行","type":"kanban","status":"doing","product":"11"}]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                200,
+                "application/json".into(),
+                creator().1.to_string().into_bytes(),
+            ),
+            (
+                200,
+                "application/json".into(),
+                json!({"page":1,"limit":100,"total":2,"users":[
+                    {"account":"me","realname":"我"},{"account":"other","realname":"同事"}
+                ]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                200,
+                "application/json".into(),
+                project().1.to_string().into_bytes(),
+            ),
+            (200, "text/html".into(), b"<div>not kanban</div>".to_vec()),
+            (
+                200,
+                "application/json".into(),
+                json!({
+                    "page":1,
+                    "total":1,
+                    "limit":100,
+                    "executions":[{"id":"56","project":27,"name":"普通迭代","type":"sprint","status":"doing","product":"11"}]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        ]);
+        let (_root, _state, _ctx, adapter) = fixture(&base, "v1");
+        let mut kanban_value = draft("me");
+        kanban_value["executionId"] = json!("55");
+        let kanban_draft = Draft::parse(kanban_value).unwrap();
+        assert!(verify_choices(&adapter, "27", &kanban_draft).await.is_ok());
+
+        let mut sprint_value = draft("me");
+        sprint_value["executionId"] = json!("56");
+        let sprint_draft = Draft::parse(sprint_value).unwrap();
+        assert!(verify_choices(&adapter, "27", &sprint_draft).await.is_err());
+
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /api.php/v1/executions/55 "));
+        assert!(requests[2].starts_with("GET /api.php/v1/projects/27/executions?"));
+        assert!(requests[6].starts_with("GET /api.php/v1/executions/56 "));
     }
 }

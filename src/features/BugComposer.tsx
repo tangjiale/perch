@@ -4,6 +4,10 @@ import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import TaskRichTextEditor from "../components/TaskRichTextEditor";
 import { api } from "../lib/api";
+import {
+  filterExecutionsForProduct,
+  resolveExecutionAfterProductChange,
+} from "../lib/bug-create";
 import { retryWhileSyncing } from "../lib/sync-retry";
 import type { BugDraft, Project, ZentaoBug, ZentaoBugCreateOptions } from "../lib/types";
 
@@ -94,7 +98,7 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
     if (!submitting.current && !readingImage.current) onClose();
   }
 
-  const executions = options?.executions.filter(item => !item.productIds || item.productIds.includes(product)) ?? [];
+  const executions = filterExecutionsForProduct(options?.executions, product);
   const users = options?.assignees.map(({ account, realname }) => ({
     value: account, label: realname && realname !== account ? `${realname}（${account}）` : account,
   })) ?? [];
@@ -179,15 +183,21 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
             <label>
               <span>所属产品{requiredMark}</span>
               <GlassSelect aria-label="所属产品" value={product} searchable required disabled={locked}
-                placeholder="请选择产品" onValueChange={value => { setProduct(value); setExecution(""); }}
+                placeholder="请选择产品"
+                onValueChange={value => {
+                  setProduct(value);
+                  setExecution(previous => resolveExecutionAfterProductChange(options.executions, value, previous));
+                }}
                 options={options.products.map(item => ({ value: item.id, label: item.name }))} />
               {!options.products.length && <small>此项目没有可用的关联产品。</small>}
             </label>
             <label>
-              所属执行
+              所属执行 / 迭代
               <GlassSelect aria-label="所属执行" value={execution} searchable disabled={locked || !product}
                 onValueChange={setExecution}
                 options={[{ value: "", label: "不关联执行" }, ...executions.map(item => ({ value: item.id, label: item.name }))]} />
+              {!product && <small>{options.products.length ? "请先选择所属产品，再选择对应迭代 / 执行。" : "此项目没有可用的关联产品。"}</small>}
+              {product && !executions.length && <small>当前产品下暂无可选的未关闭迭代 / 执行。</small>}
             </label>
             <label>
               <span>指派给{requiredMark}</span>
