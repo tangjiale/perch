@@ -169,6 +169,51 @@ impl Adapter<'_> {
         }
         Ok(body)
     }
+
+    pub(super) async fn delete_bug(&self, id: &str) -> Result<(), String> {
+        let url = endpoint(&self.base, &format!("bugs/{id}"))?;
+        let response = self
+            .client
+            .delete(url.clone())
+            .header("Token", self.token()?)
+            .send()
+            .await
+            .map_err(|_| "禅道删除结果未知，请先重新同步核对，勿直接重复提交")?;
+        let body = validation::body(response, "删除").await?;
+        if body["message"] != "success" || !body["error"].is_null() {
+            return Err("禅道未确认删除结果，请先重新同步核对".into());
+        }
+
+        // 22.0 的删除入口忽略控制器返回值并固定返回成功消息，仍需读取详情确认。
+        let verify_response = self
+            .client
+            .get(url)
+            .header("Token", self.token()?)
+            .send()
+            .await
+            .map_err(|_| "无法核验禅道 BUG 删除结果，请先重新同步核对")?;
+        if verify_response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let mut stream = checked_zentao(verify_response).await?.bytes_stream();
+        let mut bytes = vec![];
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "BUG 删除核验响应读取中断，请重新同步核对")?;
+            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                return Err("BUG 删除核验响应过大，请重新同步核对".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let verify_body: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "BUG 删除核验响应无效，请重新同步核对")?;
+        let deleted = verify_body["deleted"] == true
+            || verify_body["deleted"] == "1"
+            || verify_body["deleted"] == 1;
+        if remote_id(&verify_body["id"]).ok().as_deref() == Some(id) && deleted {
+            return Ok(());
+        }
+        Err("禅道未确认 BUG 已删除，请检查删除权限或重新同步核对".into())
+    }
 }
 
 async fn fetch_bugs(adapter: &Adapter<'_>, account: &str) -> Result<Vec<Value>, String> {
@@ -729,6 +774,107 @@ pub async fn zentao_bug_transition(
     payload: Value,
 ) -> Result<Value, String> {
     transition_bug(&state, id, revision, action, payload).await
+}
+
+fn verify_delete_permission(old: &Value, remote: &Value, account: &str) -> Result<(), String> {
+    let opened_by = account_of(
+        remote
+            .get("openedBy")
+            .ok_or("禅道 BUG 缺少创建人信息，无法核验删除权限")?,
+    )?;
+    if opened_by.is_empty() || opened_by != account {
+        return Err("只能删除自己创建的禅道 BUG".into());
+    }
+    if old["readOnly"] == true {
+        verify_read_baseline(old, remote, account)
+    } else {
+        verify_baseline(old, remote, account)
+    }
+}
+
+async fn delete_bug_with_adapter(
+    state: &AppState,
+    old: &Value,
+    connection: &Value,
+    workspace: &str,
+    generation: &std::path::Path,
+    adapter: &Adapter<'_>,
+    revision: i64,
+) -> Result<(), String> {
+    let id = text(old, "id");
+    let connection_id = text(connection, "id");
+    let account = adapter.account().await?;
+    let remote_id = remote_id(&old["remoteId"])?;
+    let remote = adapter.bug_request(&remote_id, None).await?;
+    verify_delete_permission(old, &remote, &account)?;
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        if store.workspace_id != workspace || store.generation != generation {
+            return Err("工作空间已切换，未提交删除".into());
+        }
+        let snapshot = store.snapshot()?;
+        if get(&snapshot, "connections", connection_id)?["revision"] != connection["revision"]
+            || get(&snapshot, "bugs", id)?["revision"] != revision
+        {
+            return Err("BUG 或连接已变化，未提交删除".into());
+        }
+    }
+    adapter.delete_bug(&remote_id).await?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    if store.workspace_id != workspace || store.generation != generation {
+        return Err("禅道 BUG 已删除，工作空间已切换，请重新同步".into());
+    }
+    store
+        .remove_transferred_bug(old, connection)
+        .map_err(|error| format!("禅道 BUG 已删除，但本地缓存清理失败，请重新同步：{error}"))
+}
+
+pub(crate) async fn delete_bug(state: &AppState, id: String, revision: i64) -> Result<(), String> {
+    let (old, connection, workspace, generation) = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let snapshot = store.snapshot()?;
+        let old = get(&snapshot, "bugs", &id)?;
+        let connection = get(&snapshot, "connections", text(&old, "connectionId"))?;
+        (
+            old,
+            connection,
+            store.workspace_id.clone(),
+            store.generation.clone(),
+        )
+    };
+    if old["revision"] != revision {
+        return Err("BUG 已修改，请刷新后重试".into());
+    }
+    if connection["enabled"] == false {
+        return Err("该禅道连接已停用".into());
+    }
+    let connection_id = text(&connection, "id");
+    let _guard = SyncGuard::acquire(&workspace, connection_id)?;
+    let key = credential(&workspace, connection_id)?
+        .get_password()
+        .map_err(|_| "请先保存禅道令牌")?;
+    let adapter = Adapter::personal(&connection, key)?.with_auth(
+        crate::zentao_auth::AutoAuth::new(state, &workspace, &generation, &connection)?,
+    );
+    delete_bug_with_adapter(
+        state,
+        &old,
+        &connection,
+        &workspace,
+        &generation,
+        &adapter,
+        revision,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn zentao_bug_delete(
+    state: State<'_, AppState>,
+    id: String,
+    revision: i64,
+) -> Result<(), String> {
+    delete_bug(&state, id, revision).await
 }
 
 #[cfg(test)]
@@ -1458,5 +1604,198 @@ mod tests {
         let saved_str = normalized(&with_string, "c", None).unwrap();
         assert_eq!(saved_str["openedBy"], "creator_str");
         assert!(saved_str.get("openedByName").is_none());
+    }
+
+    fn delete_fixture(
+        base: &str,
+        remote_bug: &Value,
+        readonly: bool,
+    ) -> (tempfile::TempDir, AppState, Value, Value, String, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open_at(tmp.path().join("store")).unwrap();
+        let connection = store
+            .save(
+                "connection",
+                json!({"id":"c","name":"公司","baseUrl":base,"apiVersion":"v1"}),
+            )
+            .unwrap();
+        let mut local = normalized(remote_bug, "c", None).unwrap();
+        if readonly {
+            mark_resolved_scope(remote_bug, &mut local, "me", false);
+        }
+        let saved = store.save_bug_snapshot_for_account(vec![local], &connection, "me").unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let connection = get(&snapshot, "connections", "c").unwrap();
+        let old = saved[0].clone();
+        let workspace = store.workspace_id.clone();
+        let generation = store.generation.clone();
+        let state = AppState {
+            store: Mutex::new(store),
+        };
+        (tmp, state, old, connection, workspace, generation)
+    }
+
+    #[tokio::test]
+    async fn delete_bug_succeeds_for_creator_and_removes_local_cache() {
+        let mut remote_bug = bug(11, "me");
+        remote_bug["openedBy"] = json!({"account":"me","realname":"我自己"});
+        let mut deleted_bug = remote_bug.clone();
+        deleted_bug["deleted"] = json!(true);
+
+        let (base1, server1) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote_bug.clone()),
+            (200, json!({"message":"success","error":null})),
+            (200, deleted_bug),
+        ]);
+        let (_tmp1, state1, old1, conn1, ws1, gen1) = delete_fixture(&base1, &remote_bug, false);
+        delete_bug_with_adapter(
+            &state1,
+            &old1,
+            &conn1,
+            &ws1,
+            &gen1,
+            &adapter(&base1),
+            old1["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(state1.store.lock().unwrap().snapshot().unwrap()["bugs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let requests1 = server1.join().unwrap();
+        assert!(requests1[2].starts_with("DELETE /api.php/v1/bugs/11 "));
+        assert!(requests1[3].starts_with("GET /api.php/v1/bugs/11 "));
+
+        let (base2, server2) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote_bug.clone()),
+            (200, json!({"message":"success","error":null})),
+            (404, json!({"error":"not found"})),
+        ]);
+        let (_tmp2, state2, old2, conn2, ws2, gen2) = delete_fixture(&base2, &remote_bug, false);
+        delete_bug_with_adapter(
+            &state2,
+            &old2,
+            &conn2,
+            &ws2,
+            &gen2,
+            &adapter(&base2),
+            old2["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(state2.store.lock().unwrap().snapshot().unwrap()["bugs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let requests2 = server2.join().unwrap();
+        assert!(requests2[2].starts_with("DELETE /api.php/v1/bugs/11 "));
+        assert!(requests2[3].starts_with("GET /api.php/v1/bugs/11 "));
+    }
+
+    #[tokio::test]
+    async fn delete_bug_rejects_non_creator_without_sending_delete() {
+        let mut remote_bug = bug(12, "me");
+        remote_bug["openedBy"] = json!({"account":"other","realname":"他人"});
+        let (base, server) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote_bug.clone()),
+        ]);
+        let (_tmp, state, old, conn, ws, gen) = delete_fixture(&base, &remote_bug, false);
+        let err = delete_bug_with_adapter(
+            &state,
+            &old,
+            &conn,
+            &ws,
+            &gen,
+            &adapter(&base),
+            old["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("只能删除自己创建的禅道 BUG"));
+        assert_eq!(
+            state.store.lock().unwrap().snapshot().unwrap()["bugs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let requests = server.join().unwrap();
+        assert!(requests.iter().all(|r| !r.starts_with("DELETE ")));
+    }
+
+    #[tokio::test]
+    async fn delete_bug_keeps_local_cache_when_remote_still_not_deleted() {
+        let mut remote_bug = bug(13, "me");
+        remote_bug["openedBy"] = json!({"account":"me","realname":"我自己"});
+        let (base, server) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote_bug.clone()),
+            (200, json!({"message":"success","error":null})),
+            (200, remote_bug.clone()),
+        ]);
+        let (_tmp, state, old, conn, ws, gen) = delete_fixture(&base, &remote_bug, false);
+        let err = delete_bug_with_adapter(
+            &state,
+            &old,
+            &conn,
+            &ws,
+            &gen,
+            &adapter(&base),
+            old["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("未确认 BUG 已删除"));
+        assert_eq!(
+            state.store.lock().unwrap().snapshot().unwrap()["bugs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("DELETE /api.php/v1/bugs/13 "));
+        assert!(requests[3].starts_with("GET /api.php/v1/bugs/13 "));
+    }
+
+    #[tokio::test]
+    async fn delete_bug_allows_readonly_resolved_bug_created_by_self() {
+        let mut remote_bug = bug(14, "other");
+        remote_bug["status"] = json!("resolved");
+        remote_bug["resolution"] = json!("fixed");
+        remote_bug["openedBy"] = json!({"account":"me","realname":"我自己"});
+        remote_bug["resolvedBy"] = json!({"account":"me","realname":"我自己"});
+        let mut deleted_bug = remote_bug.clone();
+        deleted_bug["deleted"] = json!("1");
+        let (base, server) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote_bug.clone()),
+            (200, json!({"message":"success","error":null})),
+            (200, deleted_bug),
+        ]);
+        let (_tmp, state, old, conn, ws, gen) = delete_fixture(&base, &remote_bug, true);
+        assert_eq!(old["readOnly"], true);
+        delete_bug_with_adapter(
+            &state,
+            &old,
+            &conn,
+            &ws,
+            &gen,
+            &adapter(&base),
+            old["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(state.store.lock().unwrap().snapshot().unwrap()["bugs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("DELETE /api.php/v1/bugs/14 "));
+        assert!(requests[3].starts_with("GET /api.php/v1/bugs/14 "));
     }
 }

@@ -343,6 +343,7 @@ export interface Connection extends Base {
   rememberCredentials?: boolean;
   loginAccount?: string;
   authMode?: "account" | "token";
+  syncAccount?: string;
   lastSync?: number;
   lastBugSync?: number;
   syncIntervalMinutes?: number;

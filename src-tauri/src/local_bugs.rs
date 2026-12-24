@@ -174,6 +174,40 @@ fn save(store: &Store, value: LocalBugInput) -> Result<Value, String> {
     Ok(result)
 }
 
+#[tauri::command]
+pub async fn local_bug_delete(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    id: String,
+    revision: i64,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    if store.workspace_id != workspace_id {
+        return Err("工作空间已切换，请重新打开 BUG。".into());
+    }
+    delete(&store, &id, revision)
+}
+
+fn delete(store: &Store, id: &str, revision: i64) -> Result<(), String> {
+    if !id.starts_with("local-bug-") {
+        return Err("本地 BUG 编号无效。".into());
+    }
+    let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let actual: Option<i64> = tx
+        .query_row("SELECT revision FROM local_bugs WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if actual != Some(revision) {
+        return Err("此 BUG 已发生变化或已删除，请刷新列表。".into());
+    }
+    tx.execute("DELETE FROM local_bugs WHERE id=?1", [id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +287,38 @@ mod tests {
         let edited = save(&store, serde_json::from_value(input).unwrap()).unwrap();
         assert_eq!(edited["steps"], created["steps"]);
         assert_eq!(edited["stepsFormat"], "html");
+    }
+
+    #[test]
+    fn local_bug_delete_checks_revision_and_removes_record() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_at(root.path().to_path_buf()).unwrap();
+        let id = uuid::Uuid::now_v7();
+        let created = save(
+            &store,
+            serde_json::from_value(json!({
+                "id":id,"title":"待删除本地 BUG","steps":"复现步骤",
+                "bugType":"codeerror","severity":2,"priority":3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bug_id = created["id"].as_str().unwrap();
+        assert!(delete(&store, "invalid-id", 1).is_err());
+        assert!(delete(&store, "local-bug-nonexistent", 1).is_err());
+        assert!(delete(&store, bug_id, 99).is_err());
+        assert_eq!(
+            store.workspace_snapshot().unwrap()["bugs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        delete(&store, bug_id, 1).unwrap();
+        assert!(store.workspace_snapshot().unwrap()["bugs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(delete(&store, bug_id, 1).is_err());
     }
 }

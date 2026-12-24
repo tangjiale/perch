@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canDeleteBug,
   filterExecutionsForProduct,
   resolveExecutionAfterProductChange,
 } from "./bug-create";
@@ -41,5 +42,62 @@ describe("bug-create", () => {
     expect(resolveExecutionAfterProductChange(executions, "12", "4")).toBe("4");
     expect(resolveExecutionAfterProductChange(executions, "12", "3")).toBe("");
     expect(resolveExecutionAfterProductChange(executions, "", "2")).toBe("");
+  });
+
+  it("canDeleteBug 仅允许删除本地 BUG 或当前账号创建的启用连接禅道 BUG", () => {
+    const connections = [
+      { id: "c1", enabled: true, syncAccount: "alice", loginAccount: "alice_login" },
+      { id: "c2", enabled: false, syncAccount: "alice" },
+      { id: "c3", enabled: true, loginAccount: "bob" },
+    ];
+    expect(
+      canDeleteBug({
+        bug: { source: "local", revision: 1, connectionId: "" },
+        connections,
+      }),
+    ).toBe(true);
+    expect(
+      canDeleteBug({
+        bug: { source: "local", connectionId: "" },
+        connections,
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c1", openedBy: "alice" },
+        connections,
+      }),
+    ).toBe(true);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c1" },
+        connections,
+        historyCreatedByAccount: "alice",
+      }),
+    ).toBe(true);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c1", openedBy: "bob" },
+        connections,
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c1" },
+        connections,
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c2", openedBy: "alice" },
+        connections,
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteBug({
+        bug: { revision: 1, connectionId: "c3", openedBy: "bob" },
+        connections,
+      }),
+    ).toBe(true);
   });
 });

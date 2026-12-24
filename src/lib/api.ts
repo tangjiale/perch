@@ -279,6 +279,10 @@ export const api = {
   bugAssignees: (bugId: string) => command<ZentaoAssignee[]>("zentao_bug_assignees", { bugId }),
   localBugSave: (workspaceId: string, value: BugDraft & { revision?: number; status?: ZentaoBug["status"] }) =>
     command<ZentaoBug>("local_bug_save", { workspaceId, value }),
+  localBugDelete: (workspaceId: string, id: string, revision: number) =>
+    command<void>("local_bug_delete", { workspaceId, id, revision }),
+  zentaoBugDelete: (id: string, revision: number) =>
+    command<void>("zentao_bug_delete", { id, revision }),
   zentaoBugCreateOptions: (workspaceId: string, projectId: string) =>
     command<ZentaoBugCreateOptions>("zentao_bug_create_options", { workspaceId, projectId }),
   zentaoBugCreate: (workspaceId: string, value: ZentaoBugDraft) =>

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Trash2 } from "lucide-react";
 import BugCopyButton from "./BugCopyButton";
 import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
@@ -59,6 +60,7 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [mediaBusy, setMediaBusy] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [error, setError] = useState("");
   const submitting = useRef(false);
   const readingImage = useRef(false);
@@ -96,6 +98,24 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
 
   function close() {
     if (!submitting.current && !readingImage.current) onClose();
+  }
+
+  async function deleteLocalBug() {
+    if (!bug || bug.revision === undefined || submitting.current || readingImage.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await api.localBugDelete(workspaceId, bug.id, bug.revision);
+    } catch (reason) {
+      setDeleteConfirmOpen(false);
+      setError(errorText(reason));
+      setBusy(false);
+      submitting.current = false;
+      return;
+    }
+    setDeleteConfirmOpen(false);
+    onSaved("本地 BUG 已删除");
   }
 
   const executions = filterExecutionsForProduct(options?.executions, product);
@@ -269,12 +289,29 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
         </section>
         <footer className="bugs-detail-footer">
           {bug && <BugCopyButton bug={{ ...bug, title: draft.title, steps: draft.steps }} />}
+          {bug && bug.revision !== undefined && (
+            <button type="button" className="danger" disabled={locked} onClick={() => setDeleteConfirmOpen(true)}>
+              <Trash2 size={15} />
+              删除
+            </button>
+          )}
           <button type="button" onClick={close} disabled={locked}>取消</button>
           <button type="submit" className="primary" disabled={locked || !canSave}>
             {busy ? "正在保存…" : project ? "提交到禅道" : "保存本地 BUG"}
           </button>
         </footer>
       </form>
+      {deleteConfirmOpen && bug && bug.revision !== undefined && (
+        <Modal title="删除本地 BUG" busy={locked} onClose={() => setDeleteConfirmOpen(false)}>
+          <p>将删除本地 BUG「{bug.title}」。此操作无法撤销。</p>
+          <div className="modal-actions">
+            <button type="button" disabled={locked} onClick={() => setDeleteConfirmOpen(false)}>取消</button>
+            <button type="button" className="danger" disabled={locked} onClick={() => void deleteLocalBug()}>
+              {busy ? "正在删除…" : "确认删除"}
+            </button>
+          </div>
+        </Modal>
+      )}
     </Modal>
   );
 }

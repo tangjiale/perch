@@ -1,4 +1,4 @@
-import type { ZentaoBugCreateOptions } from "./types";
+import type { Connection, ZentaoBug, ZentaoBugCreateOptions } from "./types";
 
 type ExecutionOption = ZentaoBugCreateOptions["executions"][number];
 
@@ -28,4 +28,22 @@ export function resolveExecutionAfterProductChange(
   )
     ? currentExecutionId
     : "";
+}
+
+/** 判断当前用户是否可以删除指定 BUG（禅道 BUG 仅创建人可删除）。 */
+export function canDeleteBug({
+  bug,
+  connections,
+  historyCreatedByAccount,
+}: {
+  bug: Pick<ZentaoBug, "source" | "revision" | "connectionId" | "openedBy">;
+  connections: Pick<Connection, "id" | "enabled" | "syncAccount" | "loginAccount">[];
+  historyCreatedByAccount?: string | null;
+}): boolean {
+  if (bug.source === "local") return bug.revision !== undefined;
+  const connection = connections.find((item) => item.id === bug.connectionId);
+  if (!connection || connection.enabled === false) return false;
+  const currentAccount = (connection.syncAccount || connection.loginAccount || "").trim();
+  const creatorAccount = (bug.openedBy || historyCreatedByAccount || "").trim();
+  return Boolean(currentAccount && creatorAccount && currentAccount === creatorAccount);
 }

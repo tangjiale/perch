@@ -216,6 +216,11 @@ html[data-theme="dark"] .bugs-title:hover:not(:disabled) {
   gap: 8px;
   align-items: center;
 }
+.bugs-detail-bar-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
 .bugs-steps {
   overflow-wrap: anywhere;
   white-space: pre-wrap;

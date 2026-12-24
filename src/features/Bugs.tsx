@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  Trash2,
   XCircle,
   UserRoundCheck,
 } from "lucide-react";
@@ -30,6 +31,7 @@ import { BugRichTextEditor } from "../components/TaskRichTextEditor";
 import { api, command, native } from "../lib/api";
 import type { PageProps, ZentaoAssignee, ZentaoBug } from "../lib/types";
 import { bugGroupKey, buildBugProjectIndex } from "../lib/bug-projects";
+import { canDeleteBug } from "../lib/bug-create";
 import { sortBugs, type BugSortField, type BugSortDirection } from "../lib/bug-sort";
 import {
   resolveDefaultBugAssignee,
@@ -134,7 +136,7 @@ export default function Bugs({
     if (!requestedBugId) { openedNotificationId.current = null; return; }
     if (openedNotificationId.current === notificationTarget) return;
     const bug = data.bugs?.find(value => value.id === requestedBugId);
-    if (bug) { openedNotificationId.current = notificationTarget; setEdit({...bug}); setHistoryMeta(null); setAssignPeople(null); assigneeTouched.current = false; setEditing(false); setAction(null); setError(""); }
+    if (bug) { openedNotificationId.current = notificationTarget; setEdit({...bug}); setHistoryMeta(null); setAssignPeople(null); assigneeTouched.current = false; setEditing(false); setAction(null); setDeleteConfirmOpen(false); setError(""); }
   }, [requestedBugId, notificationTarget, data.bugs]);
   useEffect(() => {
     if (!edit?.id || edit.source === "local") { readNotificationTarget.current = ""; return; }
@@ -157,6 +159,7 @@ export default function Bugs({
   const [assignPeople, setAssignPeople] = useState<{ bugId: string; people: ZentaoAssignee[] } | null>(null);
   const assigneeTouched = useRef(false);
   const [error, setError] = useState("");
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const lock = useRef(false);
@@ -285,6 +288,7 @@ export default function Bugs({
     assigneeTouched.current = false;
     setEditing(false);
     setAction(null);
+    setDeleteConfirmOpen(false);
     setError("");
   }
   function onComposerSaved(message: string, status?: ZentaoBug["status"]) {
@@ -312,6 +316,7 @@ export default function Bugs({
     // 阻止同一次点击在切换表单后触发新确认按钮的默认提交。
     event.preventDefault();
     if (edit?.readOnly) return;
+    setDeleteConfirmOpen(false);
     setAction(next);
     setResolution("fixed");
     setBuild(next === "activate" ? "" : "trunk");
@@ -676,6 +681,7 @@ export default function Bugs({
             setAssignPeople(null);
             assigneeTouched.current = false;
             setAction(null);
+            setDeleteConfirmOpen(false);
           }}
         >
           {error && (
@@ -818,14 +824,32 @@ export default function Bugs({
                   <ConfirmationBadge confirmed={edit.confirmed} />
                   {edit.readOnly && <span className="muted">我解决的 · 只读</span>}
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void openRemote()}
-                >
-                  <ExternalLink size={15} />
-                  在禅道打开
-                </button>
+                <div className="bugs-detail-bar-actions">
+                  {!editing && canDeleteBug({
+                    bug: edit,
+                    connections: data.connections,
+                    historyCreatedByAccount:
+                      historyMeta?.bugId === edit.id ? historyMeta.createdByAccount : null,
+                  }) && (
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={busy}
+                      onClick={() => setDeleteConfirmOpen(true)}
+                    >
+                      <Trash2 size={15} />
+                      删除
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void openRemote()}
+                  >
+                    <ExternalLink size={15} />
+                    在禅道打开
+                  </button>
+                </div>
               </div>
               <label className="bugs-full">
                 标题
@@ -1044,6 +1068,47 @@ export default function Bugs({
                 ) : null}
               </footer>
             </form>
+          )}
+          {deleteConfirmOpen && edit.revision !== undefined && (
+            <Modal
+              title="删除禅道 BUG"
+              busy={busy}
+              onClose={() => setDeleteConfirmOpen(false)}
+            >
+              <p>
+                将删除禅道 BUG #{edit.remoteId}「{edit.title}」并从栖点移除。此操作会同步删除禅道中的该 BUG，栖点无法撤销。
+              </p>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setDeleteConfirmOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={busy}
+                  onClick={() => {
+                    const targetId = edit.id;
+                    const targetRevision = edit.revision ?? 0;
+                    const targetRemoteId = edit.remoteId;
+                    setDeleteConfirmOpen(false);
+                    void run(
+                      () =>
+                        retryWhileSyncing(() =>
+                          api.zentaoBugDelete(targetId, targetRevision),
+                        ),
+                      `禅道 BUG #${targetRemoteId} 已删除`,
+                      true,
+                    );
+                  }}
+                >
+                  {busy ? "正在删除…" : "确认删除"}
+                </button>
+              </div>
+            </Modal>
           )}
         </Modal>
       )}

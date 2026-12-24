@@ -1,7 +1,8 @@
 [package]
 name = "perch"
-version = "0.2.18"
+version = "0.2.19"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "perch_lib"

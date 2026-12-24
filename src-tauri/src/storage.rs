@@ -640,6 +640,9 @@ impl Store {
             )?);
         }
         let mut latest = connection.clone();
+        if !account.is_empty() {
+            latest["syncAccount"] = json!(account);
+        }
         latest["lastBugSync"] = json!(chrono::Utc::now().timestamp_millis());
         Self::save_in_transaction(&tx, &self.workspace_id, "connections", latest, true)?;
         tx.commit().map_err(|e| e.to_string())?;
