@@ -715,10 +715,17 @@ async fn summary_distinguishes_invalid_headers_and_slow_response() {
         .unwrap_err();
     assert!(error.contains("响应超时") && error.contains("转录已保留"));
     drop(listener);
-    let error = generate_with_client(&job, "测试", &client)
+    // Windows 的本地端口关闭后可能等待 TCP 超时，而非立即返回连接拒绝。
+    let connection_client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let error = generate_with_client(&job, "测试", &connection_client)
         .await
         .unwrap_err();
-    assert!(error.contains("无法连接纪要服务"));
+    assert!(error.contains("无法连接纪要服务") || error.contains("连接纪要服务超时"), "{error}");
 }
 
 #[tokio::test]
