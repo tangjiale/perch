@@ -189,7 +189,7 @@ fn window_len(samples: &[f32], window_ms: i64) -> usize {
         return samples.len();
     }
     let mut quiet = 0;
-    for (i, part) in samples.chunks_exact(320).enumerate().rev().take(300) {
+    for (i, part) in samples.as_chunks::<320>().0.iter().enumerate().rev().take(300) {
         if has_audible_signal(part) {
             quiet = 0;
         } else {
