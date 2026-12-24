@@ -107,7 +107,7 @@ fn update(conn: &mut Connection, revision: u64, change: Change) -> Result<Groups
         Change::Create { name } => {
             let name = state.name(name, "")?;
             state.groups.push(Group {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: uuid::Uuid::now_v7().to_string(),
                 name,
                 collapsed: false,
                 members: Vec::new(),

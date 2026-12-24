@@ -389,7 +389,7 @@ mod tests {
             meeting: "meeting".into(),
             generation: store.generation.clone(),
             revision: 1,
-            request: uuid::Uuid::new_v4().to_string(),
+            request: uuid::Uuid::now_v7().to_string(),
             model: MeetingSpeechModel::SenseVoice,
             cancelled: AtomicBool::new(false),
             preview: Mutex::new(None),
