@@ -81,6 +81,23 @@
   };
   try {
     await wait(() => win.ready && button("配置"));
+    button("测试连接").click();
+    await wait(() => button("测试中…")?.disabled);
+    assert("供应商测试中防重复点击", requests.length === 1 && requests[0].name === "provider_test");
+    requests.shift().resolve("服务认证与模型目录可访问");
+    await wait(() => doc.querySelector(".connection-result")?.textContent.includes("连接成功"));
+    const row = button("测试").closest("tr");
+    button("测试").click();
+    await wait(() => requests.length === 1);
+    assert("测试目标为当前模型", requests[0].args.modelId === "existing");
+    requests.shift().reject("模型连接失败");
+    await wait(() => row.textContent.includes("测试失败"));
+    assert("模型失败原因与供应商结果分别展示", row.textContent.includes("模型连接失败") && doc.body.innerText.includes("服务认证与模型目录可访问"));
+    button("测试").click();
+    await wait(() => requests.length === 1);
+    requests.shift().resolve("模型已接受实际生成测试请求");
+    await wait(() => row.textContent.includes("连接成功"));
+    assert("重试成功更新结果及耗时", !row.textContent.includes("测试失败") && row.textContent.includes("ms"));
     button("配置").click();
     await wait(() => button("保存并拉取模型"));
     fill(doc.querySelector('input[type="url"]'), "http://localhost:9000/v1");

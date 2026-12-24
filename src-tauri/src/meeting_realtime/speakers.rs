@@ -106,6 +106,41 @@ pub(super) struct Worker {
     last_ms: i64,
 }
 
+// 会后按序处理每个窗口，不能像实时预览一样跳过积压窗口。
+pub(super) struct ReplaySpeakers {
+    diarizer: OfflineSpeakerDiarization,
+    extractor: SpeakerEmbeddingExtractor,
+    roster: Roster,
+    _guard: std::fs::File,
+}
+
+impl ReplaySpeakers {
+    pub(super) fn load(path: &std::path::Path) -> Result<Self, String> {
+        let guard = meeting_speech::model_read_lock(path)?;
+        let (diarizer, extractor) = meeting_speech::load_live_speaker_models(path)?;
+        Ok(Self {
+            diarizer,
+            extractor,
+            roster: Roster::new(0),
+            _guard: guard,
+        })
+    }
+
+    pub(super) fn turns(&mut self, samples: &[f32]) -> Vec<Turn> {
+        let window = Window {
+            start_ms: 0,
+            end_ms: (samples.len() / SAMPLES_PER_MS) as i64,
+            samples: samples.to_vec(),
+            final_window: true,
+        };
+        analyze_window(&self.diarizer, &self.extractor, &window, &mut self.roster)
+    }
+
+    pub(super) fn names(&self, profiles: &[VoiceProfile]) -> HashMap<String, String> {
+        self.roster.recognized_names(profiles)
+    }
+}
+
 impl Worker {
     pub fn start(path: PathBuf, session: Arc<Session>, events: Events, last_id: u32) -> Self {
         let (tx, rx) = watch::channel(None);
@@ -425,9 +460,7 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "需要已安装的会议模型和 sherpa-onnx 公开四人中文 WAV 样例"]
-    fn live_models_reuse_a_speaker_in_streaming_windows() {
+    fn public_streaming_turns() -> (Vec<f32>, Vec<Turn>, u32, u32) {
         let path = PathBuf::from(std::env::var_os("PERCH_TEST_SPEAKER_MODEL_DIR").unwrap());
         let file = std::env::var("PERCH_PUBLIC_DIARIZATION_SAMPLE").unwrap();
         let wave = sherpa_onnx::Wave::read(&file).unwrap();
@@ -492,6 +525,30 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(speaker_at(6500), Some(first));
 
+        (samples, turns, first, second)
+    }
+
+    #[test]
+    #[ignore = "需要说话人模型及公开四人中文 WAV，文字增量为模拟输入"]
+    fn live_coarse_deltas_follow_public_speaker_turns() {
+        let (_, turns, first, second) = public_streaming_turns();
+        let segment = super::super::Segment {
+            start_ms: 0,
+            end_ms: 7800,
+            text: "第一句，第二句，第三句。".into(),
+            words: vec![Word { byte: 12, ms: 2700 }, Word { byte: 24, ms: 5400 }],
+        };
+        let lines = segment.split(&turns, true);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].speaker, Some(first));
+        assert_eq!(lines[1].speaker, Some(second));
+        assert_eq!(lines[2].text, "第三句。");
+    }
+
+    #[test]
+    #[ignore = "需要已安装的会议模型和 sherpa-onnx 公开四人中文 WAV 样例"]
+    fn live_models_reuse_a_speaker_in_streaming_windows() {
+        let (samples, turns, first, second) = public_streaming_turns();
         let speech_path = PathBuf::from(std::env::var_os("PERCH_TEST_SPEECH_MODEL_DIR").unwrap());
         let recognizer = meeting_speech::acquire(
             super::super::MeetingSpeechModel::Transcription,

@@ -183,6 +183,18 @@ fn title(item: &Value) -> &'static str {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle(exe: &std::path::Path) -> bool {
+    let mut parts = exe.components().rev();
+    let _bin = parts.next();
+    let macos = parts.next().and_then(|c| c.as_os_str().to_str());
+    let contents = parts.next().and_then(|c| c.as_os_str().to_str());
+    let app = parts.next().and_then(|c| c.as_os_str().to_str());
+    macos == Some("MacOS")
+        && contents == Some("Contents")
+        && app.is_some_and(|name| name.ends_with(".app"))
+}
+
 #[cfg(target_os = "macos")]
 async fn show_native(
     app: AppHandle,
@@ -191,7 +203,14 @@ async fn show_native(
     cancel: CancellationToken,
 ) -> Result<(), String> {
     use mac_usernotifications::{AuthorizationStatus, Notification};
-    // UNUserNotificationCenter 要求实际签名的 .app；开发预览仍使用应用内气泡。
+    // UNUserNotificationCenter 要求实际 .app 应用包；开发构建内嵌 Info.plist 会导致 check_bundle 误判并通过后崩溃。
+    if tauri::is_dev()
+        || !std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| is_macos_app_bundle(&exe))
+    {
+        return Err("系统通知需要安装后的栖点应用".into());
+    }
     mac_usernotifications::check_bundle().map_err(|_| "系统通知需要安装后的栖点应用")?;
     let settings = mac_usernotifications::get_notification_settings()
         .await
@@ -439,5 +458,15 @@ mod tests {
         assert_eq!(assignment_inbox::list(&store).unwrap().len(), 1);
         assignment_inbox::mark_read(&store, Some("notice")).unwrap();
         assert!(current_item(&store, &scope, "notice").unwrap().is_none());
+    }
+
+    #[test]
+    fn macos_app_bundle_path_detection() {
+        assert!(is_macos_app_bundle(std::path::Path::new(
+            "/Applications/栖点.app/Contents/MacOS/perch"
+        )));
+        assert!(!is_macos_app_bundle(std::path::Path::new(
+            "/Users/tangjiale/Code/self/self-workbench/src-tauri/target/debug/perch"
+        )));
     }
 }

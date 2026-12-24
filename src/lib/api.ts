@@ -60,6 +60,7 @@ export interface MeetingSpeakerProfile {
   revision: number;
 }
 export interface MeetingSpeakerMark {
+  singleSegment?: boolean;
   sampleRange?: { startMs: number; endMs: number };
   segmentId: string;
   startMs: number;
@@ -86,6 +87,15 @@ export interface EnvironmentSnapshot {
   entries: { name: string; source: "zshrc" | "process" | "complex" }[];
   writable: boolean;
 }
+
+export type MeetingGroup = { id: string; name: string; collapsed: boolean; members: string[] };
+export type MeetingGroups = { revision: number; groups: MeetingGroup[] };
+export type MeetingGroupChange =
+  | { type: "create"; name: string }
+  | { type: "rename"; id: string; name: string }
+  | { type: "collapse"; id: string; collapsed: boolean }
+  | { type: "sort"; id: string; target: string }
+  | { type: "move"; meeting: string; group: string | null };
 
 export const api = {
   environmentApply: (revision: string) => command<void>("environment_apply", { revision }),
@@ -172,6 +182,10 @@ export const api = {
   deleteSharedTableGroup: (workspaceId: string, id: string, revision: number) =>
     command<void>("delete_shared_table_group", { workspaceId, id, revision }),
   meetingRealtimeStart: (workspaceId: string, id: string, modelId: string, sessionId: string, onEvent: Channel<MeetingRealtimeEvent>) => command<void>("meeting_realtime_start", {workspaceId, id, modelId, sessionId, onEvent}),
+  meetingLocalPreview: (workspaceId: string, id: string, options: { revision: number; requestId: string; model: LocalMeetingSpeechModelId; speakers: boolean }, onProgress: Channel<number>) =>
+    command<Pick<Meeting, "segments" | "speakerNames">>("meeting_local_preview", { workspaceId, id, options, onProgress }),
+  meetingLocalFinish: (workspaceId: string, id: string, requestId: string, apply: boolean) =>
+    command<Meeting | null>("meeting_local_finish", { workspaceId, id, requestId, apply }),
   meetingSpeechStatus: (model?: LocalMeetingSpeechModelId) =>
     command<MeetingSpeechStatus>("meeting_speech_status", model ? { model } : undefined),
   meetingSpeechRecommendation: () =>
@@ -184,8 +198,8 @@ export const api = {
   meetingSpeakerModelInstall: () => command<void>("install_meeting_speaker_model"),
   meetingSpeechUninstall: (model: LocalMeetingSpeechModelId | "speaker") =>
     command<MeetingSpeechStatus>("uninstall_meeting_speech_model", { model }),
-  meetingDiarize: (workspaceId: string, id: string, revision: number) =>
-    command<{ meeting: Meeting; assigned: number }>("meeting_diarize", { workspaceId, id, revision }),
+  meetingDiarize: (workspaceId: string, id: string, revision: number, syncNames = false) =>
+    command<{ meeting: Meeting; assigned: number; pending?: number }>("meeting_diarize", { workspaceId, id, revision, syncNames }),
   meetingSpeakerProfiles: (workspaceId: string) =>
     command<MeetingSpeakerProfile[]>("meeting_speaker_profiles", { workspaceId }),
   meetingSpeakerProfileRename: (workspaceId: string, profileId: string, revision: number, name: string) =>
@@ -200,6 +214,8 @@ export const api = {
     command<void>("save_meeting_speech_preferences", { workspaceId, value }),
   meetingRealtimePush: (workspaceId: string, id: string, sessionId: string, chunkId: string) => command<void>("meeting_realtime_push", {workspaceId, id, sessionId, chunkId}),
   meetingRealtimeStop: (workspaceId: string, id: string, sessionId: string) => command<Meeting>("meeting_realtime_stop", {workspaceId, id, sessionId}),
+  meetingGroups: (workspaceId: string, revision?: number, change?: MeetingGroupChange) =>
+    command<MeetingGroups>("meeting_groups", { workspaceId, revision, change }),
   meetingList: (workspaceId: string) => command<Meeting[]>("meeting_list", { workspaceId }),
   meetingSave: (workspaceId: string, value: Meeting) => command<Meeting>("meeting_save", { workspaceId, value }),
   meetingDelete: (workspaceId: string, id: string, revision: number) => command<void>("meeting_delete", { workspaceId, id, revision }),
@@ -209,7 +225,7 @@ export const api = {
   meetingActionComplete: (workspaceId: string, id: string, actionId: string, completed: boolean, revision: number) => command<Meeting>("meeting_action_complete", { workspaceId, id, actionId, completed, revision }),
   meetingActionTask: (workspaceId: string, id: string, actionId: string, revision: number) => command<{ meeting: Meeting; task: import("./types").Task }>("meeting_action_task", { workspaceId, id, actionId, revision }),
   meetingAddMarker: (workspaceId: string, id: string, markerId: string, atMs: number, text: string) => command<Meeting>("meeting_add_marker", { workspaceId, id, markerId, atMs, text }),
-  meetingAudio: (workspaceId: string, id: string, sampleRange?: MeetingSpeakerMark["sampleRange"]) => command<{ audioBase64: string; mimeType: "audio/wav" }>("meeting_audio", { workspaceId, id, sampleRange }),
+  meetingAudio: (workspaceId: string, id: string, sampleRange?: MeetingSpeakerMark["sampleRange"], segmentId?: string) => command<{ audioBase64: string; mimeType: "audio/wav" }>("meeting_audio", { workspaceId, id, sampleRange, segmentId }),
   promptList: () => command<PromptEntry[]>("prompt_list"),
   promptSave: (value: PromptEntry) => command<PromptEntry>("prompt_save", { value }),
   promptDelete: (id: string, revision?: number) => command<void>("prompt_delete", { id, revision }),
@@ -303,8 +319,8 @@ export const api = {
     command<OpenSourceToolCategory>("save_open_source_tool_category", { workspaceId, value }),
   deleteOpenSourceToolCategory: (workspaceId: string, id: string, revision: number) =>
     command<void>("delete_open_source_tool_category", { workspaceId, id, revision }),
-  exportOpenSourceToolsMarkdown: (destination: string, content: string) =>
-    command<void>("export_open_source_tools_markdown", { destination, content }),
+  exportOpenSourceTools: (destination: string, content: string) =>
+    command<void>("export_open_source_tools", { destination, content }),
   taskPage: (query: TaskPageQuery) =>
     command<TaskPageResult>("task_page", { query }),
   info: () =>

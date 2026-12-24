@@ -224,9 +224,12 @@ impl Adapter<'_> {
 pub(crate) async fn read_bug_history(state: &AppState, bug_id: String) -> Result<Value, String> {
     let (old, connection, workspace, generation) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let snapshot = store.snapshot()?;
-        let old = get(&snapshot, "bugs", &bug_id)?;
-        let connection = get(&snapshot, "connections", text(&old, "connectionId"))?;
+        let old = store
+            .entity("bug", &bug_id)
+            .map_err(|_| "BUG 记录不存在，请重新同步".to_string())?;
+        let connection = store
+            .entity("connection", text(&old, "connectionId"))
+            .map_err(|_| "禅道连接不存在，请检查设置".to_string())?;
         (
             old,
             connection,
@@ -242,10 +245,13 @@ pub(crate) async fn read_bug_history(state: &AppState, bug_id: String) -> Result
         if store.workspace_id != workspace || store.generation != generation {
             return Err("工作空间已切换，请重新打开 BUG".into());
         }
-        let snapshot = store.snapshot()?;
-        if get(&snapshot, "connections", text(&connection, "id"))? != connection
-            || get(&snapshot, "bugs", &bug_id)? != old
-        {
+        let current_connection = store
+            .entity("connection", text(&connection, "id"))
+            .map_err(|_| "BUG 或连接已变化，请重新打开详情".to_string())?;
+        let current_bug = store
+            .entity("bug", &bug_id)
+            .map_err(|_| "BUG 或连接已变化，请重新打开详情".to_string())?;
+        if current_connection != connection || current_bug != old {
             return Err("BUG 或连接已变化，请重新打开详情".into());
         }
         Ok(())
@@ -268,6 +274,12 @@ pub(crate) async fn read_bug_history(state: &AppState, bug_id: String) -> Result
     bugs::verify_read_baseline(&old, &remote, &account)?;
     let output = history(&remote, &id)?;
     unchanged()?;
+    if remote.get("steps").is_some() {
+        super::history_media_cache::put_bug_steps(
+            cache_key.clone(),
+            text(&remote, "steps").to_owned(),
+        );
+    }
     super::history_media_cache::put_history(cache_key, output.clone());
     Ok(output)
 }

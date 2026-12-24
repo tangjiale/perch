@@ -1011,6 +1011,19 @@ html[data-theme="dark"] .mail-message-item.active {
   }
 }
 
+@keyframes lg-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.icon-spin {
+  animation: lg-spin 0.9s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1029,3 +1042,64 @@ html[data-theme="dark"] .mail-message-item.active {
     transform: none !important;
   }
 }
+
+/* 将操作提示与灰色的辅助信息、禁用控件分开。 */
+:root {
+  --lg-info: #175b84;
+  --lg-progress: #084e99;
+  --lg-warning: #874500;
+  --lg-success: #116343;
+  --lg-error: #ab2535;
+}
+html[data-theme="dark"] {
+  --lg-info: #98d7fc;
+  --lg-progress: #a6d5ff;
+  --lg-warning: #ffcb82;
+  --lg-success: #83e1b6;
+  --lg-error: #ffa4ad;
+}
+html :is(.meeting-hint, .meeting-state, .meeting-speech-status, .tool-hint,
+  .backup-hint, .model-catalog-hint, .prompt-hint, .task-rich-hint,
+  .task-completion-hint, .assignment-hint, .chat-image-hint, .statusbar-message) {
+  color: var(--lg-info);
+}
+html :is(.notice, .meeting-notice, .prompt-notice, .prompt-library-notice) {
+  color: var(--lg-info);
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+  border-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+html .notice[role="alert"],
+html .feedback-warning,
+html .backup-warning,
+html .meeting-speech-resource-notice {
+  color: var(--lg-warning);
+}
+html .meeting-speech-status[data-state="ready"],
+html .meeting-speech-saved,
+html .backup-success {
+  color: var(--lg-success);
+}
+html :is(.tool-error, .meeting-speech-error, .meeting-error, .prompt-error, .mail-inline-error) {
+  color: var(--lg-error);
+}
+html .meeting-error {
+  background-color: color-mix(in srgb, var(--lg-error) 8%, transparent);
+  border-color: color-mix(in srgb, var(--lg-error) 25%, transparent);
+}
+html .feedback-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 10px;
+  color: var(--lg-progress);
+  background-color: color-mix(in srgb, currentColor 9%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.feedback-progress > svg { flex: none; }

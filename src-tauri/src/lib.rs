@@ -203,6 +203,7 @@ async fn data_restore(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(meeting_realtime::replay::Replays::default())
         .manage(natapp::NatappManager::default())
         .manage(app_credentials::EmbeddedManager::default())
         .manage(mcp_server::McpServerManager::default())
@@ -404,10 +405,13 @@ pub fn run() {
             meeting_speech::meeting_speaker_model_status,
             meeting_speech::install_meeting_speaker_model,
             meetings::meeting_list,
+            meetings::groups::meeting_groups,
             meetings::meeting_save,
             meetings::meeting_delete,
             meetings::meeting_append_audio,
             meetings::meeting_transcribe,
+            meeting_realtime::replay::meeting_local_preview,
+            meeting_realtime::replay::meeting_local_finish,
             meetings::speakers::meeting_diarize,
             meetings::speaker_profiles::meeting_mark_speaker,
             meetings::speaker_profiles::meeting_speaker_profiles,
@@ -441,7 +445,7 @@ pub fn run() {
             open_source_tools::list_open_source_tool_categories,
             open_source_tools::save_open_source_tool_category,
             open_source_tools::delete_open_source_tool_category,
-            open_source_tools::export_open_source_tools_markdown,
+            open_source_tools::export_open_source_tools,
             password_vault::list_password_vault,
             password_vault::save_password_vault,
             password_vault::delete_password_vault,

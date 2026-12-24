@@ -184,11 +184,15 @@ pub async fn zentao_bug_image_read(
             &ctx.generation,
             &ctx.connection,
         )?);
-    let data_url = read_bug_image(
+    let scope = super::history_media_cache::scope(&ctx.workspace, &ctx.generation, &ctx.connection);
+    let steps_key = super::history_media_cache::history_key(&scope, &ctx.bug);
+    let data_url = read_bug_image_cached(
+        (&scope, &steps_key),
         &adapter,
         text(&ctx.connection, "baseUrl"),
         &ctx.bug,
         &source,
+        || bug_unchanged(&state, &ctx),
     )
     .await?;
     bug_unchanged(&state, &ctx)?;
@@ -266,8 +270,27 @@ async fn read_bug_history_image_cached(
     let id = file_id(site_base, source)?;
     let action_id = remote_id(&json!(action_id))?;
     unchanged()?;
-    let history = if let Some(history) = super::history_media_cache::history(history_key) {
-        history
+    let history = if !history_key.is_empty() {
+        if let Some(history) = super::history_media_cache::history(history_key) {
+            history
+        } else {
+            let hlock = super::history_media_cache::lock(&format!("history:{history_key}"));
+            let _hguard = hlock.lock().await;
+            unchanged()?;
+            if let Some(history) = super::history_media_cache::history(history_key) {
+                history
+            } else {
+                let account = adapter.account().await?;
+                unchanged()?;
+                let remote_id = remote_id(&bug["remoteId"])?;
+                let remote = adapter.bug_history(&remote_id).await?;
+                super::bugs::verify_read_baseline(bug, &remote, &account)?;
+                let history = super::bug_history::history(&remote, &remote_id)?;
+                unchanged()?;
+                super::history_media_cache::put_history(history_key.to_owned(), history.clone());
+                history
+            }
+        }
     } else {
         let account = adapter.account().await?;
         unchanged()?;
@@ -276,9 +299,6 @@ async fn read_bug_history_image_cached(
         super::bugs::verify_read_baseline(bug, &remote, &account)?;
         let history = super::bug_history::history(&remote, &remote_id)?;
         unchanged()?;
-        if !history_key.is_empty() {
-            super::history_media_cache::put_history(history_key.to_owned(), history.clone());
-        }
         history
     };
     let entry = history["entries"]
@@ -322,9 +342,12 @@ struct BugContext {
 
 fn bug_context(state: &AppState, bug_id: &str) -> Result<BugContext, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let snapshot = store.snapshot()?;
-    let bug = get(&snapshot, "bugs", bug_id)?;
-    let connection = get(&snapshot, "connections", text(&bug, "connectionId"))?;
+    let bug = store
+        .entity("bug", bug_id)
+        .map_err(|_| "BUG 记录不存在，请重新同步".to_string())?;
+    let connection = store
+        .entity("connection", text(&bug, "connectionId"))
+        .map_err(|_| "禅道连接不存在，请检查设置".to_string())?;
     if connection["enabled"] == false {
         return Err("该禅道连接已停用".into());
     }
@@ -342,32 +365,97 @@ fn bug_unchanged(state: &AppState, ctx: &BugContext) -> Result<(), String> {
     if store.workspace_id != ctx.workspace || store.generation != ctx.generation {
         return Err("工作空间已切换，请重新打开 BUG".into());
     }
-    let snapshot = store.snapshot()?;
-    let connection = get(&snapshot, "connections", text(&ctx.connection, "id"))?;
-    let bug = get(&snapshot, "bugs", text(&ctx.bug, "id"))?;
+    let connection = store
+        .entity("connection", text(&ctx.connection, "id"))
+        .map_err(|_| "连接或 BUG 已变化，请重新打开 BUG".to_string())?;
+    let bug = store
+        .entity("bug", text(&ctx.bug, "id"))
+        .map_err(|_| "连接或 BUG 已变化，请重新打开 BUG".to_string())?;
     if connection != ctx.connection || bug != ctx.bug {
         return Err("连接或 BUG 已变化，请重新打开 BUG".into());
     }
     Ok(())
 }
 
+#[cfg(test)]
 async fn read_bug_image(
     adapter: &Adapter<'_>,
     site_base: &str,
     bug: &Value,
     source: &str,
 ) -> Result<String, String> {
+    read_bug_image_cached(("", ""), adapter, site_base, bug, source, || Ok(())).await
+}
+
+async fn read_bug_image_cached(
+    cache_keys: (&str, &str),
+    adapter: &Adapter<'_>,
+    site_base: &str,
+    bug: &Value,
+    source: &str,
+    unchanged: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
+    let (scope, steps_key) = cache_keys;
     // Adapter.base 是 API 根；附件引用属于站点根，不能以 API 路径校验。
     let id = file_id(site_base, source)?;
-    let account = adapter.account().await?;
-    let remote = adapter
-        .bug_request(&remote_id(&bug["remoteId"])?, None)
-        .await?;
-    super::bugs::verify_read_baseline(bug, &remote, &account)?;
-    if !referenced(site_base, text(&remote, "steps"), &id) {
+    unchanged()?;
+    let steps = if !steps_key.is_empty() {
+        if let Some(steps) = super::history_media_cache::bug_steps(steps_key) {
+            steps
+        } else {
+            let slock = super::history_media_cache::lock(&format!("steps:{steps_key}"));
+            let _sguard = slock.lock().await;
+            unchanged()?;
+            if let Some(steps) = super::history_media_cache::bug_steps(steps_key) {
+                steps
+            } else {
+                let account = adapter.account().await?;
+                unchanged()?;
+                let remote = adapter
+                    .bug_request(&remote_id(&bug["remoteId"])?, None)
+                    .await?;
+                super::bugs::verify_read_baseline(bug, &remote, &account)?;
+                let steps = text(&remote, "steps").to_owned();
+                unchanged()?;
+                super::history_media_cache::put_bug_steps(steps_key.to_owned(), steps.clone());
+                steps
+            }
+        }
+    } else {
+        let account = adapter.account().await?;
+        unchanged()?;
+        let remote = adapter
+            .bug_request(&remote_id(&bug["remoteId"])?, None)
+            .await?;
+        super::bugs::verify_read_baseline(bug, &remote, &account)?;
+        text(&remote, "steps").to_owned()
+    };
+    if !referenced(site_base, &steps, &id) {
         return Err("该图片不在当前禅道 BUG 复现步骤中，请重新同步核对".into());
     }
-    read_image(adapter, &id).await
+    unchanged()?;
+    let image_key = super::history_media_cache::image_key(scope, &id);
+    let lock = super::history_media_cache::lock(&image_key);
+    let _guard = lock.lock().await;
+    unchanged()?;
+    let data_url = if !scope.is_empty() {
+        super::history_media_cache::image(&image_key)
+    } else {
+        None
+    };
+    let data_url = match data_url {
+        Some(image) => image,
+        None => {
+            let image = read_image(adapter, &id).await?;
+            unchanged()?;
+            if !scope.is_empty() {
+                super::history_media_cache::put_image(image_key, image.clone());
+            }
+            image
+        }
+    };
+    unchanged()?;
+    Ok(data_url)
 }
 
 #[tauri::command]
@@ -1147,5 +1235,119 @@ pub(super) mod tests {
             image_type(b"\x89PNG\r\n\x1a\nbody"),
             Some(("image/png", "png"))
         );
+    }
+
+    #[tokio::test]
+    async fn bug_step_image_cache_coalesces_baseline_and_downloads_once() {
+        let (mut bug, mut remote) = bug_fixture();
+        let steps = r#"<p><img src="{708.png}"><img src="{709.png}"></p>"#;
+        bug["steps"] = json!(steps);
+        remote["steps"] = json!(steps);
+        let (base, handle) = sequence_server(vec![
+            (
+                200,
+                "application/json".into(),
+                json!({"profile":{"account":"me"}}).to_string().into_bytes(),
+            ),
+            (
+                200,
+                "application/json".into(),
+                remote.to_string().into_bytes(),
+            ),
+            (
+                200,
+                "image/png".into(),
+                b"\x89PNG\r\n\x1a\nimg708".to_vec(),
+            ),
+            (
+                200,
+                "image/png".into(),
+                b"\x89PNG\r\n\x1a\nimg709".to_vec(),
+            ),
+        ]);
+        let scope = super::super::history_media_cache::scope(
+            &uuid::Uuid::now_v7().to_string(),
+            std::path::Path::new("generation"),
+            &json!({"baseUrl": base}),
+        );
+        let steps_key = super::super::history_media_cache::history_key(&scope, &bug);
+        let adapter = test_adapter(&base);
+        let first = read_bug_image_cached(
+            (&scope, &steps_key),
+            &adapter,
+            &base,
+            &bug,
+            "{708.png}",
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let second = read_bug_image_cached(
+            (&scope, &steps_key),
+            &adapter,
+            &base,
+            &bug,
+            "{709.png}",
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let repeat = read_bug_image_cached(
+            (&scope, &steps_key),
+            &adapter,
+            &base,
+            &bug,
+            "{708.png}",
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, repeat);
+        assert!(second.starts_with("data:image/png;base64,"));
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.matches("GET /api.php/v1/user ").count(), 1);
+        assert_eq!(requests.matches("GET /api.php/v1/bugs/419 ").count(), 1);
+        assert_eq!(requests.matches("GET /api.php/v1/files/708 ").count(), 1);
+        assert_eq!(requests.matches("GET /api.php/v1/files/709 ").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn bug_step_image_expired_steps_must_revalidate_before_cached_pixels() {
+        let (mut bug, mut remote) = bug_fixture();
+        bug["steps"] = json!(r#"<p><img src="{708.png}"></p>"#);
+        remote["steps"] = json!(r#"<p>图片引用已移除</p>"#);
+        let (base, handle) = crate::zentao::tests::auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote),
+        ]);
+        let scope = super::super::history_media_cache::scope(
+            &uuid::Uuid::now_v7().to_string(),
+            std::path::Path::new("generation"),
+            &json!({"baseUrl": base}),
+        );
+        let steps_key = super::super::history_media_cache::history_key(&scope, &bug);
+        super::super::history_media_cache::put_bug_steps(
+            steps_key.clone(),
+            r#"<p><img src="{708.png}"></p>"#.into(),
+        );
+        super::super::history_media_cache::put_image(
+            super::super::history_media_cache::image_key(&scope, "708"),
+            "data:image/png;base64,cached".into(),
+        );
+        super::super::history_media_cache::expire_steps(&steps_key);
+        assert!(read_bug_image_cached(
+            (&scope, &steps_key),
+            &test_adapter(&base),
+            &base,
+            &bug,
+            "{708.png}",
+            || Ok(()),
+        )
+        .await
+        .is_err());
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("/bugs/419"));
+        assert!(!requests.iter().any(|r| r.contains("/files/")));
     }
 }

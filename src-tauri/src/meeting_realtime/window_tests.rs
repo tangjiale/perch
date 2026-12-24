@@ -162,7 +162,7 @@ fn a_manual_live_mark_follows_the_selected_audio_when_the_tail_splits() {
         &store,
         "meeting",
         &session.id,
-        "realtime:run:0",
+        ("realtime:run:0", false),
         (4_800, 8_000),
         "错误发言",
         &serde_json::Map::new(),
@@ -173,7 +173,7 @@ fn a_manual_live_mark_follows_the_selected_audio_when_the_tail_splits() {
             &store,
             "meeting",
             &session.id,
-            "realtime:run:0",
+            ("realtime:run:0", false),
             (1_000, 5_000),
             "确认姓名",
             &serde_json::Map::new(),
@@ -369,6 +369,84 @@ fn live_rows_only_split_after_the_speaker_boundary_settles() {
 }
 
 #[test]
+fn streaming_deltas_split_at_settled_handoffs_before_stop() {
+    let mut t = Transcript {
+        coarse_timing: true,
+        partial: Some(Segment {
+            start_ms: 0,
+            end_ms: 7800,
+            text: "能不能实现，可以，接着说。".into(),
+            words: vec![
+                Word {
+                    byte: "能不能".len(),
+                    ms: 1600,
+                },
+                Word {
+                    byte: "能不能实现，".len(),
+                    ms: 2750,
+                },
+                Word {
+                    byte: "能不能实现，可以，".len(),
+                    ms: 5400,
+                },
+            ],
+        }),
+        speaker_settled_ms: Some(1000),
+        ..Transcript::default()
+    };
+    assert_eq!(t.live_entries("test", 0).len(), 1);
+    t.turns = vec![
+        Turn {
+            start_ms: 0,
+            end_ms: 2400,
+            speaker: 1,
+        },
+        Turn {
+            start_ms: 2600,
+            end_ms: 5000,
+            speaker: 2,
+        },
+        Turn {
+            start_ms: 5200,
+            end_ms: 7800,
+            speaker: 1,
+        },
+    ];
+    assert_eq!(t.live_entries("test", 0).len(), 1);
+    t.speaker_settled_ms = Some(7500);
+    let rows = t.live_entries("test", 60000);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].text, "能不能实现，");
+    assert_eq!(rows[1].text, "可以，");
+    assert_eq!(rows[2].text, "接着说。");
+    assert_eq!(rows[0].end_ms, 62500);
+    assert_eq!(rows[1].start_ms, 62500);
+    assert_eq!(rows[0].speaker, rows[2].speaker);
+    assert_eq!(rows[1].speaker.as_deref(), Some("local-speaker:2"));
+    assert_eq!(json!(rows), json!(t.entries("test", 60000)));
+    t.partial.as_mut().unwrap().words.clear();
+    assert_eq!(t.lines().len(), 1);
+    assert_eq!(t.lines()[0].speaker, None);
+}
+
+#[test]
+fn unknown_coarse_segments_do_not_merge_back_into_long_rows() {
+    let t = Transcript {
+        coarse_timing: true,
+        segments: (0..4)
+            .map(|i| Segment {
+                start_ms: i * 8000,
+                end_ms: (i + 1) * 8000,
+                text: "待识别的发言".into(),
+                words: vec![],
+            })
+            .collect(),
+        ..Transcript::default()
+    };
+    assert_eq!(t.live_entries("test", 0).len(), 4);
+}
+
+#[test]
 fn coarse_timing_labels_only_an_unambiguous_speaker_interval() {
     let segment = Segment {
         start_ms: 1_000,
@@ -486,4 +564,41 @@ fn cancelling_a_session_releases_its_workspace_guard() {
     assert!(session.cancelled.load(Ordering::Acquire));
     assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
     assert!(ensure_idle(&session_key.0, &session_key.1).is_ok());
+}
+
+#[test]
+#[ignore = "需要 SenseVoice 模型和公开 zh.wav"]
+fn sensevoice_live_preview_and_tail() {
+    let path = PathBuf::from(std::env::var_os("PERCH_TEST_SENSE_DIR").unwrap());
+    let wave = sherpa_onnx::Wave::read(path.join("zh.wav").to_str().unwrap()).unwrap();
+    let (tx, _) = mpsc::channel(2);
+    let mut session = session(PathBuf::new(), tx);
+    session.model = MeetingSpeechModel::SenseVoice;
+    session.result.lock().unwrap().coarse_timing = true;
+    let events = Events {
+        channel: Channel::new(|_| Ok(())),
+        workspace: "fixture".into(),
+        meeting: "meeting".into(),
+        session: session.id.clone(),
+        offset: session.offset,
+    };
+    let engine = RecognitionEngine::start(session.model, &path).unwrap();
+    let mut decoder = Decoder::new(engine);
+
+    let pcm = wave
+        .samples()
+        .iter()
+        .flat_map(|x| ((x * 32767.) as i16).to_le_bytes())
+        .collect::<Vec<_>>();
+    for chunk in pcm[..pcm.len() / 32 * 32].chunks(5120) {
+        decoder.feed(chunk, &session, &events).unwrap();
+    }
+    // 公开录音末尾仅约 470 ms 静音，补足停顿以触发实时提交。
+    decoder.feed(&[0; 32000], &session, &events).unwrap();
+    assert_eq!(session.result.lock().unwrap().segments.len(), 1);
+    decoder.feed(&pcm[..160000], &session, &events).unwrap();
+    decoder.finish(&session, &events).unwrap();
+    let result = session.result.lock().unwrap();
+    assert_eq!(result.segments.len(), 2);
+    assert!(result.segments[1].start_ms >= result.segments[0].end_ms);
 }

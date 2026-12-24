@@ -53,7 +53,17 @@
     await until(() => window.__speechModel.runtime === "ready");
     assert(calls("prepare_meeting_speech_model").length === 1 && window.__micOpenCount === 0, "会议页后台预加载且不打开麦克风");
   }
-  assert(!document.querySelector(".meeting-retranscribe-bar"), "本机模式不显示 API 模型或会后转录操作");
+  assert(button("本机重新转写") && !button("重新转录"), "本机模式支持会后重转，无需 API");
+  const original = JSON.stringify(window.__meetings);
+  button("本机重新转写").click();
+  await until(() => button("开始转写") && !button("开始转写").disabled);
+  button("开始转写").click();
+  await until(() => button("确认替换"));
+  assert(document.querySelector(".meeting-compare").textContent.includes("本机候选稿") &&
+    original === JSON.stringify(window.__meetings), "预览新旧稿时不覆盖原稿");
+  button("取消").click();
+  await until(() => calls("meeting_local_finish").length);
+  assert(!calls("meeting_local_finish")[0].args.apply && original === JSON.stringify(window.__meetings), "取消丢弃预览");
 
   window.__realtimeStartFail = "本机语音模型加载失败";
   button("继续录音").click();
@@ -93,6 +103,8 @@
   await until(() => findRow("继续。"));
   const speakerName = (row) => row.querySelector(".meeting-segment-speaker").textContent.trim();
   const labels = rows().slice(0, 3).map(speakerName);
+  const roster = document.querySelector(".meeting-roster");
+  assert(roster.querySelectorAll("input").length === 4 && roster.textContent.includes("2 段"), "实时新增两人，同一编号重复发言只增加段数");
   assert(window.__micActive && labels.join(",") === "说话人 1,说话人 2,说话人 1", "A/B/A 穿插发言复用相同的说话人编号");
   assert(document.querySelector('.meeting-tabs button[aria-current="page"] span').textContent === "5"
     && document.querySelector(".meeting-transcript-tools").textContent.includes("5 / 5 段"), "转录角标和列表计数包含历史与实时片段");
@@ -196,5 +208,20 @@
   assert(calls("meeting_realtime_stop").length === stopsBeforeDisconnect + 1, "设备断开触发一次完整收尾");
   assert(window.__meetings[0].durationMs === 500 && window.__meetings[0].segments.length === 1, "设备断开仍保存尾部音频与识别结果");
   assert(document.documentElement.scrollWidth <= innerWidth, "实时界面无横向溢出");
+  window.__speechModels.transcription.state = "missing";
+  window.__speechModels.sensevoice.state = "ready";
+  window.__speakerModel.state = "ready";
+  button("本机重新转写").click();
+  await until(() => button("开始转写") && !button("开始转写").disabled);
+  const checkbox = document.querySelector('dialog[open] input[type=checkbox]');
+  if (!checkbox.checked) checkbox.click();
+  await tick();
+  button("开始转写").click();
+  await until(() => button("确认替换"));
+  const options = calls("meeting_local_preview").at(-1).args.options;
+  assert(options.model === "sensevoice" && options.speakers, "使用 SenseVoice 和独立说话人模型重转");
+  button("确认替换").click();
+  await until(() => findRow("本机候选稿"));
+  assert(calls("meeting_local_finish").at(-1).args.apply && window.__meetings[0].durationMs === 500, "确认后展示新稿并保留录音");
   return { passed: checks.length, checks, viewport: [innerWidth, innerHeight] };
 })()

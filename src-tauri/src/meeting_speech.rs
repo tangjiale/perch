@@ -24,6 +24,24 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) mod r2t2;
+pub(crate) mod sensevoice;
+
+const SENSE_SOURCE: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07";
+const SENSE_FILES: [ModelFile; 2] = [
+    ModelFile {
+        source: Some(SENSE_SOURCE),
+        name: "model.int8.onnx",
+        bytes: 239233841,
+        sha256: "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    },
+    ModelFile {
+        source: Some(SENSE_SOURCE),
+        name: "tokens.txt",
+        bytes: 315894,
+        sha256: "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+    },
+];
+static SENSE_DOWNLOAD: Mutex<Download> = Mutex::new(Download::Idle);
 
 const PREFERENCES_KEY: &str = "meeting-speech";
 
@@ -34,6 +52,8 @@ pub struct SpeechPreferences {
     mode: SpeechMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_model_id: Option<MeetingSpeechModel>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -108,6 +128,10 @@ pub fn save_meeting_speech_preferences(
 ) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     meetings::workspace(&store, &workspace_id)?;
+    if let Some(id) = &value.summary_model_id {
+        crate::integrations::live_chat_model(&store.snapshot()?, id)
+            .map_err(|_| "默认纪要模型不可用，请重新选择")?;
+    }
     if let SpeechMode::Api { model_id } = &value.mode {
         meetings::enabled_speech_pair(&store.snapshot()?, model_id)?;
     }
@@ -281,10 +305,16 @@ const SPEAKER_FILES: [ModelFile; 2] = [
     },
 ];
 
+#[derive(Clone)]
+enum Recognizer {
+    Online(Arc<OnlineRecognizer>),
+    Sense(Arc<sherpa_onnx::OfflineRecognizer>),
+}
+
 enum Engine {
     Cold,
     Loading,
-    Ready(Arc<OnlineRecognizer>),
+    Ready(Recognizer),
     Failed(String),
 }
 
@@ -338,6 +368,8 @@ pub enum MeetingSpeechModel {
     XAsr480,
     #[serde(rename = "zipformer-zh")]
     ZipformerZh,
+    #[serde(rename = "sensevoice")]
+    SenseVoice,
     R2t2,
     #[serde(rename = "qwen3-asr-0.6b")]
     Qwen3Asr06b,
@@ -358,6 +390,7 @@ impl MeetingSpeechModel {
             Self::Transcription => RELEASE,
             Self::XAsr480 => RELEASE_480,
             Self::ZipformerZh => ZIPFORMER_ZH_RELEASE,
+            Self::SenseVoice => "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17-int8",
             Self::R2t2 => "confucius4-r2t2-q4",
             Self::Qwen3Asr06b => "qwen3-asr-0.6b-q8",
             Self::Speaker => SPEAKER_RELEASE,
@@ -369,6 +402,7 @@ impl MeetingSpeechModel {
             Self::Transcription => &DOWNLOAD,
             Self::XAsr480 => &DOWNLOAD_480,
             Self::ZipformerZh => &ZIPFORMER_ZH_DOWNLOAD,
+            Self::SenseVoice => &SENSE_DOWNLOAD,
             Self::R2t2 => &R2T2_DOWNLOAD,
             Self::Qwen3Asr06b => &QWEN3_ASR_06B_DOWNLOAD,
             Self::Speaker => &SPEAKER_DOWNLOAD,
@@ -380,6 +414,7 @@ impl MeetingSpeechModel {
             Self::Transcription => &FILES,
             Self::XAsr480 => &ASR_480_FILES,
             Self::ZipformerZh => &ZIPFORMER_ZH_FILES,
+            Self::SenseVoice => &SENSE_FILES,
             Self::R2t2 | Self::Qwen3Asr06b => &[],
             Self::Speaker => &SPEAKER_FILES,
         }
@@ -684,7 +719,10 @@ fn format_device_summary(profile: &DeviceProfile, accelerator: &str) -> String {
         "CPU 推理"
     };
     match profile.memory_gib {
-        Some(mem) => format!("{platform} · {} 核 · {mem} GB 内存 · {accel_label}", profile.cpu_cores),
+        Some(mem) => format!(
+            "{platform} · {} 核 · {mem} GB 内存 · {accel_label}",
+            profile.cpu_cores
+        ),
         None => format!("{platform} · {} 核 · {accel_label}", profile.cpu_cores),
     }
 }
@@ -1214,6 +1252,13 @@ pub(crate) fn acquire(
     model: MeetingSpeechModel,
     path: &Path,
 ) -> Result<Arc<OnlineRecognizer>, String> {
+    match acquire_engine(model, path)? {
+        Recognizer::Online(value) => Ok(value),
+        _ => Err("该模型需使用分段转录".into()),
+    }
+}
+
+fn acquire_engine(model: MeetingSpeechModel, path: &Path) -> Result<Recognizer, String> {
     if !model.installed(path) {
         return Err("请先在「设置 → 会议语音」下载本机转录模型".into());
     }
@@ -1239,8 +1284,12 @@ pub(crate) fn acquire(
     }
 }
 
-fn finish_loading(model: MeetingSpeechModel, path: &Path) -> Result<Arc<OnlineRecognizer>, String> {
-    let result = load(model, path).map(Arc::new);
+fn finish_loading(model: MeetingSpeechModel, path: &Path) -> Result<Recognizer, String> {
+    let result = if model == MeetingSpeechModel::SenseVoice {
+        checked_load(model, path, sensevoice::load).map(|r| Recognizer::Sense(Arc::new(r)))
+    } else {
+        load(model, path).map(|r| Recognizer::Online(Arc::new(r)))
+    };
     let mut engine = ENGINE.lock().map_err(|_| "语音引擎状态不可用")?;
     engine.state = match &result {
         Ok(recognizer) => Engine::Ready(recognizer.clone()),
@@ -1251,6 +1300,14 @@ fn finish_loading(model: MeetingSpeechModel, path: &Path) -> Result<Arc<OnlineRe
 }
 
 fn load(model: MeetingSpeechModel, path: &Path) -> Result<OnlineRecognizer, String> {
+    checked_load(model, path, |path| load_online(model, path))
+}
+
+fn checked_load<T>(
+    model: MeetingSpeechModel,
+    path: &Path,
+    create: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = model_read_lock(path)?;
     {
         let download = model.download().lock().map_err(|_| "模型下载状态不可用")?;
@@ -1259,9 +1316,6 @@ fn load(model: MeetingSpeechModel, path: &Path) -> Result<OnlineRecognizer, Stri
         }
     }
     let files = model.files();
-    let [encoder, decoder, joiner, tokens] = files else {
-        return Err("本机流式转录模型格式无效".into());
-    };
     if !has_files(path, files) {
         return Err("请先在「设置 → 会议语音」下载本机转录模型".into());
     }
@@ -1274,6 +1328,14 @@ fn load(model: MeetingSpeechModel, path: &Path) -> Result<OnlineRecognizer, Stri
         }
         return Err(error);
     }
+    create(path)
+}
+
+fn load_online(model: MeetingSpeechModel, path: &Path) -> Result<OnlineRecognizer, String> {
+    let files = model.files();
+    let [encoder, decoder, joiner, tokens] = files else {
+        return Err("本机流式转录模型格式无效".into());
+    };
     let file_path = |file: &ModelFile| path.join(file.name).into_os_string().into_string().ok();
     let mut config = OnlineRecognizerConfig {
         enable_endpoint: true,
@@ -1373,8 +1435,12 @@ mod tests {
         .unwrap();
         assert!(matches!(saved.mode, SpeechMode::Api { .. }));
         assert!(saved.input_device_id.is_none());
+        assert!(saved.summary_model_id.is_none());
+        let api = serde_json::json!({"mode":"api","modelId":"speech","summaryModelId":"minutes"});
+        let prefs: SpeechPreferences = serde_json::from_value(api.clone()).unwrap();
+        assert_eq!(serde_json::to_value(prefs).unwrap(), api);
 
-        let expected = serde_json::json!({"mode": "local", "inputDeviceId": "fixture-mic"});
+        let expected = serde_json::json!({"mode": "local", "inputDeviceId": "fixture-mic", "summaryModelId": "minutes"});
         let saved: SpeechPreferences = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(
             saved.local_model_id.unwrap_or_default(),
@@ -1386,6 +1452,7 @@ mod tests {
             "transcription",
             "x-asr-480",
             "zipformer-zh",
+            "sensevoice",
             "r2t2",
             "qwen3-asr-0.6b",
         ] {

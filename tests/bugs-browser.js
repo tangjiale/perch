@@ -61,7 +61,18 @@
       "禅道地址：https://invalid.example/zentao/index.php?m=bug&f=view&bugID=100",
       "bugId：100", "标题：登录页面测试 BUG", "复现步骤：",
       "图片：https://invalid.example/zentao/index.php?m=file&f=read&fileID=708",
-    ].join("\n"), "复制 BUG 信息和附件地址，保持详情打开");
+      "",
+      "历史记录：",
+      "1. 2026-09-08 09:00:00 测试用户（tester） 备注：创建问题",
+      "2. 2026-09-08 10:00:00 吴敏政（wuminzheng） 备注：请处理知识库接入",
+      "3. 2026-09-09 11:00:00 测试用户（tester） 备注：",
+      "  仅支持 dify",
+      "  后续扩展其他知识库",
+      "  提示文字重复，取消箭头部分",
+      "  图片：https://invalid.example/zentao/index.php?m=file&f=read&fileID=768",
+      "  图片：https://history-tracking.invalid/pixel",
+      "  外部链接",
+    ].join("\n"), "复制 BUG 信息和附件地址及历史备注，保持详情打开");
     await new Promise(resolve => setTimeout(resolve, 2100));
     check(!tip().textContent, "成功提示自动消失");
     navigator.clipboard.writeText = async () => { throw Error("denied"); };

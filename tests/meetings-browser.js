@@ -32,6 +32,29 @@
   button("会议脑图").click();
   await tick();
   assert(document.querySelector('svg[aria-label="会议脑图"] path') && document.querySelectorAll('svg[aria-label="会议脑图"] text').length === 7, "脑图渲染完整节点与关系线");
+  const map = document.querySelector(".meeting-map");
+  const svg = map.querySelector("svg");
+  map.style.maxHeight = "120px";
+  map.style.maxWidth = "320px";
+  map.scrollTo(70, 60);
+  assert(map.scrollTop > 0 && map.scrollLeft > 0, "脑图画布可独立横向和纵向滚动");
+  const click = HTMLAnchorElement.prototype.click;
+  let png;
+  try {
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download.endsWith(".png")) png = fetch(this.href).then(r => r.blob());
+    };
+    button("导出 PNG").click();
+    for (let n = 0; n < 40 && !png; n++) await tick();
+    const blob = await png;
+    assert(blob?.type === "image/png", "PNG 下载格式正确");
+    const bitmap = await createImageBitmap(blob);
+    assert(bitmap.width === svg.width.baseVal.value * 2 && bitmap.height === svg.height.baseVal.value * 2, "导出完整脑图，不裁切为可视区域");
+    bitmap.close();
+  } finally {
+    HTMLAnchorElement.prototype.click = click;
+    map.removeAttribute("style");
+  }
   const search = document.querySelector('[aria-label="搜索会议"]');
   fill(search, "不存在的会议");
   await tick();

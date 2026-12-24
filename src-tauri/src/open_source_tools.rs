@@ -16,8 +16,8 @@ const CATEGORY_CONFLICT: &str = "此分类已被修改或删除，请刷新后�
 const CATEGORY_MISSING: &str = "所选分类已不存在，请刷新后重新选择。";
 const CATEGORY_DUPLICATE: &str = "已有同名分类，请使用其他名称。";
 const MAX_LOGO_LEN: usize = 3 * 1024 * 1024;
-const MAX_MARKDOWN_LEN: usize = 8 * 1024 * 1024;
-const VALID_KINDS: [&str; 4] = ["opensource", "plugin", "software", "tool"];
+const MAX_EXPORT_LEN: usize = 8 * 1024 * 1024;
+const VALID_KINDS: [&str; 6] = ["opensource", "plugin", "software", "tool", "mcp", "skill"];
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,11 +128,27 @@ fn validate_logo(logo: &str) -> Result<String, String> {
     if trimmed.len() > MAX_LOGO_LEN {
         return Err("图标数据超过 3 MB 限制。".into());
     }
-    let valid_prefix = ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix));
+    if let Some(encoded) = trimmed.strip_prefix("data:image/svg+xml;base64,") {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| "SVG 图标编码无效。".to_string())?;
+        if !crate::website_icon::is_safe_svg(&bytes) {
+            return Err("SVG 图标包含不安全内容或格式无效。".into());
+        }
+        return Ok(trimmed.to_string());
+    }
+    let valid_prefix = [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+        "data:image/x-icon;base64,",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix));
     if !valid_prefix {
-        return Err("图标仅支持 PNG、JPEG 或 WebP 的本地图片数据。".into());
+        return Err("图标仅支持 PNG、JPEG、WebP、GIF、ICO 或 SVG 的本地图片数据。".into());
     }
     Ok(trimmed.to_string())
 }
@@ -365,9 +381,13 @@ fn delete_category(conn: &mut Connection, id: &str, revision: i64) -> Result<(),
     tx.commit().map_err(|e| e.to_string())
 }
 
-fn write_markdown_atomic(destination: &Path, content: &str) -> Result<(), String> {
-    if content.len() > MAX_MARKDOWN_LEN {
+fn write_export_atomic(destination: &Path, content: &str) -> Result<(), String> {
+    if content.len() > MAX_EXPORT_LEN {
         return Err("导出内容超过 8 MB 限制。".into());
+    }
+    let extension = destination.extension().and_then(|v| v.to_str()).unwrap_or_default();
+    if !extension.eq_ignore_ascii_case("md") && !extension.eq_ignore_ascii_case("html") {
+        return Err("请选择 .md 或 .html 文件。".into());
     }
     if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() {
@@ -470,7 +490,7 @@ pub fn delete_open_source_tool_category(
 }
 
 #[tauri::command]
-pub fn export_open_source_tools_markdown(
+pub fn export_open_source_tools(
     destination: String,
     content: String,
 ) -> Result<(), String> {
@@ -478,7 +498,7 @@ pub fn export_open_source_tools_markdown(
     if destination.trim().is_empty() {
         return Err("请选择有效的导出文件路径。".into());
     }
-    write_markdown_atomic(dest, &content)
+    write_export_atomic(dest, &content)
 }
 
 #[cfg(test)]
@@ -574,10 +594,22 @@ mod tests {
         assert!(validate_url("https://github.com/tauri-apps/tauri").is_ok());
         assert!(validate_url("javascript:alert(1)").is_err());
         assert!(validate_url("https://user:pass@example.com").is_err());
-        assert!(validate_logo("data:image/svg+xml;base64,AAAA").is_err());
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let safe_svg = format!(
+            "data:image/svg+xml;base64,{}",
+            STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+        );
+        let unsafe_svg = format!(
+            "data:image/svg+xml;base64,{}",
+            STANDARD.encode(b"<svg><script>alert(1)</script></svg>")
+        );
+        assert!(validate_logo(&safe_svg).is_ok());
+        assert!(validate_logo(&unsafe_svg).is_err());
         assert!(validate_logo("https://evil.example/a.png").is_err());
         assert!(validate_logo("").is_ok());
         assert!(validate_logo("data:image/webp;base64,UklGR").is_ok());
+        assert!(validate_logo("data:image/gif;base64,R0lGOD").is_ok());
+        assert!(validate_logo("data:image/x-icon;base64,AAABAA").is_ok());
 
         let (_dir, store) = open_store();
         let mut conn = store.conn.lock().unwrap();
@@ -601,12 +633,16 @@ mod tests {
     }
 
     #[test]
-    fn export_markdown_writes_atomically() {
+    fn export_writes_markdown_and_html_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("exports").join("tools.md");
-        write_markdown_atomic(&path, "# 开源工具\n\n- [Tauri](https://tauri.app)\n").unwrap();
+        write_export_atomic(&path, "# 开源工具\n\n- [Tauri](https://tauri.app)\n").unwrap();
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.contains("# 开源工具"));
         assert!(saved.contains("Tauri"));
+        let html = path.with_extension("html");
+        write_export_atomic(&html, "<h1>清单</h1>").unwrap();
+        assert_eq!(fs::read_to_string(html).unwrap(), "<h1>清单</h1>");
+        assert!(write_export_atomic(&path.with_extension("js"), "invalid").is_err());
     }
 }

@@ -200,17 +200,31 @@
   HTMLMediaElement.prototype.play = async function () {
     window.__lastPlayedTime = this.currentTime;
   };
-  field("从 00:24 回听").click();
-  await until(
-    () => Math.abs(window.__lastPlayedTime - 24) < 0.1,
-    "回听未定位到24秒",
-  );
+  for (const [time, duration] of [["00:24", 10], ["00:12", 11]]) {
+    const trigger = field(`从 ${time} 回听`);
+    assert(trigger.querySelector(".meeting-segment-duration")?.textContent === `· ${duration} 秒`, "按片段起止时间显示时长");
+    const row = trigger.closest(".meeting-segment");
+    window.__lastPlayedTime = undefined;
+    trigger.click();
+    await until(() => window.__lastPlayedTime === 0, "本段从头播放");
+    const player = row.querySelector("audio");
+    const link = row.querySelector("a[download]");
+    assert(player?.duration === duration && link?.href === player.src &&
+      document.querySelectorAll(".meeting-audio").length === 1, "仅当前片段显示播放器与同一段 WAV 下载");
+  }
+  const clip = field("片段录音播放器");
+  let stopped = false;
+  clip.pause = () => { stopped = true; };
+  field("关闭片段播放器").click();
+  await until(() => !document.querySelector(".meeting-clip"));
+  assert(stopped && !clip.isConnected, "关闭片段时停止播放并收起下载入口");
+  window.__lastPlayedTime = undefined;
   field("从 00:12 回听").click();
-  await until(() => Math.abs(window.__lastPlayedTime - 12) < 0.1);
-  assert(
-    calls("meeting_audio").length === 1,
-    "回听按片段定位并复用整场录音缓存",
-  );
+  await until(() => window.__lastPlayedTime === 0);
+  assert(field("片段录音播放器")?.duration === 11, "关闭后可重新播放同一片段");
+  button("播放 / 下载录音").click();
+  await until(() => field("会议录音播放器")?.duration === 60);
+  assert(!document.querySelector(".meeting-clip"), "整场播放与片段播放互斥");
 
   button("继续录音").click();
   await until(() => !!button("结束录音"));
@@ -263,9 +277,9 @@
   const speakerToggle = () => document.querySelector(".meeting-speech-speaker-toggle input");
   const recommended = modelCard("r2t2").querySelector("h3");
   assert(modelCard("qwen3-asr-0.6b") && modelCard("x-asr-480") && modelCard("zipformer-zh") &&
-    recommended.textContent.includes("有道 Confucius4-R2T2") &&
+    modelCard("sensevoice") && recommended.textContent.includes("有道 Confucius4-R2T2") &&
     recommended.querySelector(".meeting-speech-recommended")?.textContent === "推荐",
-    "五款模型分别展示，推荐标签位于有道 Confucius4-R2T2 标题旁");
+    "六款模型分别展示，推荐标签位于有道 Confucius4-R2T2 标题旁");
   assert(localModelField().textContent.includes("X-ASR 160 ms") && selectedModel() === "transcription" &&
     !window.__meetingSpeechPreferences.localModelId && calls("save_meeting_speech_preferences").length === 0,
     "打开旧设置时仍使用 X-ASR 160 ms，推荐标签不写入偏好");
@@ -274,10 +288,15 @@
   r2t2Download().click();
   assert(modelCard("r2t2").textContent.includes("模拟设备缺少 Vulkan 支持") &&
     calls("install_meeting_speech_model").length === 0, "不支持的设备显示原因并禁用 R2T2 下载");
-  assert(cardOrder() === "r2t2,transcription,qwen3-asr-0.6b,x-asr-480,zipformer-zh",
+  assert(cardOrder() === "r2t2,transcription,qwen3-asr-0.6b,x-asr-480,zipformer-zh,sensevoice",
     "推荐模型置顶，已下载模型紧随其后");
   localModelField().click();
   await until(() => localModelOption("Zipformer 中文"));
+  assert(["分段准实时", "约 239 MB", "普通话、粤语、英语、日语和韩语"].every(
+    (text) => modelCard("sensevoice").textContent.includes(text)) &&
+    field("下载 SenseVoiceSmall INT8") &&
+    localModelOption("SenseVoiceSmall INT8")?.getAttribute("aria-disabled") === "true",
+    "SenseVoice 展示分段方式、大小和语言，未下载时可下载但不可选用");
   const missing = localModelOption("Zipformer 中文");
   missing.click();
   assert(missing.getAttribute("aria-disabled") === "true" &&
@@ -298,6 +317,7 @@
   assert(!window.__micActive, "结束检测释放麦克风");
   await select("meeting-speech-mode", "API 转录");
   await select("meeting-speech-api-model", "支持说话人识别的服务");
+  await select("meeting-summary-model", "会议纪要模型");
   button("保存设置").click();
   await until(() => document.body.textContent.includes("设置已保存"));
   assert(window.__meetingSpeechPreferences.inputDeviceId === "fixture-usb", "输入设备随会议语音设置保存");
@@ -306,6 +326,11 @@
   [...document.querySelectorAll("a")].find((link) => link.textContent === "返回会议").click();
   await until(() => field("录音模式")?.textContent.includes("API 分片转录"));
   assert(!window.__micActive, "离开设置自动结束检测");
+  tab("会议纪要").click();
+  await until(() => field("纪要模型")?.textContent.includes("会议纪要模型"));
+  assert(window.__meetingSpeechPreferences.summaryModelId === "chat", "会议使用保存的非首项纪要模型");
+  tab("转录").click();
+  await tick();
   assert(
     !!button("重新转录并识别人声") && !document.querySelector(".meeting-retranscribe-bar [role=combobox]"),
     "会议页从设置读取所选 API 和说话人能力，无重复的模型选择",
@@ -403,7 +428,7 @@
   Object.assign(window.__speechModels["x-asr-480"], { state: "ready", canUninstall: true });
   await until(() => localModelOption("X-ASR 480 ms")?.getAttribute("aria-disabled") !== "true" &&
     modelCard("x-asr-480").textContent.includes("已安装"));
-  assert(cardOrder() === "r2t2,x-asr-480,qwen3-asr-0.6b,transcription,zipformer-zh",
+  assert(cardOrder() === "r2t2,x-asr-480,qwen3-asr-0.6b,transcription,zipformer-zh,sensevoice",
     "下载完成后选项立即可用，卡片移到未下载模型前面");
   assert(!selectedModel() && calls("prepare_meeting_speech_model").length === warmupCalls &&
     window.__meetingSpeechPreferences.mode === "api", "下载安装完成不会自动选用或预加载模型");
@@ -412,6 +437,7 @@
   button("保存设置").click();
   await until(() => selectedModel() === "x-asr-480" && window.__speechModels["x-asr-480"].runtime === "ready");
   const preferences = calls("save_meeting_speech_preferences").at(-1).args.value;
+  assert(preferences.summaryModelId === "chat", "切换本机转录后仍保留默认纪要模型");
   assert(preferences.localModelId === "x-asr-480" && preferences.localSpeakerDiarization === true &&
     preferences.inputDeviceId === "fixture-usb", "保存分别提交本机模型、说话人开关和麦克风");
 
@@ -441,7 +467,7 @@
   localModelField().click();
   await until(() => localModelOption("X-ASR 480 ms"));
   assert(localModelOption("X-ASR 480 ms").getAttribute("aria-disabled") === "true" &&
-    cardOrder() === "r2t2,qwen3-asr-0.6b,transcription,x-asr-480,zipformer-zh",
+    cardOrder() === "r2t2,qwen3-asr-0.6b,transcription,x-asr-480,zipformer-zh,sensevoice",
     "卸载后恢复禁选并回到未下载组");
   await closeModelOptions();
   window.__workflowChecks = checks;

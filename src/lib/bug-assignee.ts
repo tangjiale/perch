@@ -1,4 +1,4 @@
-import type { ZentaoAssignee, ZentaoBug, ZentaoBugHistory } from "./types";
+import type { ZentaoAssignee, ZentaoBug, ZentaoBugHistory, ZentaoBugHistoryEntry } from "./types";
 
 export interface BugHistoryMeta {
   bugId: string;
@@ -8,6 +8,7 @@ export interface BugHistoryMeta {
   assignedByAccount?: string;
   hasAssignHistory: boolean;
   hasEntries: boolean;
+  entries: ZentaoBugHistoryEntry[];
 }
 
 function trimOrUndefined(value?: string | null): string | undefined {
@@ -30,6 +31,7 @@ export function toBugHistoryMeta(bugId: string, details: ZentaoBugHistory): BugH
     assignedByAccount: trimOrUndefined(details.assignedByAccount),
     hasAssignHistory,
     hasEntries,
+    entries: details.entries,
   };
 }
 

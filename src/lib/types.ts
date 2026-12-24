@@ -145,7 +145,7 @@ export interface SharedTableGroup {
   revision: number;
 }
 export type SharedTableGroupInput = Pick<SharedTableGroup, "name"> & SharedTableWriteVersion;
-export type OpenSourceToolKind = "opensource" | "plugin" | "software" | "tool";
+export type OpenSourceToolKind = "opensource" | "plugin" | "software" | "tool" | "mcp" | "skill";
 export interface OpenSourceTool {
   id: string;
   name: string;

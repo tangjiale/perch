@@ -209,6 +209,8 @@ pub struct SampleRange {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarkRequest {
+    #[serde(default)]
+    single_segment: bool,
     sample_range: Option<SampleRange>,
     segment_id: String,
     start_ms: i64,
@@ -257,7 +259,7 @@ pub async fn meeting_mark_speaker(
                 &store,
                 &id,
                 session_id,
-                &request.segment_id,
+                (&request.segment_id, request.single_segment),
                 (request.start_ms, request.end_ms),
                 &name,
                 names,
@@ -331,9 +333,18 @@ fn mark_saved(
     if (start, end) != (request.start_ms, request.end_ms) {
         return Err("此转录片段已变化，请重新选择".into());
     }
-    let key = match text(segment, "speaker") {
-        "" => {
-            let key = manual_key();
+    let previous = text(segment, "speaker").to_owned();
+    let key = match previous.as_str() {
+        old if old.is_empty() || request.single_segment => {
+            let key = if request.single_segment {
+                single_key()
+            } else {
+                manual_key()
+            };
+            segment
+                .as_object_mut()
+                .ok_or("片段无效")?
+                .remove("speakerCandidate");
             segment["speaker"] = json!(key);
             conn.execute(
                 "UPDATE meeting_segments SET data=?1 WHERE meeting_id=?2 AND id=?3",
@@ -344,9 +355,19 @@ fn mark_saved(
         }
         key => key.to_owned(),
     };
+    let orphaned = request.single_segment
+        && !previous.is_empty()
+        && !meeting["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| text(s, "speaker") == previous);
     let names = meeting["speakerNames"]
         .as_object_mut()
         .ok_or("会议说话人格式无效")?;
+    if orphaned {
+        names.remove(&previous);
+    }
     if !names.contains_key(&key) && names.len() >= MAX_SPEAKER_NAMES {
         return Err("本场会议已达到说话人标记上限".into());
     }
@@ -354,6 +375,10 @@ fn mark_saved(
     stale_analysis(meeting);
     write_metadata(conn, meeting, revision)?;
     Ok((start, end))
+}
+
+pub(crate) fn single_key() -> String {
+    format!("single-speaker:{}", uuid::Uuid::now_v7())
 }
 
 pub(crate) fn manual_key() -> String {
@@ -637,6 +662,7 @@ mod tests {
         )
         .unwrap();
         let request = MarkRequest {
+            single_segment: false,
             sample_range: None,
             segment_id: "segment".into(),
             start_ms: 1_000,
@@ -672,6 +698,26 @@ mod tests {
         assert_eq!(samples[1_000 * 16 - 1], 0.25);
         assert_eq!(samples[1_000 * 16], 0.5);
         assert!(mark_saved(&conn, "meeting", &mut meeting, &request, "迟到的编辑").is_err());
+        super::super::insert_segment(
+            &conn,
+            "meeting",
+            &json!({"id":"other","startMs":3600,"endMs":4000,"text":"另一段","speaker":key}),
+            None,
+        )
+        .unwrap();
+        let mut saved = read(&conn, "meeting").unwrap();
+        let single = MarkRequest {
+            revision: Some(2),
+            single_segment: true,
+            ..request
+        };
+        mark_saved(&conn, "meeting", &mut saved, &single, "另一人").unwrap();
+        let result = read(&conn, "meeting").unwrap();
+        let isolated = text(&result["segments"][0], "speaker");
+        assert!(isolated.starts_with("single-speaker:"));
+        assert_eq!(result["speakerNames"][isolated], "另一人");
+        assert_eq!(result["segments"][1]["speaker"], key);
+        assert_eq!(result["speakerNames"][key], "林晓");
     }
 
     #[test]

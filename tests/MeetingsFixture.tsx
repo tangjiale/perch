@@ -8,6 +8,7 @@ import { emptySnapshot } from "../src/lib/api";
 import "../src/styles.css";
 import "../src/glass.css";
 import "../src/theme.css";
+import "../src/liquid-motion.css";
 const base = { revision: 1, createdAt: 1, updatedAt: 1 };
 const fixtureData: Snapshot = {
   ...emptySnapshot,
@@ -41,6 +42,15 @@ const fixtureData: Snapshot = {
       enabled: true,
       capability: "speech",
       speechMode: "diarization",
+    },
+    {
+      ...base,
+      id: "summary-alt",
+      name: "备用文本模型",
+      providerId: "p",
+      remoteModelId: "alternate",
+      enabled: true,
+      capability: "chat",
     },
     {
       ...base,

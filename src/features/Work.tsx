@@ -61,7 +61,7 @@ import { useExpiryRefresh } from "../lib/use-expiry-refresh";
 import { buildBugStatistics } from "../lib/bug-statistics";
 import { taskPageKey, taskPageSize } from "../lib/task-page";
 import type { TaskPageStatus } from "../lib/task-page";
-import { retryWhileSyncing } from "../lib/sync-retry";
+import { isSyncBusyError, retryWhileSyncing } from "../lib/sync-retry";
 import { useLoadMoreSentinel, useTaskPage } from "./useTaskPages";
 import type { TaskPageState } from "./useTaskPages";
 import {
@@ -878,6 +878,13 @@ export default function Work({
   const [moveError, setMoveError] = useState("");
   const syncLock = useRef(false);
   const [syncing, setSyncing] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [syncError, setSyncError] = useState("");
   const connection = data.connections[0];
   const taskViewKey = `perch:task-view:${workspaceId}`;
@@ -1075,22 +1082,32 @@ export default function Work({
     setSyncing(true);
     setSyncError("");
     try {
-      const result = await command<string>("zentao_sync", {
-        connectionId: connection.id,
-      });
+      const result = await retryWhileSyncing(
+        () =>
+          command<string>("zentao_sync", {
+            connectionId: connection.id,
+          }),
+        { aborted: () => !mounted.current },
+      );
+      if (!mounted.current) return;
       setUndo(null);
       try {
         await refreshTaskData();
       } catch {
-        setSyncError("禅道同步已完成，但任务列表刷新失败，请刷新页面核对结果。");
+        if (mounted.current) {
+          setSyncError("禅道同步已完成，但任务列表刷新失败，请刷新页面核对结果。");
+        }
         return;
       }
-      notify(result || "禅道同步完成", "statusbar");
+      if (mounted.current) notify(result || "禅道同步完成", "statusbar");
     } catch (error) {
-      setSyncError(error instanceof Error ? error.message : String(error));
+      if (!mounted.current && isSyncBusyError(error)) return;
+      if (mounted.current) {
+        setSyncError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       syncLock.current = false;
-      setSyncing(false);
+      if (mounted.current) setSyncing(false);
     }
   }
   async function move(event: DragEndEvent) {
@@ -1415,7 +1432,7 @@ export default function Work({
                 title={!connection?.enabled ? "请先在设置中配置并启用禅道连接" : "同步禅道项目与我负责的执行"}
                 onClick={() => void syncZentao()}
               >
-                <RefreshCw size={16} />
+                <RefreshCw size={16} className={syncing ? "icon-spin" : undefined} />
                 {syncing ? "正在同步…" : "同步禅道"}
               </button>
               <button className="primary" disabled={moving || syncing} onClick={() => openTask(blankTask())}>
@@ -1576,6 +1593,13 @@ export function Projects({
     [task, setTask] = useState<Task | null>(null);
   const syncLock = useRef(false);
   const [syncing, setSyncing] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [syncError, setSyncError] = useState("");
   const connection = data.connections.find((c) => c.enabled) || data.connections[0];
   const taskCounts = new Map<string, Record<TaskStatus, number>>();
@@ -1629,21 +1653,31 @@ export function Projects({
     setSyncing(true);
     setSyncError("");
     try {
-      const result = await command<string>("zentao_sync", {
-        connectionId: connection.id,
-      });
+      const result = await retryWhileSyncing(
+        () =>
+          command<string>("zentao_sync", {
+            connectionId: connection.id,
+          }),
+        { aborted: () => !mounted.current },
+      );
+      if (!mounted.current) return;
       try {
         await refreshTaskSnapshot(refresh);
       } catch {
-        setSyncError("禅道同步已完成，但项目列表刷新失败，请刷新页面核对结果。");
+        if (mounted.current) {
+          setSyncError("禅道同步已完成，但项目列表刷新失败，请刷新页面核对结果。");
+        }
         return;
       }
-      notify(result || "禅道项目同步完成", "statusbar");
+      if (mounted.current) notify(result || "禅道项目同步完成", "statusbar");
     } catch (e) {
-      setSyncError(e instanceof Error ? e.message : String(e));
+      if (!mounted.current && isSyncBusyError(e)) return;
+      if (mounted.current) {
+        setSyncError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       syncLock.current = false;
-      setSyncing(false);
+      if (mounted.current) setSyncing(false);
     }
   }
   async function save(e: React.FormEvent) {
@@ -1679,7 +1713,7 @@ export function Projects({
             title={!connection?.enabled ? "请先在设置中配置并启用禅道连接" : "同步禅道项目与执行并清理已删除项目"}
             onClick={() => void syncZentaoProjects()}
           >
-            <RefreshCw size={16} />
+            <RefreshCw size={16} className={syncing ? "icon-spin" : undefined} />
             {syncing ? "正在同步…" : "同步禅道项目"}
           </button>
           <button

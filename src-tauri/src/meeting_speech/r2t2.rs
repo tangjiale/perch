@@ -220,6 +220,32 @@ pub(crate) struct Stream {
 impl Stream {
     // 调用方持有模型目录读锁直到会话结束，避免使用中的文件被移除。
     pub(crate) fn start(engine_model: AudioCppModel, path: &Path) -> Result<Self, String> {
+        Self::start_with(Self::prepare(engine_model, path)?)
+    }
+
+    // 会后按语音窗口同步消费，复用校验及解包结果，不把长录音塞入实时队列。
+    pub(crate) fn batch(
+        engine_model: AudioCppModel,
+        path: &Path,
+    ) -> Result<impl Fn(&[u8], &AtomicBool) -> Result<String, String> + 'static, String> {
+        let start = Self::prepare(engine_model, path)?;
+        Ok(move |pcm: &[u8], cancelled: &AtomicBool| {
+            if pcm.len() > WINDOW_LIMIT_BYTES {
+                return Err("会后转写音频窗口过长".into());
+            }
+            let mut child = start(cancelled)?;
+            for packet in pcm.chunks(PACKET_BYTES) {
+                child.feed_pcm(packet)?;
+            }
+            child.finish(cancelled)?;
+            Ok(child.take_delta())
+        })
+    }
+
+    fn prepare(
+        engine_model: AudioCppModel,
+        path: &Path,
+    ) -> Result<impl Fn(&AtomicBool) -> Result<Process, String> + Send + 'static, String> {
         let name = engine_model.display_name();
         let weights = engine_model.weights();
         let (archive, backend) = runtime().ok_or_else(|| format!("当前设备不支持 {name}"))?;
@@ -235,7 +261,7 @@ impl Stream {
         let directory = tempfile::tempdir().map_err(|_| "无法创建语音运行临时目录")?;
         unpack_runtime(&path.join(archive.name), directory.path())?;
         let exe = find_executable(directory.path(), 3)?;
-        Self::start_with(move |cancelled| {
+        Ok(move |cancelled: &AtomicBool| {
             create_process(
                 engine_model,
                 &exe,

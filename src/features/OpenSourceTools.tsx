@@ -34,13 +34,14 @@ import {
   collectAllTags,
   compactDisplayUrl,
   filterOpenSourceTools,
+  formatOpenSourceToolsHtml,
   formatOpenSourceToolsMarkdown,
   normalizeTags,
-  OPEN_SOURCE_TOOL_KIND_LABEL,
-  OPEN_SOURCE_TOOL_KINDS,
+  reservedCategoryName,
+  toolCategoryFields,
+  toolCategoryNames,
   parseTagInput,
   safeWebUrl,
-  UNGROUPED_CATEGORY,
 } from "../lib/open-source-tools";
 import "./open-source-tools.css";
 
@@ -56,6 +57,8 @@ const KIND_ICON: Record<OpenSourceToolKind, typeof GitBranch> = {
   plugin: Puzzle,
   software: AppWindow,
   tool: Wrench,
+  mcp: Package,
+  skill: Puzzle,
 };
 
 function emptyDraft(): OpenSourceToolInput {
@@ -102,7 +105,6 @@ export default function OpenSourceTools({
     enabled: Boolean(workspaceId),
   });
 
-  const [kindFilter, setKindFilter] = useState<OpenSourceToolKind | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [tagFilter, setTagFilter] = useState("");
   const [favoriteOnly, setFavoriteOnly] = useState(false);
@@ -125,19 +127,19 @@ export default function OpenSourceTools({
   const [categoryModalError, setCategoryModalError] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [exportScope, setExportScope] = useState<"filtered" | "all">("filtered");
+  const [exportFormat, setExportFormat] = useState<"Markdown" | "HTML">("Markdown");
   const [exportBusy, setExportBusy] = useState(false);
 
   const categoryNames = useMemo(
-    () => new Map(categories.map((item) => [item.id, item.name])),
+    () => toolCategoryNames(categories),
     [categories],
   );
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const tool of tools) {
-      if (tool.categoryId) {
-        counts.set(tool.categoryId, (counts.get(tool.categoryId) ?? 0) + 1);
-      }
+      const id = tool.categoryId ?? tool.kind;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
     }
     return counts;
   }, [tools]);
@@ -151,7 +153,6 @@ export default function OpenSourceTools({
       filterOpenSourceTools(
         tools,
         {
-          kind: kindFilter,
           categoryId: categoryFilter,
           tag: tagFilter,
           favoriteOnly,
@@ -159,7 +160,7 @@ export default function OpenSourceTools({
         },
         categoryNames,
       ),
-    [tools, kindFilter, categoryFilter, tagFilter, favoriteOnly, effectiveQuery, categoryNames],
+    [tools, categoryFilter, tagFilter, favoriteOnly, effectiveQuery, categoryNames],
   );
 
   const saveToolMutation = useMutation({
@@ -207,13 +208,15 @@ export default function OpenSourceTools({
   });
 
   const saveCategoryMutation = useMutation({
-    mutationFn: (input: { name: string; id?: string; revision?: number }) =>
-      api.saveOpenSourceToolCategory(
+    mutationFn: (input: { name: string; id?: string; revision?: number }) => {
+      if (reservedCategoryName(input.name)) throw new Error("该名称已用于默认分类，请换一个名称");
+      return api.saveOpenSourceToolCategory(
         workspaceId,
         input.id && input.revision
           ? { id: input.id, revision: input.revision, name: input.name }
           : { name: input.name },
-      ),
+      );
+    },
     onSuccess: async (_saved, variables) => {
       await client.invalidateQueries({ queryKey: categoriesKey });
       setNewCategoryName("");
@@ -238,14 +241,15 @@ export default function OpenSourceTools({
         current && current.categoryId === cat.id ? { ...current, categoryId: null } : current,
       );
       setCategoryModalError("");
-      notify("分类已删除，原有条目已归为未分类");
+      notify("分类已删除，原有条目已回到默认分类");
     },
     onError: (err) => setCategoryModalError((err as Error).message),
   });
 
   function openCreate() {
     setDraftSession((n) => n + 1);
-    setDraft(emptyDraft());
+    const initial = emptyDraft();
+    setDraft(categoryFilter ? { ...initial, ...toolCategoryFields(categoryFilter, "tool") } : initial);
     setTagText("");
     setFormError("");
   }
@@ -330,35 +334,45 @@ export default function OpenSourceTools({
     }
   }
 
-  const exportMarkdown = useMemo(() => {
+  const isHtml = exportFormat === "HTML";
+  const extension = isHtml ? "html" : "md";
+  const exportCopyKey = `export-${extension}-${exportScope}`;
+  const exportContent = useMemo(() => {
+    if (!exportOpen) return "";
     const source = exportScope === "filtered" ? filteredTools : tools;
     const title = exportScope === "filtered" && source.length !== tools.length
       ? "开源工具清单（筛选结果）"
       : "开源工具清单";
-    return formatOpenSourceToolsMarkdown(source, categories, title);
-  }, [exportScope, filteredTools, tools, categories]);
+    const format = isHtml ? formatOpenSourceToolsHtml : formatOpenSourceToolsMarkdown;
+    return format(source, categories, title);
+  }, [exportOpen, isHtml, exportScope, filteredTools, tools, categories]);
 
-  async function handleSaveMarkdownFile() {
+  async function handleSaveExport() {
+    const filename = `open-source-tools.${extension}`;
     setExportBusy(true);
     try {
       if (native) {
         const destination = await saveFileDialog({
-          title: "导出开源工具 Markdown 清单",
-          defaultPath: "open-source-tools.md",
-          filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+          title: `导出开源工具 ${exportFormat} 清单`,
+          defaultPath: filename,
+          filters: [{ name: `${exportFormat} 文件`, extensions: [extension] }],
         });
         if (!destination) return;
-        await api.exportOpenSourceToolsMarkdown(destination, exportMarkdown);
-        notify("Markdown 清单已导出");
+        if (!destination.toLowerCase().endsWith(`.${extension}`)) {
+          notify(`请将文件保存为 .${extension} 格式`);
+          return;
+        }
+        await api.exportOpenSourceTools(destination, exportContent);
+        notify(`${exportFormat} 清单已导出`);
       } else {
-        const blob = new Blob([exportMarkdown], { type: "text/markdown;charset=utf-8" });
+        const blob = new Blob([exportContent], { type: isHtml ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8" });
         const href = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
         anchor.href = href;
-        anchor.download = "open-source-tools.md";
+        anchor.download = filename;
         anchor.click();
         URL.revokeObjectURL(href);
-        notify("已触发 Markdown 文件下载");
+        notify(`已触发 ${exportFormat} 文件下载`);
       }
     } catch (err) {
       notify((err as Error).message || "导出失败");
@@ -367,19 +381,11 @@ export default function OpenSourceTools({
     }
   }
 
-  const categoryFilterOptions = [
-    { value: "", label: "全部分类" },
-    { value: UNGROUPED_CATEGORY, label: "未分类" },
-    ...categories.map((item) => ({ value: item.id, label: item.name })),
-  ];
-
-  const categorySelectOptions = [
-    { value: "", label: "未分类" },
-    ...categories.map((item) => ({ value: item.id, label: item.name })),
-  ];
+  const customCategories = new Map(categories.map((cat) => [cat.id, cat]));
+  const categorySelectOptions = Array.from(categoryNames, ([value, label]) => ({ value, label }));
 
   const hasFilters =
-    kindFilter !== "all" || Boolean(categoryFilter) || Boolean(tagFilter) || favoriteOnly || Boolean(effectiveQuery);
+    Boolean(categoryFilter) || Boolean(tagFilter) || favoriteOnly || Boolean(effectiveQuery);
 
   return (
     <div className="ost-page">
@@ -389,26 +395,26 @@ export default function OpenSourceTools({
         </div>
       )}
 
-      <div className="ost-toolbar">
+      <div className="ost-toolbar ost-main-toolbar">
         <div className="ost-toolbar-left">
-          <div className="segmented" role="tablist" aria-label="类型筛选">
+          <div className="segmented" role="tablist" aria-label="分类筛选">
             <button
               type="button"
               role="tab"
-              aria-selected={kindFilter === "all"}
-              className={kindFilter === "all" ? "active" : ""}
-              onClick={() => setKindFilter("all")}
+              aria-selected={!categoryFilter}
+              className={!categoryFilter ? "active" : ""}
+              onClick={() => setCategoryFilter("")}
             >
               全部
             </button>
-            {OPEN_SOURCE_TOOL_KINDS.map((item) => (
+            {categorySelectOptions.map((item) => (
               <button
                 key={item.value}
                 type="button"
                 role="tab"
-                aria-selected={kindFilter === item.value}
-                className={kindFilter === item.value ? "active" : ""}
-                onClick={() => setKindFilter(item.value)}
+                aria-selected={categoryFilter === item.value}
+                className={categoryFilter === item.value ? "active" : ""}
+                onClick={() => setCategoryFilter(item.value)}
               >
                 {item.label}
               </button>
@@ -424,15 +430,6 @@ export default function OpenSourceTools({
             <Star size={14} fill={favoriteOnly ? "currentColor" : "none"} />
             收藏
           </button>
-
-          <div className="ost-category-select">
-            <GlassSelect
-              aria-label="按分类筛选"
-              value={categoryFilter}
-              options={categoryFilterOptions}
-              onValueChange={setCategoryFilter}
-            />
-          </div>
 
           <label className="ost-search-box" aria-label="搜索开源工具">
             <Search size={14} aria-hidden="true" />
@@ -464,7 +461,7 @@ export default function OpenSourceTools({
             }}
           >
             <FileDown size={15} />
-            导出 Markdown
+            导出
           </button>
           <button type="button" className="primary" onClick={openCreate}>
             <Plus size={15} />
@@ -540,7 +537,7 @@ export default function OpenSourceTools({
         <div className="ost-grid">
           {filteredTools.map((item) => {
             const Icon = KIND_ICON[item.kind];
-            const catName = item.categoryId ? categoryNames.get(item.categoryId) : undefined;
+            const catName = categoryNames.get(item.categoryId ?? item.kind);
             const validUrl = safeWebUrl(item.url);
             return (
               <article className="ost-card" key={item.id}>
@@ -560,10 +557,9 @@ export default function OpenSourceTools({
                       <ExternalLink size={13} aria-hidden="true" />
                     </button>
                     <div className="ost-badges">
-                      <span className={`ost-badge kind-${item.kind}`}>
-                        {OPEN_SOURCE_TOOL_KIND_LABEL[item.kind]}
+                      <span className={item.categoryId ? "ost-badge" : `ost-badge kind-${item.kind}`}>
+                        {catName}
                       </span>
-                      {catName && <span className="ost-badge">{catName}</span>}
                     </div>
                   </div>
                   <button
@@ -674,44 +670,30 @@ export default function OpenSourceTools({
               />
             </label>
 
-            <div className="ost-form-row">
-              <label>
-                类型
+            <label>
+              分类
+              <div className="ost-category-field">
                 <GlassSelect
-                  aria-label="类型"
-                  value={draft.kind}
-                  options={OPEN_SOURCE_TOOL_KINDS}
+                  aria-label="分类"
+                  value={draft.categoryId ?? draft.kind}
+                  options={categorySelectOptions}
                   onValueChange={(value) =>
-                    setDraft({ ...draft, kind: value as OpenSourceToolKind })
+                    setDraft({ ...draft, ...toolCategoryFields(value, draft.id ? draft.kind : "tool") })
                   }
                 />
-              </label>
-
-              <label>
-                分类（选填）
-                <div className="ost-category-field">
-                  <GlassSelect
-                    aria-label="分类"
-                    value={draft.categoryId ?? ""}
-                    options={categorySelectOptions}
-                    onValueChange={(value) =>
-                      setDraft({ ...draft, categoryId: value || null })
-                    }
-                  />
-                  <button
-                    type="button"
-                    className="icon-button"
-                    title="管理分类"
-                    onClick={() => {
-                      setCategoryModalError("");
-                      setCategoryModalOpen(true);
-                    }}
-                  >
-                    <FolderCog size={15} />
-                  </button>
-                </div>
-              </label>
-            </div>
+                <button
+                  type="button"
+                  className="icon-button"
+                  title="管理分类"
+                  onClick={() => {
+                    setCategoryModalError("");
+                    setCategoryModalOpen(true);
+                  }}
+                >
+                  <FolderCog size={15} />
+                </button>
+              </div>
+            </label>
 
             <label>
               链接（外部浏览器打开）
@@ -932,92 +914,95 @@ export default function OpenSourceTools({
               </p>
             )}
 
-            {categories.length === 0 ? (
-              <p className="muted">暂无自定义分类</p>
-            ) : (
-              <div className="ost-category-list">
-                {categories.map((cat) => {
-                  const isEditing = editingCategoryId === cat.id;
-                  const count = categoryCounts.get(cat.id) ?? 0;
-                  return (
-                    <div className="ost-category-row" key={cat.id}>
-                      {isEditing ? (
-                        <>
-                          <input
-                            autoFocus
-                            maxLength={48}
-                            value={editingCategoryName}
-                            onChange={(e) => setEditingCategoryName(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="primary"
-                            disabled={
-                              !editingCategoryName.trim() || saveCategoryMutation.isPending
-                            }
-                            onClick={() =>
-                              saveCategoryMutation.mutate({
-                                id: cat.id,
-                                revision: cat.revision,
-                                name: editingCategoryName.trim(),
-                              })
-                            }
-                          >
-                            保存
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingCategoryId(null);
-                              setEditingCategoryName("");
-                            }}
-                          >
-                            取消
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <span className="ost-category-row-name">{cat.name}</span>
-                          <span className="ost-category-row-count">{count} 项</span>
-                          <button
-                            type="button"
-                            className="icon-button"
-                            title={`重命名 ${cat.name}`}
-                            onClick={() => {
-                              setEditingCategoryId(cat.id);
-                              setEditingCategoryName(cat.name);
-                              setCategoryModalError("");
-                            }}
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-button"
-                            title={`删除 ${cat.name}（关联条目会变为未分类）`}
-                            disabled={deleteCategoryMutation.isPending}
-                            onClick={() => deleteCategoryMutation.mutate(cat)}
-                          >
-                            <Trash2 className="danger" size={14} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <div className="ost-category-list">
+              {categorySelectOptions.map(({ value: id, label }) => {
+                const cat = customCategories.get(id);
+                const count = categoryCounts.get(id) ?? 0;
+                return (
+                  <div className="ost-category-row" key={id}>
+                    {cat && editingCategoryId === id ? (
+                      <>
+                        <input
+                          autoFocus
+                          maxLength={48}
+                          value={editingCategoryName}
+                          onChange={(e) => setEditingCategoryName(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={
+                            !editingCategoryName.trim() || saveCategoryMutation.isPending
+                          }
+                          onClick={() =>
+                            saveCategoryMutation.mutate({
+                              id: cat.id,
+                              revision: cat.revision,
+                              name: editingCategoryName.trim(),
+                            })
+                          }
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCategoryId(null);
+                            setEditingCategoryName("");
+                          }}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="ost-category-row-name" title={label}>{label}</span>
+                        <span className="ost-category-row-count">{count} 项</span>
+                        {cat ? (
+                          <>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              title={`重命名 ${cat.name}`}
+                              onClick={() => {
+                                setEditingCategoryId(cat.id);
+                                setEditingCategoryName(cat.name);
+                                setCategoryModalError("");
+                              }}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              title={`删除 ${cat.name}（关联条目会回到默认分类）`}
+                              disabled={deleteCategoryMutation.isPending}
+                              onClick={() => deleteCategoryMutation.mutate(cat)}
+                            >
+                              <Trash2 className="danger" size={14} />
+                            </button>
+                          </>
+                        ) : (
+                          <span className="ost-category-preset">默认</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
             <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-              删除分类后，该分类下的条目会自动归为「未分类」，不会丢失数据。
+              删除自定义分类后，工具会回到原来的默认分类。
             </p>
           </div>
         </Modal>
       )}
 
-      {/* 导出 Markdown 弹窗 */}
+      {/* 导出弹窗 */}
       {exportOpen && (
         <Modal
-          title="导出 Markdown 清单"
+          title="导出开源工具"
+          busy={exportBusy}
           wide
           onClose={() => {
             if (!exportBusy) setExportOpen(false);
@@ -1044,28 +1029,46 @@ export default function OpenSourceTools({
                 全部条目（{tools.length}）
               </button>
             </div>
-            <div className="ost-toolbar-right">
-              <button
-                type="button"
-                onClick={() =>
-                  void copyText(exportMarkdown, "export-md", "已复制 Markdown 清单")
-                }
-              >
-                {copiedId === "export-md" ? <Check size={14} /> : <Copy size={14} />}
-                {copiedId === "export-md" ? "已复制" : "复制 Markdown"}
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={exportBusy}
-                onClick={() => void handleSaveMarkdownFile()}
-              >
-                <FileDown size={14} />
-                {exportBusy ? "正在导出…" : "保存为 .md 文件"}
-              </button>
+            <div className="segmented" role="group" aria-label="导出格式">
+              {(["Markdown", "HTML"] as const).map((format) => (
+                <button
+                  key={format}
+                  type="button"
+                  aria-pressed={exportFormat === format}
+                  className={exportFormat === format ? "active" : ""}
+                  disabled={exportBusy}
+                  onClick={() => setExportFormat(format)}
+                >
+                  {format}
+                </button>
+              ))}
             </div>
           </div>
-          <pre className="ost-export-preview">{exportMarkdown}</pre>
+          {isHtml ? (
+            <iframe className="ost-export-preview" title="HTML 清单预览" sandbox="" srcDoc={exportContent} />
+          ) : (
+            <pre className="ost-export-preview">{exportContent}</pre>
+          )}
+          <div className="ost-toolbar-right ost-export-actions">
+            <button
+              type="button"
+              onClick={() =>
+                void copyText(exportContent, exportCopyKey, `已复制 ${exportFormat} 清单`)
+              }
+            >
+              {copiedId === exportCopyKey ? <Check size={14} /> : <Copy size={14} />}
+              {copiedId === exportCopyKey ? "已复制" : `复制 ${exportFormat}`}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={exportBusy}
+              onClick={() => void handleSaveExport()}
+            >
+              <FileDown size={14} />
+              {exportBusy ? "正在导出…" : `保存为 .${extension} 文件`}
+            </button>
+          </div>
         </Modal>
       )}
     </div>

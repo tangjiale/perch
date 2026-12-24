@@ -74,6 +74,45 @@ async fn limited_body(mut response: Response, limit: usize) -> Result<Vec<u8>, S
     Ok(body)
 }
 
+pub(crate) fn is_safe_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let starts_svg = lower.starts_with("<svg")
+        || (lower.starts_with("<?xml") && lower.contains("<svg"))
+        || (lower.starts_with("<!--") && lower.contains("<svg"));
+    if !starts_svg || !lower.contains("</svg>") {
+        return false;
+    }
+    // 拒绝可执行脚本、外部实体及内联事件处理器，仅允许静态矢量图标。
+    const FORBIDDEN: [&str; 6] = [
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "javascript:",
+        "<!entity",
+        "<!doctype",
+    ];
+    if FORBIDDEN.iter().any(|pattern| lower.contains(pattern)) {
+        return false;
+    }
+    if lower.contains(" onload=")
+        || lower.contains(" onclick=")
+        || lower.contains(" onerror=")
+        || lower.contains(" onmouseover=")
+        || lower.contains("\nonload=")
+        || lower.contains("\nonerror=")
+    {
+        return false;
+    }
+    true
+}
+
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -88,6 +127,8 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
         && u16::from_le_bytes([bytes[4], bytes[5]]) > 0
     {
         Some("image/x-icon")
+    } else if is_safe_svg(bytes) {
+        Some("image/svg+xml")
     } else {
         None
     }
@@ -106,19 +147,9 @@ fn candidates(page_url: &Url, html: &[u8]) -> Vec<Url> {
         }) {
             continue;
         }
-        if element
-            .value()
-            .attr("type")
-            .is_some_and(|mime| mime.eq_ignore_ascii_case("image/svg+xml"))
-        {
-            continue;
-        }
         if let Ok(mut url) = page_url.join(element.value().attr("href").unwrap_or_default()) {
             url.set_fragment(None);
-            if allowed_target(page_url, &url)
-                && !url.path().to_ascii_lowercase().ends_with(".svg")
-                && !result.contains(&url)
-            {
+            if allowed_target(page_url, &url) && !result.contains(&url) {
                 result.push(url);
                 if result.len() == MAX_CANDIDATES - 1 {
                     break;
@@ -256,7 +287,7 @@ mod tests {
             .starts_with("data:image/png;base64,"));
         assert_eq!(
             *seen.lock().unwrap(),
-            vec!["/", "/bad", "/huge", "/favicon.ico"]
+            vec!["/", "/logo.svg", "/bad", "/huge", "/favicon.ico"]
         );
         task.abort();
     }
@@ -307,7 +338,9 @@ mod tests {
         ] {
             assert!(!allowed_target(&origin, &Url::parse(target).unwrap()));
         }
-        assert_eq!(image_mime(b"<svg></svg>"), None);
+        assert_eq!(image_mime(b"<svg></svg>"), Some("image/svg+xml"));
+        assert_eq!(image_mime(b"<svg><script>alert(1)</script></svg>"), None);
+        assert_eq!(image_mime(b"<svg onload=alert(1)></svg>"), None);
         assert_eq!(image_mime(b"GIF89a"), Some("image/gif"));
         assert_eq!(image_mime(b"RIFF\0\0\0\0WEBP"), Some("image/webp"));
         assert_eq!(image_mime(&[0, 0, 1, 0, 1, 0]), Some("image/x-icon"));

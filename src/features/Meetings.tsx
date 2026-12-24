@@ -11,6 +11,7 @@ import {
 import {
   AudioLines,
   BookmarkPlus,
+  Clock3,
   Download,
   FileText,
   GitBranch,
@@ -26,8 +27,11 @@ import {
   Trash2,
   Users,
   WandSparkles,
+  X,
 } from "lucide-react";
 import GlassSelect from "../components/GlassSelect";
+import MeetingGroupList from "./meetings/MeetingGroupList";
+import MeetingRetranscribe from "./meetings/MeetingRetranscribe";
 import Modal from "../components/Modal";
 import MeetingContextFields from "./meetings/MeetingContext";
 import MeetingActions from "./meetings/MeetingActions";
@@ -40,6 +44,7 @@ import { api, native } from "../lib/api";
 import {
   defaultLocalMeetingSpeechModelId,
   eligibleMeetingSpeechModels,
+  eligibleSummaryModels,
   localMeetingSpeechModels,
   type LocalMeetingSpeechModelId,
   type MeetingSpeechPreferences,
@@ -124,10 +129,59 @@ function TranscriptInput(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   }, []);
   return <textarea {...props} ref={input} />;
 }
+async function mindMapPng(svg: string) {
+  const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  const canvas = document.createElement("canvas");
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const { naturalWidth: w, naturalHeight: h } = image;
+    // 小图按两倍分辨率导出，大图限制画布面积和边长，避免 WebKit 分配失败。
+    const scale = Math.min(2, 16384 / Math.max(w, h), Math.sqrt(16000000 / (w * h)));
+    canvas.width = Math.floor(w * scale);
+    canvas.height = Math.floor(h * scale);
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("画布不可用");
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("编码失败")), "image/png"),
+    );
+  } finally {
+    URL.revokeObjectURL(url);
+    canvas.width = canvas.height = 0;
+  }
+}
+
 function MindMap({ root }: { root: MindMapNode }) {
   const l = layoutMindMap(root);
+  const viewport = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  useLayoutEffect(() => {
+    const view = viewport.current;
+    if (view) view.scrollTop = (view.scrollHeight - view.clientHeight) / 2;
+  }, [l.height]);
   return (
-    <div className="meeting-map">
+    <div
+      ref={viewport}
+      className="meeting-map"
+      tabIndex={0}
+      role="region"
+      aria-label="脑图画布，可滚动或拖动查看"
+      onPointerDown={event => {
+        if (event.pointerType === "touch" || !event.isPrimary || event.button !== 0) return;
+        const view = event.currentTarget;
+        view.setPointerCapture(event.pointerId);
+        drag.current = { x: event.clientX + view.scrollLeft, y: event.clientY + view.scrollTop };
+      }}
+      onPointerMove={event => {
+        const view = event.currentTarget;
+        if (!drag.current || !view.hasPointerCapture(event.pointerId)) return;
+        view.scrollLeft = drag.current.x - event.clientX;
+        view.scrollTop = drag.current.y - event.clientY;
+      }}
+      onLostPointerCapture={() => { drag.current = null; }}
+    >
       <svg
         role="img"
         aria-label="会议脑图"
@@ -191,12 +245,15 @@ export default function Meetings({
     [tab, setTab] = useState<"transcript" | "minutes" | "actions" | "map">(
       "transcript",
     );
+  const [exportingPng, setExportingPng] = useState(false);
   const [transcriptSearch, setTranscriptSearch] = useState("");
+  const [editingSpeaker, setEditingSpeaker] = useState<Set<string>>();
   const [speakerFilter, setSpeakerFilter] = useState("all");
   const [speakerDialog, setSpeakerDialog] = useState<
     { workspaceId: string; target?: SpeakerTarget } | undefined
   >();
   const [speakerWarning, setSpeakerWarning] = useState<{ target: SpeakerTarget; message: string }>();
+  const [pendingNameSync, setPendingNameSync] = useState<string>();
   const [diarizing, setDiarizing] = useState<string>();
   const [diarizeSeconds, setDiarizeSeconds] = useState(0);
   useEffect(() => {
@@ -229,6 +286,7 @@ export default function Meetings({
     [realtimeStatus, setRealtimeStatus] = useState(""),
     [chatId, setChatId] = useState(""),
     [deleting, setDeleting] = useState(false),
+    [localReplay, setLocalReplay] = useState<string>(),
     [retranscribing, setRetranscribing] = useState(false),
     [unsavedAudio, setUnsavedAudio] = useState<
       { id: string; base64: string }[]
@@ -241,6 +299,7 @@ export default function Meetings({
     baseDuration = useRef(0),
     audioRef = useRef("");
   const pendingRef = useRef<PendingTranscript[]>([]);
+  const [clipId, setClipId] = useState<string>();
   const audioElement = useRef<HTMLAudioElement>(null);
   const audioRequest = useRef<Promise<string | undefined> | undefined>(
     undefined,
@@ -273,6 +332,7 @@ export default function Meetings({
     setSpeakerStatus(undefined);
     setSpeechStatusFailed(false);
     setSpeechPreferences(undefined);
+    setChatId("");
     setSpeechPreferencesError(false);
     let cancelled = false;
     let timer: number | undefined;
@@ -329,6 +389,8 @@ export default function Meetings({
     };
   }, [pathname, workspaceId]);
   useEffect(() => {
+    setEditingSpeaker(undefined);
+    setChatId("");
     setTranscriptSearch("");
     setSpeakerFilter("all");
     setMarkerText("");
@@ -359,16 +421,12 @@ export default function Meetings({
     { value: "record", label: "仅录音" },
   ];
   useEffect(() => setOnlyRecord(false), [configuredMode, apiSpeechId, localModelId]);
-  const chats = data.models.filter(
-      (m) =>
-        m.enabled &&
-        (m.capability === "chat" || m.capability === "vision") &&
-        data.providers.some((p) => p.id === m.providerId && p.enabled),
-    );
+  const chats = eligibleSummaryModels(data);
   const locked = !!busy || recording || loading || markerSaving;
-  const selectedChat = chats.some((m) => m.id === chatId)
-      ? chatId
-      : chats[0]?.id || "";
+  const preferredChat = chatId || speechPreferences?.summaryModelId;
+  const selectedChat = preferredChat
+    ? chats.find(m => m.id === preferredChat)?.id ?? ""
+    : speechPreferences ? chats[0]?.id ?? "" : "";
   const canStartMode = (!!speechPreferences || speechPreferencesError) &&
     (mode === "record" || configuredReady);
   let localSpeechLabel = "正在检查模型…";
@@ -405,8 +463,15 @@ export default function Meetings({
         const savedText = new Map(draft.baseline.segments.map((segment) => [segment.id, segment.text]));
         const changedText = new Map(draft.value.segments.filter((segment) =>
           savedText.get(segment.id) !== segment.text).map((segment) => [segment.id, segment.text]));
+        const speakerNames = { ...m.speakerNames };
+        for (const [key, name] of Object.entries(draft.value.speakerNames)) {
+          if (draft.baseline.speakerNames[key] !== name && draft.baseline.speakerNames[key] === m.speakerNames[key]) {
+            speakerNames[key] = name;
+          }
+        }
         next = {
           ...m,
+          speakerNames,
           title: draft.value.title !== draft.baseline.title ? draft.value.title : m.title,
           context: draft.value.context !== draft.baseline.context ? draft.value.context : m.context,
           segments: m.segments.map((segment) => changedText.has(segment.id)
@@ -432,6 +497,7 @@ export default function Meetings({
     if (audioRef.current) URL.revokeObjectURL(audioRef.current);
     audioRef.current = "";
     setAudioUrl("");
+    setClipId(undefined);
   }
   async function loadMeetings() {
     const token = epoch.current;
@@ -518,7 +584,16 @@ export default function Meetings({
   async function save() {
     if (!current) return;
     await run("正在保存…", async () => {
-      accept(await api.meetingSave(workspaceId, current));
+      const speakerNames = { ...current.speakerNames };
+      for (const [id, name] of Object.entries(speakerNames)) {
+        if (name === savedNames?.[id]) continue;
+        if (name.trim()) speakerNames[id] = name.trim();
+        else delete speakerNames[id];
+      }
+      const saved = await api.meetingSave(workspaceId, { ...current, speakerNames });
+      accept(saved);
+      setEditingSpeaker(undefined);
+      if (namesEdited && speakerModelReady) setPendingNameSync(saved.id);
       setDirty(false);
     });
   }
@@ -812,30 +887,41 @@ export default function Meetings({
       setRetranscribing(false);
     });
   }
-  async function recognizeSpeakers() {
-    if (!current || !speakerModelReady || dirty || locked || diarizing) return;
+  async function recognizeSpeakers(source = current, syncNames = false) {
+    if (!source || !speakerModelReady || (!syncNames && dirty) || locked || diarizing) return;
     const token = epoch.current;
     const valid = () => mounted.current && epoch.current === token;
     setDiarizeSeconds(0);
-    setDiarizing(current.id);
+    setDiarizing(source.id);
     setError("");
     try {
-      const result = await api.meetingDiarize(workspaceId, current.id, current.revision);
+      const result = await api.meetingDiarize(workspaceId, source.id, source.revision, syncNames);
       if (!valid()) return;
       // 后台识别期间可以浏览其他会议或继续校对。只合并发起时同一版本的草稿。
       const latest = currentRef.current;
-      const draft = latest && latest.id === current.id && latest.revision === current.revision && latest !== current
-        ? { baseline: current, value: latest } : undefined;
+      const draft = latest && latest.id === source.id && latest.revision === source.revision && latest !== source
+        ? { baseline: source, value: latest } : undefined;
       accept(result.meeting, draft);
-      notify(result.assigned ? `已标注 ${result.assigned} 段说话人` : "暂无可新增的说话人标注");
+      if (result.pending) notify(`已匹配 ${result.assigned} 段，另有 ${result.pending} 段待确认`);
+      else if (syncNames) notify(result.assigned ? `已同步本场另外 ${result.assigned} 段发言的姓名` : "未找到可确认的其他匹配发言");
+      else notify(result.assigned ? `已标注 ${result.assigned} 段说话人` : "暂无可新增的说话人标注");
     } catch (error) {
       if (!valid()) return;
-      if (currentRef.current?.id === current.id) fail(error);
+      if (currentRef.current?.id === source.id) fail(syncNames ? `姓名已保留，本场匹配未完成：${String(error)}` : error);
       else notify(String(error));
     } finally {
       if (valid()) setDiarizing(undefined);
     }
   }
+  // 录音期间片段还会重切，等最终转录入库再匹配。连续标记合并为一次最新版本的识别。
+  useEffect(() => {
+    if (!pendingNameSync || activeMode || locked || diarizing || !speakerModelReady) return;
+    const source = meetings.find(m => m.id === pendingNameSync);
+    setPendingNameSync(undefined);
+    if (source?.audioChunks && source.segments.some(s => !s.speaker || !source.speakerNames[s.speaker])) {
+      void recognizeSpeakers(source, true);
+    }
+  }, [pendingNameSync, activeMode, locked, diarizing, speakerModelReady, meetings]);
   function speakerSegment(meeting: Meeting | undefined, target: SpeakerTarget) {
     if (meeting?.id !== target.meetingId) return;
     const saved = meeting.segments.find((segment) => segment.id === target.segmentId);
@@ -882,6 +968,7 @@ export default function Meetings({
       if (!valid()) return;
       accept(result.meeting, draft);
       setSpeakerDialog(undefined);
+      if (speakerModelReady && !choice.singleSegment) setPendingNameSync(target.meetingId);
       setSpeakerWarning(result.warning ? {
         target: { ...target, initialName: choice.name ?? target.initialName, retry: true },
         message: result.warning,
@@ -909,7 +996,7 @@ export default function Meetings({
           ...value,
           analysis:
             m.analysis &&
-            (value.segments ||
+            (value.speakerNames || value.segments ||
               value.context ||
               value.title)
               ? { ...m.analysis, stale: true }
@@ -922,7 +1009,7 @@ export default function Meetings({
   function editContext(value: MeetingContext) {
     edit({ context: value });
   }
-  async function loadAudio(): Promise<string | undefined> {
+  async function loadAudio(segmentId?: string): Promise<string | undefined> {
     if (audioRef.current) return audioRef.current;
     if (audioRequest.current) return audioRequest.current;
     if (!current) return;
@@ -930,7 +1017,7 @@ export default function Meetings({
     const token = epoch.current;
     const generation = audioGeneration.current;
     const request = (async () => {
-      const audio = await api.meetingAudio(workspaceId, meetingId);
+      const audio = await api.meetingAudio(workspaceId, meetingId, undefined, segmentId);
       if (
         !mounted.current ||
         token !== epoch.current ||
@@ -945,6 +1032,7 @@ export default function Meetings({
         new Blob([bytes], { type: audio.mimeType }),
       );
       audioRef.current = url;
+      setClipId(segmentId);
       setAudioUrl(url);
       return url;
     })();
@@ -974,12 +1062,13 @@ export default function Meetings({
       if (mounted.current) notify("录音已定位，请点击播放器继续播放。");
     });
   }
-  async function playSegment(startMs: number) {
+  async function playSegment(startMs: number, segmentId?: string) {
     if (locked || !current?.audioChunks) return;
-    pendingSeek.current = startMs / 1000;
+    if (segmentId !== clipId) clearAudio();
+    pendingSeek.current = segmentId ? 0 : startMs / 1000;
     await run("正在定位录音…", async () => {
       try {
-        if (await loadAudio()) seekAudio();
+        if (await loadAudio(segmentId)) seekAudio();
       } catch (error) {
         pendingSeek.current = undefined;
         throw error;
@@ -1116,6 +1205,8 @@ export default function Meetings({
       .includes(search.toLowerCase()),
   );
   const savedSegments = current?.segments ?? [];
+  const canSyncNames = speakerModelReady && savedSegments.some(s => s.speaker && current?.speakerNames[s.speaker])
+    && savedSegments.some(s => !s.speaker || !current?.speakerNames[s.speaker]);
   const savedSegmentIds = new Set(savedSegments.map((segment) => segment.id));
   const currentPreviews = pendingTranscripts.filter((transcript) => transcript.meetingId === current?.id);
   const pendingSegments = currentPreviews
@@ -1125,31 +1216,56 @@ export default function Meetings({
   const previewBySegment = new Map(currentPreviews.flatMap((preview) =>
     preview.segments.map((segment) => [segment.id, preview] as const)));
   const previewSpeakerNames = Object.assign({}, ...currentPreviews.map((preview) => preview.speakerNames)) as Record<string, string>;
+  const [quickMarking, setQuickMarking] = useState(false);
+  const participantOptions = context.participants.map(person => ({ value: `person:${person}`, label: person }));
+  participantOptions.push({ value: "more", label: "更多标记选项…" });
   const speakerTarget = speakerDialog?.target;
   const speakerDialogVisible = pathname === "/meetings" && speakerDialog?.workspaceId === workspaceId;
-  const canMarkSpeaker = native && !loading && (!busy || busy === "正在保存录音…");
+  const canMarkSpeaker = native && !quickMarking && !loading && (!busy || busy === "正在保存录音…");
+  // 相同姓名只在本场合并展示，保留原始编号以便单独纠正某一段。
   const speakerCounts = new Map<string, number>();
-  for (const segment of transcriptSegments) {
-    const key = segment.speaker ? `speaker:${segment.speaker}` : "unmarked";
+  const groupsByName = new Map<string, string>();
+  const speakerKeys = new Map<string, string>();
+  const groupIds = new Map<string, string[]>();
+  for (const { speaker: id, speakerCandidate } of transcriptSegments) {
+    let key = speakerCandidate ? "candidate" : "unmarked";
+    if (id) {
+      key = speakerKeys.get(id) ?? "";
+      if (!key) {
+        const name = (current?.speakerNames[id] ?? previewSpeakerNames[id] ?? "").trim();
+        // 输入时保留焦点，避免中文输入法组词途中与已有姓名意外合并。
+        const identity = editingSpeaker?.has(id) ? "editing" : name ? `name:${name}` : `id:${id}`;
+        key = groupsByName.get(identity) ?? `speaker:${id}`;
+        groupsByName.set(identity, key);
+        speakerKeys.set(id, key);
+        if (!groupIds.has(key)) groupIds.set(key, []);
+        groupIds.get(key)!.push(id);
+      }
+    }
     speakerCounts.set(key, (speakerCounts.get(key) ?? 0) + 1);
   }
-  const speakerFilterAvailable =
-    speakerFilter === "all" || speakerCounts.has(speakerFilter);
+  const speakerRows = [...groupIds];
+  const savedNames = meetings.find(m => m.id === current?.id)?.speakerNames;
+  const namesEdited = dirty && [...speakerKeys.keys()].some(id =>
+    current?.speakerNames[id] !== savedNames?.[id]);
+  const activeFilter = speakerFilter.startsWith("speaker:")
+    ? speakerKeys.get(speakerFilter.slice(8)) ?? "all"
+    : speakerFilter !== "all" && !speakerCounts.has(speakerFilter) ? "all" : speakerFilter;
   useEffect(() => {
-    if (!speakerFilterAvailable) setSpeakerFilter("all");
-  }, [speakerFilterAvailable]);
+    if (activeFilter !== speakerFilter) setSpeakerFilter(activeFilter);
+  }, [speakerFilter, activeFilter]);
   const segmentSpeakerLabel = (key: string) =>
     key === "unmarked"
-      ? "未标记说话人"
+      ? "未知说话人"
+      : key === "candidate" ? "待确认"
       : current?.speakerNames[key.slice(8)] || previewSpeakerNames[key.slice(8)] ||
         speakerLabel(key.slice(8), transcriptSegments);
   const transcriptQuery = transcriptSearch.trim().toLocaleLowerCase();
   const newestSegments = transcriptSegments
     .filter(
       (segment) =>
-        (speakerFilter === "all" ||
-          (segment.speaker ? `speaker:${segment.speaker}` : "unmarked") ===
-            speakerFilter) &&
+        (activeFilter === "all" ||
+          (segment.speaker ? speakerKeys.get(segment.speaker) : segment.speakerCandidate ? "candidate" : "unmarked") === activeFilter) &&
         segment.text
           .toLocaleLowerCase()
           .includes(transcriptQuery),
@@ -1202,48 +1318,34 @@ export default function Meetings({
             onChange={(e) => setSearch(e.target.value)}
           />
         </label>
-        {native && (
-          <button className="meeting-speaker-manage" onClick={() => setSpeakerDialog({ workspaceId })}>
-            <Users size={15} /> 说话人管理
-          </button>
-        )}
-        <div className="meeting-list">
-          {loading && (
-            <p className="meeting-empty-small" role="status">
-              正在加载会议…
-            </p>
-          )}
-          {loadFailed && (
-            <button onClick={() => void loadMeetings()}>重新加载会议</button>
-          )}
-          {shown.map((m) => (
-            <button
-              disabled={locked || dirty}
-              className={`meeting-list-item ${current?.id === m.id ? "selected" : ""}`}
-              key={m.id}
-              onClick={() => {
-                setCurrent(m);
-                setTab("transcript");
-                setError("");
-                clearAudio();
-              }}
-            >
-              <strong>{m.title}</strong>
-              <span>
-                {new Date(m.createdAt).toLocaleDateString("zh-CN")} ·{" "}
-                {meetingTime(m.durationMs)}
-              </span>
-              <p>
-                {m.analysis?.summary || m.segments[0]?.text || "还没有转录内容"}
-              </p>
+        <MeetingGroupList
+          key={workspaceId}
+          workspaceId={workspaceId}
+          enabled={native}
+          meetings={shown}
+          searching={!!search}
+          selected={current?.id}
+          disabled={locked || dirty}
+          onSelect={m => {
+            setCurrent(m);
+            setTab("transcript");
+            setError("");
+            clearAudio();
+          }}
+          speakerButton={native && (
+            <button onClick={() => setSpeakerDialog({ workspaceId })}>
+              <Users size={15} /> 说话人管理
             </button>
-          ))}
+          )}
+        >
+          {loading && <p className="meeting-empty-small" role="status">正在加载会议…</p>}
+          {loadFailed && <button onClick={() => void loadMeetings()}>重新加载会议</button>}
           {!shown.length && !loading && !loadFailed && (
             <p className="meeting-empty-small">
               {search ? "没有匹配的会议" : "新建会议，记录每一个重要决定。"}
             </p>
           )}
-        </div>
+        </MeetingGroupList>
       </aside>
       <div className="meeting-detail">
         {!native && (
@@ -1357,6 +1459,7 @@ export default function Meetings({
                     disabled={locked}
                     onClick={() =>
                       run("正在读取录音…", async () => {
+                        if (clipId) clearAudio();
                         await loadAudio();
                       })
                     }
@@ -1367,15 +1470,15 @@ export default function Meetings({
               </div>
             </div>
             <div className="meeting-record-status">
-              <span className="meeting-state" role="status">
+              <span className={busy ? "meeting-state feedback-progress" : "meeting-state"} role="status">
                 {busy || (recording ? recordingStatus : speechStatusLabel)}
               </span>
               {speechSettingsLink}
               {localDiarization && !speakerModelReady && !locked && (
-                <span className="meeting-hint">说话人模型未就绪，仍可实时转录</span>
+                <span className="meeting-hint feedback-warning">说话人模型未就绪，仍可实时转录</span>
               )}
               {activeMode === "realtime" && speakerError && (
-                <span className="meeting-hint" role="status">{speakerError}。实时文字转录继续。</span>
+                <span className="meeting-hint feedback-warning" role="status">{speakerError}。实时文字转录继续。</span>
               )}
               {!recording && !!current.audioChunks && (
                 <span className="meeting-record-count">已保存 {current.audioChunks} 个音频片段</span>
@@ -1427,7 +1530,7 @@ export default function Meetings({
                     : "标记重点"}
               </button>
             </div>
-            {audioUrl && (
+            {audioUrl && !clipId && (
               <div className="meeting-audio">
                 <audio
                   controls
@@ -1475,7 +1578,7 @@ export default function Meetings({
                       value={selectedChat}
                       onValueChange={setChatId}
                       disabled={locked}
-                      placeholder="选择文本模型"
+                      placeholder={preferredChat ? "模型不可用，请重选" : "选择文本模型"}
                     />
                   </label>
                   <label>
@@ -1534,44 +1637,89 @@ export default function Meetings({
                 </div>
               )}
               {tab !== "transcript" && current.analysis?.stale && (
-                <p className="meeting-notice" role="status">
+                <p className="meeting-notice feedback-warning" role="status">
                   会议资料、转录或录音已更新，请重新生成。当前显示与导出的是旧版本内容。
                 </p>
               )}
               {tab === "transcript" ? (
                 <>
-                  {!activeMode && current.audioChunks > 0 && speechModel && (
-                    <section className="meeting-retranscribe-bar" aria-label="会后转录">
-                      <button
-                        disabled={locked || dirty}
-                        onClick={() =>
-                          current.segments.length
-                            ? setRetranscribing(true)
-                            : void retranscribe()
-                        }
-                      >
-                        <AudioLines size={15} />
-                        {speechModel.speechMode === "diarization"
-                          ? "重新转录并识别人声"
-                          : "重新转录"}
-                      </button>
-                      {current.segments.length > 0 && (
-                        <span className="meeting-hint">将替换校对文本并重置说话人姓名。</span>
-                      )}
-                    </section>
+                  {transcriptSegments.length > 0 && (
+                      <section className="meeting-roster" aria-label="本场说话人">
+                        <strong>说话人 {speakerRows.length} 人</strong>
+                        {speakerRows.map(([key, ids], index) => {
+                          const id = ids[0];
+                          const name = current.speakerNames[id] ?? previewSpeakerNames[id] ?? "";
+                          const fallback = id.startsWith("local-speaker:") ? speakerLabel(id, transcriptSegments) : `发言人 ${index + 1}`;
+                          return (
+                            <label className="meeting-roster-person" key={key} title={name || fallback}>
+                              <Pencil size={12} aria-hidden="true" />
+                              <input aria-label={`第 ${index + 1} 位说话人姓名`} value={name} placeholder={fallback}
+                                style={{ width: `${Math.min(16, Math.max(4, Array.from(name || fallback).length + 1))}em` }}
+                                disabled={locked || !!activeMode || !!diarizing || !!pendingSegments.length}
+                                maxLength={100}
+                                onFocus={e => { setEditingSpeaker(new Set(ids)); e.currentTarget.select(); }}
+                                onBlur={() => setEditingSpeaker(undefined)}
+                                onChange={e => {
+                                  const speakerNames = { ...current.speakerNames };
+                                  for (const member of ids) speakerNames[member] = e.target.value;
+                                  edit({ speakerNames });
+                                }}
+                                onKeyDown={e => {
+                                  if (e.key === "Enter" && !e.nativeEvent.isComposing && namesEdited) void save();
+                                }} />
+                              <small>{speakerCounts.get(key)} 段</small>
+                            </label>
+                          );
+                        })}
+                        {speakerCounts.has("candidate") && <button className="feedback-warning" aria-pressed={activeFilter === "candidate"}
+                          onClick={() => setSpeakerFilter(activeFilter === "candidate" ? "all" : "candidate")}>待确认 {speakerCounts.get("candidate")} 段</button>}
+                        {speakerCounts.has("unmarked") && <span className="meeting-hint">未知说话人 {speakerCounts.get("unmarked")} 段</span>}
+                        {namesEdited && <button className="primary" disabled={locked} onMouseDown={e => e.preventDefault()} onClick={() => void save()}>保存全部修改</button>}
+                      </section>
                   )}
-                  {!activeMode && current.audioChunks > 0 && current.segments.length > 0 && localDiarization && (
-                    <section className="meeting-retranscribe-bar" aria-label="本机说话人识别">
-                      <button disabled={locked || dirty || !speakerModelReady || !!diarizing || current.segments.every((s) => !!s.speaker)} onClick={() => void recognizeSpeakers()}>
-                        <AudioLines size={15} />识别说话人
+                  {!activeMode && current.audioChunks > 0 && (
+                    <section className="meeting-retranscribe-bar" aria-label="会后转录">
+                      <button disabled={locked || dirty || !!diarizing} onClick={() => setLocalReplay(current.id)}>
+                        <AudioLines size={15} />本机重新转写
                       </button>
-                      <span className="meeting-hint" role="status">
-                        {diarizing === current.id
-                          ? `正在后台识别说话人，已用 ${diarizeSeconds} 秒，可继续浏览和校对。`
-                          : diarizing ? "另一场会议正在识别说话人。"
-                          : current.segments.every((s) => !!s.speaker) ? "所有转录片段均已标记说话人。"
-                          : "只补标已有转录中的说话人，不会补录文字或保存声纹。"}
-                      </span>
+                      {current.segments.length > 0 && (localDiarization || diarizing === current.id || speakerModelReady) && (
+                        <>
+                          {canSyncNames && (
+                            <button disabled={locked || !!diarizing} onClick={() => setPendingNameSync(current.id)}>同步本场姓名</button>
+                          )}
+                          {(localDiarization || speakerModelReady) && <button disabled={locked || dirty || !speakerModelReady || !!diarizing || current.segments.every((s) => !!s.speaker)} onClick={() => void recognizeSpeakers()}>
+                            <AudioLines size={15} />识别说话人
+                          </button>}
+                          <span className={diarizing ? "meeting-hint feedback-progress" : "meeting-hint"} role="status">
+                            {diarizing && <Clock3 size={15} aria-hidden="true" />}
+                            {diarizing === current.id
+                              ? `正在后台识别说话人，已用 ${diarizeSeconds} 秒，可继续浏览和校对。`
+                              : diarizing ? "另一场会议正在识别说话人。"
+                              : current.segments.every((s) => !!s.speaker) ? "所有转录片段均已标记说话人。"
+                              : "只补标已有转录中的说话人，不会补录文字或保存声纹。"}
+                          </span>
+                        </>
+                      )}
+                      {speechModel && (
+                        <>
+                          <button
+                            disabled={locked || dirty}
+                            onClick={() =>
+                              current.segments.length
+                                ? setRetranscribing(true)
+                                : void retranscribe()
+                            }
+                          >
+                            <AudioLines size={15} />
+                            {speechModel.speechMode === "diarization"
+                              ? "重新转录并识别人声"
+                              : "重新转录"}
+                          </button>
+                          {current.segments.length > 0 && (
+                            <span className="meeting-hint feedback-warning">将替换校对文本并重置说话人姓名。</span>
+                          )}
+                        </>
+                      )}
                     </section>
                   )}
                   {!!current.markers?.length && (
@@ -1602,7 +1750,7 @@ export default function Meetings({
                   {transcriptSegments.length > 0 && (
                     <>
                       {speakerWarning?.target.meetingId === current.id && (
-                        <p className="meeting-notice" role="status">
+                        <p className="meeting-notice feedback-warning" role="status">
                           {speakerWarning.message} 本次未新增说话人档案。
                           {speakerModelReady && speakerSegment(current, speakerWarning.target) && (
                             <button type="button" disabled={!canMarkSpeaker}
@@ -1626,7 +1774,7 @@ export default function Meetings({
                         </label>
                         <GlassSelect
                           aria-label="筛选说话人"
-                          value={speakerFilter}
+                          value={activeFilter}
                           onValueChange={setSpeakerFilter}
                           options={[
                             {
@@ -1645,11 +1793,11 @@ export default function Meetings({
                       </div>
                       {activeMode !== "realtime" && (
                         <p className="meeting-hint">
-                          点击时间可回听已保存的片段。修改转录文本后请保存。
+                          点击时间可回听并下载本段录音。修改转录文本后请保存。
                         </p>
                       )}
                       {!activeMode && pendingSegments.length > 0 && (
-                        <p className="meeting-notice" role="status">
+                        <p className="meeting-notice feedback-warning" role="status">
                           {pendingSegments.length} 段转录尚未确认保存，可选中文字复制留存。
                         </p>
                       )}
@@ -1670,11 +1818,11 @@ export default function Meetings({
                           {recording
                             ? mode === "chunks"
                               ? "每约 10 秒显示一段转录。"
-                              : "正在保存音频。"
+                              : mode === "realtime" && localModelId === "sensevoice" ? "SenseVoice 正在按停顿分段转写…" : "正在保存音频。"
                           : current.audioChunks
                             ? speechModel
                               ? "可在上方重新转录已保存的录音。"
-                              : "可在会议语音设置中启用 API 后重新转录。"
+                              : "可点击上方「本机重新转写」识别已保存的录音。"
                               : mode === "record"
                                 ? "仅录音会保存音频，供后续回听或转录。"
                                 : "开始录音后，文字会在这里显示。"}
@@ -1685,36 +1833,73 @@ export default function Meetings({
                     const pending = !savedSegmentIds.has(s.id);
                     const preview = pending ? previewBySegment.get(s.id) : undefined;
                     const name = s.speaker && (preview?.speakerNames[s.speaker] ?? current.speakerNames[s.speaker]);
-                    const label = name || (s.speaker ? speakerLabel(s.speaker, transcriptSegments) : "未标记说话人");
+                    const durationMs = s.endMs - s.startMs;
+                    const durationLabel = durationMs < 1000 ? "不足 1 秒" : `${Math.round(durationMs / 100) / 10} 秒`;
+                    const candidate = !s.speaker && s.speakerCandidate;
+                    const suggestion = candidate && (current.speakerNames[candidate] || previewSpeakerNames[candidate] || speakerLabel(candidate, transcriptSegments));
+                    const label = name || (s.speaker ? speakerLabel(s.speaker, transcriptSegments)
+                      : suggestion ? `${suggestion}（待确认）` : "未知说话人");
                     const markable = native && (!pending || (preview?.hasSegmentIds && preview.sessionId === session.current?.sessionId));
+                    const target = {
+                      meetingId: current.id, segmentId: s.id, startMs: s.startMs, endMs: s.endMs,
+                      initialName: name || "",
+                    };
+                    const speakerProps = {
+                      className: "meeting-segment-speaker",
+                      "data-candidate": candidate ? true : undefined,
+                      disabled: !canMarkSpeaker,
+                      "aria-label": `${name ? "更改" : "标记"}说话人，${meetingTime(s.startMs)}，${label}`,
+                      title: `${label}，点击修改`,
+                    };
+                    const moreOptions = () => setSpeakerDialog({ workspaceId, target });
                     return (
                       <div className="meeting-segment" key={s.id}>
                         <div>
                           <button
                             className="meeting-segment-play"
                             aria-label={`从 ${meetingTime(s.startMs)} 回听`}
-                            title="从这个转录片段开始回听"
+                            aria-description={durationMs > 0 ? `时长 ${durationLabel}` : undefined}
+                            title="播放并下载本段录音"
                             disabled={locked || pending || !current.audioChunks}
-                            onClick={() => void playSegment(s.startMs)}
+                            onClick={() => void playSegment(s.startMs, s.id)}
                           >
                             <Play size={12} />
                             <time>{meetingTime(s.startMs)}</time>
+                            {durationMs > 0 && <span className="meeting-segment-duration">· {durationLabel}</span>}
                           </button>
-                          {markable ? (
-                            <button
-                              className="meeting-segment-speaker"
-                              type="button"
-                              disabled={!canMarkSpeaker}
-                              aria-label={`${name ? "更改" : "标记"}说话人，${meetingTime(s.startMs)}，${label}`}
-                              title={name ? `更改说话人 ${label}` : "标记说话人"}
-                              onClick={() => setSpeakerDialog({ workspaceId, target: {
-                                meetingId: current.id, segmentId: s.id, startMs: s.startMs, endMs: s.endMs,
-                                initialName: name || "",
-                              } })}
-                            >
-                              <Pencil size={12} aria-hidden="true" /> <span>{s.speaker ? label : "标记说话人"}</span>
+                          {!markable ? <span>{label}</span> : context.participants.length ? (
+                            <GlassSelect
+                              {...speakerProps}
+                              key={s.startMs}
+                              value={name ? `person:${name}` : ""}
+                              placeholder={label}
+                              options={participantOptions}
+                              onValueChange={value => {
+                                if (value === "more") return moreOptions();
+                                setQuickMarking(true);
+                                void markSpeaker(target, { name: value.slice("person:".length), remember: false })
+                                  .catch(fail).finally(() => setQuickMarking(false));
+                              }}
+                            />
+                          ) : (
+                            <button {...speakerProps} type="button" onClick={moreOptions}>
+                              <Pencil size={12} aria-hidden="true" /> <span>{label}</span>
                             </button>
-                          ) : <span>{label}</span>}
+                          )}
+                          {candidate && !pending && (
+                            <button className="meeting-confirm-speaker" disabled={locked || dirty || !!diarizing}
+                              aria-label={`确认 ${meetingTime(s.startMs)} 的说话人为${suggestion}`}
+                              onClick={() => void run("正在确认说话人…", async () => {
+                                const segments = current.segments.map(segment => {
+                                  if (segment.id !== s.id) return segment;
+                                  const confirmed = { ...segment, speaker: candidate };
+                                  delete confirmed.speakerCandidate;
+                                  return confirmed;
+                                });
+                                accept(await api.meetingSave(workspaceId, { ...current, segments }));
+                                notify(`已确认本段说话人为${suggestion}`);
+                              })}>确认本段</button>
+                          )}
                         </div>
                         <TranscriptInput
                           aria-label={`第 ${index + 1} 段转录`}
@@ -1732,6 +1917,20 @@ export default function Meetings({
                             })
                           }
                         />
+                        {clipId === s.id && audioUrl && (
+                          <section className="meeting-audio meeting-clip">
+                            <audio controls ref={audioElement} src={audioUrl}
+                              onLoadedMetadata={seekAudio} aria-label="片段录音播放器" />
+                            <a href={audioUrl} download={`${current.title}-${s.startMs}-${s.endMs}.wav`}>
+                              <Download size={14} /> 下载本段 WAV
+                            </a>
+                            <button type="button" className="icon-button"
+                              title="关闭片段播放器" aria-label="关闭片段播放器"
+                              onClick={clearAudio}>
+                              <X size={16} aria-hidden="true" />
+                            </button>
+                          </section>
+                        )}
                       </div>
                     );
                   })}
@@ -1830,25 +2029,33 @@ export default function Meetings({
               ) : current.analysis ? (
                 <>
                   <div className="meeting-map-tools">
-                    <span>会议主题与关键分支</span>
-                    <button
-                      onClick={() => {
-                        if (current.analysis?.stale)
-                          notify(
-                            "正在导出旧版本脑图，转录或录音已更新，请重新生成。",
-                          );
-                        download(
-                          mindMapSvg(current.analysis!.mindMap),
-                          "image/svg+xml",
-                          `${current.title}-脑图${current.analysis?.stale ? "-旧版本" : ""}.svg`,
-                        );
-                      }}
-                    >
-                      <Download size={15} />
-                      导出 SVG
-                    </button>
+                    <span>在图中滚动或按住拖动查看</span>
+                    {(["svg", "png"] as const).map(format => (
+                      <button
+                        key={format}
+                        disabled={format === "png" && exportingPng}
+                        onClick={async () => {
+                          const analysis = current.analysis!;
+                          if (analysis.stale) notify("正在导出旧版本脑图，转录或录音已更新，请重新生成。");
+                          const name = `${current.title}-脑图${analysis.stale ? "-旧版本" : ""}.${format}`;
+                          const svg = mindMapSvg(analysis.mindMap);
+                          if (format === "svg") return download(svg, "image/svg+xml", name);
+                          setExportingPng(true);
+                          try {
+                            download(await mindMapPng(svg), "image/png", name);
+                          } catch {
+                            notify("脑图 PNG 导出失败，请重试或导出 SVG。");
+                          } finally {
+                            setExportingPng(false);
+                          }
+                        }}
+                      >
+                        <Download size={15} />
+                        {format === "png" && exportingPng ? "正在导出…" : `导出 ${format.toUpperCase()}`}
+                      </button>
+                    ))}
                   </div>
-                  <MindMap root={current.analysis.mindMap} />
+                  <MindMap key={current.id} root={current.analysis.mindMap} />
                 </>
               ) : (
                 <div className="meeting-empty">
@@ -1879,6 +2086,23 @@ export default function Meetings({
         ) : (
           <MeetingSpeakerProfilesDialog key={workspaceId} workspaceId={workspaceId} onClose={() => setSpeakerDialog(undefined)} />
         ))}
+        {current && localReplay === current.id && pathname === "/meetings" && (
+          <MeetingRetranscribe
+            key={workspaceId + current.id}
+            workspaceId={workspaceId}
+            meeting={current}
+            preferred={localModelId}
+            diarize={localDiarization}
+            onClose={() => setLocalReplay(undefined)}
+            onApplied={(saved) => {
+              accept(saved);
+              setSpeakerFilter("all");
+              setTranscriptSearch("");
+              setLocalReplay(undefined);
+              notify("已替换转写，原录音已保留");
+            }}
+          />
+        )}
         {retranscribing && current && (
           <Modal
             title="重新转录会议"

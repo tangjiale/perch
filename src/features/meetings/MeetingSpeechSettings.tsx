@@ -7,6 +7,7 @@ import { api, native, type MeetingSpeechStatus } from "../../lib/api";
 import {
   defaultLocalMeetingSpeechModelId,
   eligibleMeetingSpeechModels,
+  eligibleSummaryModels,
   localMeetingSpeechModelIds,
   localMeetingSpeechModels,
   type LocalMeetingSpeechModelId,
@@ -374,7 +375,9 @@ function TranscriptionModelDownload({ model, workspaceId, selected, recommended,
   else if (checkingError) label = "读取状态失败";
   else if (status?.state === "ready") {
     if (loadingModel) label = "已安装 · 正在预加载…";
-    else if (runtime === "ready") label = selected ? "已加载 · 可实时转录" : "已加载";
+    else if (runtime === "ready" && selected) {
+      label = model === "sensevoice" ? "已加载 · 可分段准实时转录" : "已加载 · 可实时转录";
+    } else if (runtime === "ready") label = "已加载";
     else if (runtimeError) label = "已安装 · 加载失败";
     else if (selected && runtime === "cold") label = "已安装 · 等待加载";
     else label = "已安装";
@@ -447,6 +450,7 @@ function TranscriptionModelDownload({ model, workspaceId, selected, recommended,
 
 export default function MeetingSpeechSettings({ data, workspaceId, onConfigureProvider }: Props) {
   const [mode, setMode] = useState<MeetingSpeechPreferences["mode"]>("local");
+  const [summaryModelId, setSummaryModelId] = useState("");
   const [savedPreferences, setSavedPreferences] = useState<MeetingSpeechPreferences>();
   const [modelId, setModelId] = useState("");
   const [localModelId, setLocalModelId] = useState<LocalMeetingSpeechModelId>(defaultLocalMeetingSpeechModelId);
@@ -475,6 +479,7 @@ export default function MeetingSpeechSettings({ data, workspaceId, onConfigurePr
     void api.meetingSpeechPreferences(workspaceId).then((value) => {
       if (cancelled) return;
       setSavedPreferences(value);
+      setSummaryModelId(value.summaryModelId ?? "");
       setMode(value.mode);
       setLocalModelId(value.localModelId ?? defaultLocalMeetingSpeechModelId);
       setModelId(value.mode === "api" ? value.modelId : "");
@@ -497,6 +502,8 @@ export default function MeetingSpeechSettings({ data, workspaceId, onConfigurePr
     return () => { cancelled = true; };
   }, []);
 
+  const summaryModels = eligibleSummaryModels(data);
+  const missingSummary = !!summaryModelId && !summaryModels.some(m => m.id === summaryModelId);
   const speechModels = eligibleMeetingSpeechModels(data);
   const selectedModel = speechModels.find((model) => model.id === modelId);
   const selectedProvider = data.providers.find((provider) => provider.id === selectedModel?.providerId);
@@ -519,7 +526,7 @@ export default function MeetingSpeechSettings({ data, workspaceId, onConfigurePr
   const modelRank = (model: LocalMeetingSpeechModelId) =>
     model === recommendedModelId ? 0 : modelAvailability[model]?.installed ? 1 : 2;
   const orderedModels = [...localMeetingSpeechModelIds].sort((a, b) => modelRank(a) - modelRank(b));
-  const canSave = loaded && (mode === "local"
+  const canSave = loaded && !missingSummary && (mode === "local"
     ? !!modelAvailability[localModelId]?.selectable || localModelId === savedLocalModelId
     : !!selectedModel);
 
@@ -531,11 +538,14 @@ export default function MeetingSpeechSettings({ data, workspaceId, onConfigurePr
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSave || saveInFlight.current) return;
-    const devicePreference = inputDeviceId ? { inputDeviceId } : {};
+    const sharedPreferences = {
+      ...(inputDeviceId ? { inputDeviceId } : {}),
+      ...(summaryModelId ? { summaryModelId } : {}),
+    };
     const savedModel = savedPreferences?.localModelId;
     const value: MeetingSpeechPreferences = mode === "api"
-      ? { mode: "api", modelId, ...(savedModel ? { localModelId: savedModel } : {}), ...devicePreference }
-      : { mode: "local", localModelId, localSpeakerDiarization, ...devicePreference };
+      ? { mode: "api", modelId, ...(savedModel ? { localModelId: savedModel } : {}), ...sharedPreferences }
+      : { mode: "local", localModelId, localSpeakerDiarization, ...sharedPreferences };
     saveInFlight.current = true;
     setSaving(true);
     clearSaveResult();
@@ -664,6 +674,26 @@ export default function MeetingSpeechSettings({ data, workspaceId, onConfigurePr
               </div>
             </div>
           )}
+          <div className="meeting-speech-field">
+            <label htmlFor="meeting-summary-model">默认纪要模型</label>
+            <GlassSelect
+              id="meeting-summary-model"
+              value={summaryModelId}
+              disabled={saving}
+              placeholder="原模型不可用，请重新选择"
+              options={[
+                { value: "", label: "自动（首个可用模型）" },
+                ...summaryModels.map(m => ({
+                  value: m.id,
+                  label: m.name + " · " + data.providers.find(p => p.id === m.providerId)?.name,
+                })),
+              ]}
+              onValueChange={value => { setSummaryModelId(value); clearSaveResult(); }}
+            />
+            {missingSummary
+              ? <p role="alert" className="meeting-speech-error">默认纪要模型已不可用，请重新选择后保存。</p>
+              : <p>用于生成会议纪要、行动项和脑图。在会议中临时切换不会修改默认设置。</p>}
+          </div>
           {saveError && <p className="meeting-speech-error" role="alert">{saveError}</p>}
           <div className="meeting-speech-actions">
             <button type="submit" className="primary" disabled={saving || !canSave}>

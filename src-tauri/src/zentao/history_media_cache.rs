@@ -60,6 +60,7 @@ impl Cache {
     }
 }
 static HISTORY: OnceLock<Mutex<Cache>> = OnceLock::new();
+static STEPS: OnceLock<Mutex<Cache>> = OnceLock::new();
 static IMAGES: OnceLock<Mutex<Cache>> = OnceLock::new();
 type ImageLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
 static LOCKS: OnceLock<ImageLocks> = OnceLock::new();
@@ -72,6 +73,28 @@ pub(super) fn expire_history(key: &str) {
         if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key) {
             entry.at = Instant::now() - Duration::from_secs(21);
         }
+    }
+}
+#[cfg(test)]
+pub(super) fn expire_steps(key: &str) {
+    if let Ok(mut cache) = STEPS.get_or_init(Default::default).lock() {
+        if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key) {
+            entry.at = Instant::now() - Duration::from_secs(21);
+        }
+    }
+}
+pub(super) fn bug_steps(key: &str) -> Option<String> {
+    STEPS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .get(key, Duration::from_secs(20))?
+        .as_str()
+        .map(str::to_owned)
+}
+pub(super) fn put_bug_steps(key: String, value: String) {
+    if let Ok(mut c) = STEPS.get_or_init(Default::default).lock() {
+        c.put(key, Value::String(value), 8 * 1024 * 1024, 64);
     }
 }
 pub(super) fn scope(workspace: &str, generation: &Path, connection: &Value) -> String {

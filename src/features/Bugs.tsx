@@ -19,7 +19,7 @@ import {
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { DateTime } from "luxon";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { retryWhileSyncing } from "../lib/sync-retry";
+import { isSyncBusyError, retryWhileSyncing } from "../lib/sync-retry";
 import GlassSelect from "../components/GlassSelect";
 import ZentaoAssigneeSelect from "../components/ZentaoAssigneeSelect";
 import Modal from "../components/Modal";
@@ -158,7 +158,15 @@ export default function Bugs({
   const assigneeTouched = useRef(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const lock = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   useEffect(() => {
     if (!edit || action !== "assign" || historyMeta?.bugId === edit.id) return;
     let active = true;
@@ -445,19 +453,53 @@ export default function Bugs({
               </button>
               <button
                 disabled={busy || !connection?.enabled}
-                onClick={() =>
-                  void run(
-                    () => command<string>("zentao_bugs_sync", {
-                      connectionId: connection!.id,
-                    }),
-                    "BUG 同步完成",
-                    false,
-                    "statusbar",
-                  )
-                }
+                onClick={async () => {
+                  if (lock.current) return;
+                  lock.current = true;
+                  setBusy(true);
+                  setSyncing(true);
+                  setError("");
+                  try {
+                    const result = await retryWhileSyncing(
+                      () =>
+                        command<string>("zentao_bugs_sync", {
+                          connectionId: connection!.id,
+                        }),
+                      { aborted: () => !mounted.current },
+                    );
+                    if (!mounted.current) return;
+                    try {
+                      await refresh();
+                    } catch {
+                      if (mounted.current) {
+                        setError(
+                          "禅道同步已完成，但本地页面刷新失败。请刷新页面核对结果。",
+                        );
+                      }
+                      return;
+                    }
+                    if (mounted.current) {
+                      notify(
+                        typeof result === "string" ? result : "BUG 同步完成",
+                        "statusbar",
+                      );
+                    }
+                  } catch (e) {
+                    if (!mounted.current && isSyncBusyError(e)) return;
+                    if (mounted.current) {
+                      setError(e instanceof Error ? e.message : String(e));
+                    }
+                  } finally {
+                    lock.current = false;
+                    if (mounted.current) {
+                      setSyncing(false);
+                      setBusy(false);
+                    }
+                  }
+                }}
               >
-                <RefreshCw size={16} />
-                {busy ? "正在处理…" : "同步我的 BUG"}
+                <RefreshCw size={16} className={syncing ? "icon-spin" : undefined} />
+                {syncing ? "同步中…" : "同步我的 BUG"}
               </button>
               <button type="button" className="primary" disabled={busy} onClick={() => { setError(""); setCreateOpen(true); }}>
                 <Plus size={16} /> 新建 BUG
@@ -884,21 +926,34 @@ export default function Bugs({
                 />
               )}
               <footer className="bugs-detail-footer">
-                {!editing && (
-                  <>
-                    <BugCopyButton
-                      key={`${edit.id}:agent`}
-                      bug={edit}
-                      variant="agent"
-                      baseUrl={data.connections.find(item => item.id === edit.connectionId)?.baseUrl}
-                    />
-                    <BugCopyButton
-                      key={edit.id}
-                      bug={edit}
-                      baseUrl={data.connections.find(item => item.id === edit.connectionId)?.baseUrl}
-                    />
-                  </>
-                )}
+                {!editing && (() => {
+                  const baseUrl = data.connections.find(item => item.id === edit.connectionId)?.baseUrl;
+                  const historyEntries = historyMeta?.bugId === edit.id ? historyMeta.entries : undefined;
+                  const fetchHistory = () =>
+                    api.bugHistory(edit.id).then((details) => {
+                      setHistoryMeta(toBugHistoryMeta(edit.id, details));
+                      return details.entries;
+                    });
+                  return (
+                    <>
+                      <BugCopyButton
+                        key={`${edit.id}:agent`}
+                        bug={edit}
+                        variant="agent"
+                        baseUrl={baseUrl}
+                        historyEntries={historyEntries}
+                        fetchHistory={fetchHistory}
+                      />
+                      <BugCopyButton
+                        key={edit.id}
+                        bug={edit}
+                        baseUrl={baseUrl}
+                        historyEntries={historyEntries}
+                        fetchHistory={fetchHistory}
+                      />
+                    </>
+                  );
+                })()}
                 {editing ? (
                   <>
                     <button

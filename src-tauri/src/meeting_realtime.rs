@@ -25,6 +25,7 @@ use std::{
 use tauri::{ipc::Channel, AppHandle, State};
 use tokio::sync::{mpsc, oneshot, Notify};
 
+pub(crate) mod replay;
 mod speakers;
 pub(crate) use speakers::exclusive_regions;
 use speakers::{speaker_key, Turn, Word, Worker};
@@ -38,6 +39,7 @@ const MIN_SPEAKER_TURN_MS: i64 = 550;
 const SHORT_FRAGMENT_GAP_MS: i64 = 850;
 const MAX_LINE_GAP_MS: i64 = 1_600;
 const MAX_LINE_DURATION_MS: i64 = 30_000;
+const COARSE_SEGMENT_MS: i64 = 8_000;
 const AUDIO_LOOKBACK_MS: i64 = 300;
 
 type Sessions = HashMap<(String, String), Arc<Session>>;
@@ -151,7 +153,7 @@ pub(crate) fn mark_live_speaker(
     store: &Store,
     meeting: &str,
     session_id: &str,
-    segment_id: &str,
+    (segment_id, single_segment): (&str, bool),
     (start_ms, end_ms): (i64, i64),
     name: &str,
     saved_names: &serde_json::Map<String, Value>,
@@ -176,10 +178,18 @@ pub(crate) fn mark_live_speaker(
         .ok_or("此转录片段的边界已变化，请重新选择")?;
     let start = entry.start_ms.max(start_ms);
     let end = entry.end_ms.min(end_ms).max(start);
-    let speaker = entry
-        .speaker
-        .clone()
-        .unwrap_or_else(speaker_profiles::manual_key);
+    let speaker = if single_segment {
+        entry
+            .speaker
+            .clone()
+            .filter(|id| id.starts_with("single-speaker:"))
+            .unwrap_or_else(speaker_profiles::single_key)
+    } else {
+        entry
+            .speaker
+            .clone()
+            .unwrap_or_else(speaker_profiles::manual_key)
+    };
     if let Some(mark) = current
         .manual_speakers
         .iter_mut()
@@ -275,6 +285,8 @@ struct TranscriptEntry {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_candidate: Option<String>,
     start_ms: i64,
     end_ms: i64,
 }
@@ -291,30 +303,98 @@ struct Line<'a> {
     last_word_ms: i64,
 }
 
+fn candidate(turns: &[Turn], start: i64, end: i64) -> Option<String> {
+    let first = turns.partition_point(|t| t.end_ms <= start);
+    meetings::speakers::attribution(
+        start,
+        end,
+        turns[first..]
+            .iter()
+            .map(|t| (t.start_ms, t.end_ms, t.speaker)),
+    )
+    .map(|(id, _)| speaker_key(id))
+}
+
 impl Segment {
-    fn split(&self, turns: &[Turn], coarse_timing: bool) -> Vec<Line<'_>> {
+    // 有道和 Qwen 只提供增量文本。保留每批文字的到达边界，等异步声学结果
+    // 稳定后就近断句，不按字数均分时间，也不把增量时间当作逐字时间戳。
+    fn coarse_lines(&self, turns: &[Turn]) -> Vec<Line<'_>> {
+        let first = turns.partition_point(|t| t.end_ms <= self.start_ms);
         let mut lines = Vec::new();
-        let mut speaker = None;
-        if coarse_timing && self.words.is_empty() && self.end_ms > self.start_ms {
-            // 有道仅返回增量文字。整段能确认由一人主导时才标记，不虚构逐字时间。
-            let duration = self.end_ms - self.start_ms;
-            let first = turns.partition_point(|turn| turn.end_ms <= self.start_ms);
-            let mut overlapping = turns[first..]
-                .iter()
-                .take_while(|turn| turn.start_ms < self.end_ms)
-                .filter(|turn| {
-                    turn.end_ms.min(self.end_ms) - turn.start_ms.max(self.start_ms) >= 150
-                });
-            if let Some(turn) = overlapping.next() {
-                let overlap = turn.end_ms.min(self.end_ms) - turn.start_ms.max(self.start_ms);
-                if overlap >= MIN_SPEAKER_TURN_MS
-                    && overlap * 5 >= duration * 4
-                    && overlapping.all(|other| other.speaker == turn.speaker)
-                {
-                    speaker = Some(turn.speaker);
+        let (mut start, mut byte) = (self.start_ms, 0);
+        let mut previous: Option<&Turn> = None;
+        let line = |start_ms: i64, end_ms: i64, text| {
+            let mut speaker = None;
+            let mut covered = 0;
+            for t in turns[first..].iter().take_while(|t| t.start_ms < end_ms) {
+                let overlap = t.end_ms.min(end_ms) - t.start_ms.max(start_ms);
+                if overlap < 150 {
+                    continue;
+                }
+                if speaker.is_some_and(|id| id != t.speaker) {
+                    speaker = None;
+                    break;
+                }
+                speaker = Some(t.speaker);
+                covered += overlap;
+            }
+            Line {
+                text: Cow::Borrowed(text),
+                speaker: speaker.filter(|_| {
+                    covered >= MIN_SPEAKER_TURN_MS && covered * 5 >= (end_ms - start_ms) * 4
+                }),
+                start_ms,
+                end_ms,
+                last_word_ms: end_ms,
+            }
+        };
+        for turn in turns[first..]
+            .iter()
+            .take_while(|t| t.start_ms < self.end_ms)
+        {
+            let overlap = turn.end_ms.min(self.end_ms) - turn.start_ms.max(self.start_ms);
+            if overlap < 150 {
+                continue;
+            }
+            if let Some(last) = previous.filter(|last| last.speaker != turn.speaker) {
+                let boundary = (last.end_ms + turn.start_ms) / 2;
+                let cut = self
+                    .words
+                    .iter()
+                    .filter(|w| {
+                        w.byte > byte
+                            && w.byte < self.text.len()
+                            && (w.ms - boundary).abs() <= 1_200
+                            && self.text[byte..w.byte].chars().any(char::is_alphanumeric)
+                            && self.text[w.byte..].chars().any(char::is_alphanumeric)
+                    })
+                    .min_by_key(|w| {
+                        let punctuated = self.text[..w.byte]
+                            .trim_end()
+                            .ends_with(['，', '。', '！', '？', ',', '?', '!']);
+                        (w.ms - boundary).abs() + if punctuated { 0 } else { 400 }
+                    });
+                if let Some(cut) = cut.filter(|_| {
+                    overlap >= MIN_SPEAKER_TURN_MS
+                        && last.end_ms - last.start_ms.max(start) >= MIN_SPEAKER_TURN_MS
+                }) {
+                    lines.push(line(start, boundary, &self.text[byte..cut.byte]));
+                    start = boundary;
+                    byte = cut.byte;
                 }
             }
+            previous = Some(turn);
         }
+        lines.push(line(start, self.end_ms, &self.text[byte..]));
+        lines
+    }
+
+    fn split(&self, turns: &[Turn], coarse_timing: bool) -> Vec<Line<'_>> {
+        if coarse_timing {
+            return self.coarse_lines(turns);
+        }
+        let mut lines = Vec::new();
+        let mut speaker = None;
         let mut byte = 0;
         let mut start_ms = self.words.first().map_or(self.start_ms, |word| word.ms);
         let mut last_word_ms = start_ms;
@@ -383,11 +463,11 @@ impl Transcript {
             drop(draft);
             lines.extend(active);
         }
-        self.render(lines, session, offset)
+        self.render(lines, session, offset, self.speaker_settled_ms.unwrap_or(0))
     }
 
     fn entries(&self, session: &str, offset: i64) -> Vec<TranscriptEntry> {
-        self.render(self.lines(), session, offset)
+        self.render(self.lines(), session, offset, i64::MAX)
     }
 
     fn speaker_names(&self) -> HashMap<String, String> {
@@ -400,7 +480,13 @@ impl Transcript {
         names
     }
 
-    fn render(&self, lines: Vec<Line<'_>>, session: &str, offset: i64) -> Vec<TranscriptEntry> {
+    fn render(
+        &self,
+        lines: Vec<Line<'_>>,
+        session: &str,
+        offset: i64,
+        settled_ms: i64,
+    ) -> Vec<TranscriptEntry> {
         let mut entries: Vec<_> = lines
             .into_iter()
             .enumerate()
@@ -408,6 +494,11 @@ impl Transcript {
                 id: format!("realtime:{session}:{index}"),
                 text: line.text.trim().to_owned(),
                 speaker: line.speaker.map(speaker_key),
+                speaker_candidate: if line.speaker.is_none() && line.end_ms <= settled_ms {
+                    candidate(&self.turns, line.start_ms, line.end_ms)
+                } else {
+                    None
+                },
                 start_ms: offset + line.start_ms,
                 end_ms: offset + line.end_ms,
             })
@@ -423,6 +514,7 @@ impl Transcript {
                 })
                 .max_by_key(|&(index, duration)| (duration, std::cmp::Reverse(index)));
             if let Some((index, _)) = anchor {
+                entries[index].speaker_candidate = None;
                 entries[index].speaker = Some(mark.key.clone());
             }
         }
@@ -479,7 +571,12 @@ fn combine_lines(mut lines: Vec<Line<'_>>) -> Vec<Line<'_>> {
         let Some(previous) = combined.last_mut().filter(|previous| {
             previous.speaker == line.speaker
                 && line.start_ms - previous.last_word_ms <= MAX_LINE_GAP_MS
-                && line.end_ms - previous.start_ms <= MAX_LINE_DURATION_MS
+                && line.end_ms - previous.start_ms
+                    <= if line.speaker.is_none() {
+                        COARSE_SEGMENT_MS
+                    } else {
+                        MAX_LINE_DURATION_MS
+                    }
         }) else {
             combined.push(line);
             continue;
@@ -494,7 +591,11 @@ fn last_speaker_id(meeting: &Value) -> u32 {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|segment| segment["speaker"].as_str())
+        .filter_map(|segment| {
+            segment["speaker"]
+                .as_str()
+                .or_else(|| segment["speakerCandidate"].as_str())
+        })
         .chain(
             meeting["speakerNames"]
                 .as_object()
@@ -565,7 +666,8 @@ pub async fn meeting_realtime_start(
             events: Some(events),
             profiles: Mutex::new(profiles),
             result: Mutex::new(Transcript {
-                coarse_timing: model.audio_cpp_model().is_some(),
+                coarse_timing: model.audio_cpp_model().is_some()
+                    || model == MeetingSpeechModel::SenseVoice,
                 ..Transcript::default()
             }),
             stopping: AtomicBool::new(false),
@@ -612,10 +714,16 @@ enum RecognitionEngine {
         recognizer: Arc<OnlineRecognizer>,
     },
     R2t2(r2t2::Stream),
+    SenseVoice(Box<meeting_speech::sensevoice::SenseVoice>),
 }
 
 impl RecognitionEngine {
     fn start(model: MeetingSpeechModel, path: &Path) -> Result<Self, String> {
+        if model == MeetingSpeechModel::SenseVoice {
+            return meeting_speech::sensevoice::SenseVoice::new(path)
+                .map(Box::new)
+                .map(Self::SenseVoice);
+        }
         if let Some(engine_model) = model.audio_cpp_model() {
             return r2t2::Stream::start(engine_model, path).map(Self::R2t2);
         }
@@ -678,6 +786,10 @@ impl Decoder {
                 speakers.feed(&samples, self.elapsed_ms);
             }
             match &mut self.engine {
+                RecognitionEngine::SenseVoice(stream) => {
+                    let segments = stream.feed(&samples, false)?;
+                    self.append_sensevoice(segments, session, events)?;
+                }
                 RecognitionEngine::Sherpa { stream, .. } => {
                     stream.accept_waveform(SAMPLE_RATE, &samples);
                     self.decode_sherpa(session, false, events)?;
@@ -695,6 +807,9 @@ impl Decoder {
 
     fn finish(&mut self, session: &Session, events: &Events) -> Result<(), String> {
         let result = match &mut self.engine {
+            RecognitionEngine::SenseVoice(stream) => stream
+                .feed(&[], true)
+                .and_then(|segments| self.append_sensevoice(segments, session, events)),
             RecognitionEngine::Sherpa { stream, .. } => {
                 // 末尾补静音满足模型向前看的窗口，时间戳仍以实际录音长度为准。
                 stream.accept_waveform(SAMPLE_RATE, &[0.0; 8_000]);
@@ -712,6 +827,32 @@ impl Decoder {
             speakers.finish(self.elapsed_ms);
         }
         result
+    }
+
+    fn append_sensevoice(
+        &mut self,
+        segments: Vec<(i64, i64, String)>,
+        session: &Session,
+        events: &Events,
+    ) -> Result<(), String> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
+        for (start_ms, end_ms, text) in segments {
+            self.text_bytes += text.len() + 1;
+            if self.text_bytes > MAX_TEXT_BYTES {
+                return Err(TRANSCRIPT_TOO_LARGE.into());
+            }
+            current.segments.push(Segment {
+                start_ms,
+                end_ms,
+                text,
+                words: Vec::new(),
+            });
+        }
+        events.preview(&current);
+        Ok(())
     }
 
     fn decode_sherpa(
@@ -789,7 +930,7 @@ impl Decoder {
         let end_ms = self.last_audible_ms.unwrap_or(self.elapsed_ms);
         let endpoint = finish
             || self.elapsed_ms - end_ms >= 1_200
-            || self.elapsed_ms - self.segment_start_ms >= MAX_LINE_DURATION_MS
+            || self.elapsed_ms - self.segment_start_ms >= COARSE_SEGMENT_MS
             || audible.ends_with(['。', '！', '？', '!', '?']);
         if audible.is_empty() && !endpoint {
             return Ok(());
@@ -810,6 +951,18 @@ impl Decoder {
             } else {
                 delta
             };
+            let continues_word = segment.text.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && delta.starts_with(|c: char| c.is_ascii_alphanumeric());
+            if !segment.text.is_empty()
+                && segment.end_ms < end_ms
+                && !delta.trim().is_empty()
+                && !continues_word
+            {
+                segment.words.push(Word {
+                    byte: segment.text.len(),
+                    ms: segment.end_ms,
+                });
+            }
             segment.text.push_str(delta);
             segment.end_ms = end_ms.max(segment.start_ms + 1).min(self.elapsed_ms);
         }

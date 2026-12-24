@@ -27,12 +27,22 @@ struct Window {
     offset: i64,
 }
 
-fn audio_windows(meeting: &Value) -> Result<Vec<Window>, String> {
+fn named(meeting: &Value, key: &str) -> bool {
+    !key.is_empty() && !text(&meeting["speakerNames"], key).trim().is_empty()
+}
+
+fn audio_windows(meeting: &Value, sync_names: bool) -> Result<Vec<Window>, String> {
     let segments = meeting["segments"]
         .as_array()
         .filter(|s| !s.is_empty())
         .ok_or("请先完成会议转录")?;
-    if segments.iter().all(|s| !text(s, "speaker").is_empty()) {
+    if segments.iter().all(|s| {
+        if sync_names {
+            named(meeting, text(s, "speaker"))
+        } else {
+            !text(s, "speaker").is_empty()
+        }
+    }) {
         return Ok(vec![]);
     }
     let duration = meeting["durationMs"]
@@ -51,9 +61,9 @@ fn audio_windows(meeting: &Value) -> Result<Vec<Window>, String> {
         if start < 0 || start >= end {
             continue;
         }
-        if speaker.is_empty() {
+        if speaker.is_empty() || sync_names {
             ranges.push(start..end);
-        } else if speaker.starts_with(LOCAL_PREFIX) {
+        } else if speaker.starts_with(LOCAL_PREFIX) || named(meeting, speaker) {
             // 每个本地身份取最长的一段作锚点，避免续录时重跑全部历史。
             let best = anchors.entry(speaker).or_insert(start..end);
             if end - start > best.end - best.start {
@@ -82,7 +92,7 @@ fn audio_windows(meeting: &Value) -> Result<Vec<Window>, String> {
     Ok(windows)
 }
 
-pub(super) fn read_interval(
+pub(crate) fn read_interval(
     conn: &Connection,
     id: &str,
     source: Range<i64>,
@@ -184,7 +194,9 @@ pub async fn meeting_diarize(
     workspace_id: String,
     id: String,
     revision: i64,
+    sync_names: Option<bool>,
 ) -> Result<Value, String> {
+    let sync_names = sync_names.unwrap_or(false);
     let (generation, meeting, slot, windows, pcm) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         workspace(&store, &workspace_id)?;
@@ -194,7 +206,7 @@ pub async fn meeting_diarize(
         if meeting["revision"].as_i64() != Some(revision) {
             return Err(CONFLICT.into());
         }
-        let windows = audio_windows(&meeting)?;
+        let windows = audio_windows(&meeting, sync_names)?;
         if windows.is_empty() {
             return Ok(json!({ "meeting": meeting, "assigned": 0 }));
         }
@@ -242,6 +254,7 @@ pub async fn meeting_diarize(
         Ok(speaker_updates(
             &meeting,
             &restore_timeline(&windows, turns),
+            sync_names,
         ))
     })
     .await?;
@@ -265,43 +278,66 @@ pub async fn meeting_diarize(
         )
         .map_err(db)?;
     }
-    stale_analysis(&mut meeting);
+    let assigned = updates
+        .iter()
+        .filter(|s| !text(s, "speaker").is_empty())
+        .count();
+    let pending = updates
+        .iter()
+        .filter(|s| !text(s, "speakerCandidate").is_empty())
+        .count();
+    if assigned > 0 {
+        stale_analysis(&mut meeting);
+    }
     write_metadata(&tx, &mut meeting, revision)?;
     let saved = read(&tx, &id)?;
     tx.commit().map_err(db)?;
-    Ok(json!({ "meeting": saved, "assigned": updates.len() }))
+    Ok(json!({ "meeting": saved, "assigned": assigned, "pending":pending }))
 }
 
-// 用发言时间占比匹配文字。两人均占显著时长或发言太短时不猜测。
-fn dominant_speaker(segment: &Value, turns: &[Turn]) -> Option<i32> {
-    let start = segment["startMs"].as_i64()?;
-    let end = segment["endMs"].as_i64()?;
-    let mut overlap = HashMap::new();
-    for turn in turns.iter().take_while(|turn| turn.start < end) {
-        let shared = turn.end.min(end) - turn.start.max(start);
-        if shared > 0 {
-            *overlap.entry(turn.speaker).or_insert(0i64) += shared;
-        }
-    }
-    let (speaker, time) = overlap.iter().max_by_key(|(_, time)| *time)?;
-    if *time < 300
-        || *time * 3 < end - start
-        || overlap
-            .iter()
-            .any(|(other, other_time)| other != speaker && other_time * 3 >= *time)
-    {
+// 这是语音覆盖时间的比较，不是模型概率。弱证据只作提示，不进入纪要。
+pub(crate) fn attribution<T: Copy + Eq + std::hash::Hash>(
+    start: i64,
+    end: i64,
+    turns: impl Iterator<Item = (i64, i64, T)>,
+) -> Option<(T, bool)> {
+    if end <= start {
         return None;
     }
-    Some(*speaker)
+    let mut overlap = HashMap::new();
+    for (from, to, id) in turns.take_while(|(from, _, _)| *from < end) {
+        let shared = to.min(end) - from.max(start);
+        if shared > 0 {
+            *overlap.entry(id).or_insert(0i64) += shared;
+        }
+    }
+    let (&id, &time) = overlap.iter().max_by_key(|(_, time)| *time)?;
+    let other = overlap
+        .iter()
+        .filter(|(key, _)| **key != id)
+        .map(|(_, v)| *v)
+        .max()
+        .unwrap_or(0);
+    let certain = time >= 300 && time * 3 >= end - start && other * 3 < time;
+    (certain || (time >= 200 && time * 6 >= end - start && time * 2 >= other * 3))
+        .then_some((id, certain))
 }
 
-fn speaker_updates(meeting: &Value, turns: &[Turn]) -> Vec<Value> {
+fn classify(segment: &Value, turns: &[Turn]) -> Option<(i32, bool)> {
+    attribution(
+        segment["startMs"].as_i64()?,
+        segment["endMs"].as_i64()?,
+        turns.iter().map(|t| (t.start, t.end, t.speaker)),
+    )
+}
+
+fn speaker_updates(meeting: &Value, turns: &[Turn], sync_names: bool) -> Vec<Value> {
     let Some(segments) = meeting["segments"].as_array() else {
         return vec![];
     };
     let matches: Vec<_> = segments
         .iter()
-        .map(|segment| dominant_speaker(segment, turns))
+        .map(|segment| classify(segment, turns))
         .collect();
     let mut used: HashSet<String> = meeting["speakerNames"]
         .as_object()
@@ -315,19 +351,36 @@ fn speaker_updates(meeting: &Value, turns: &[Turn]) -> Vec<Value> {
         if !id.is_empty() {
             used.insert(id.into());
         }
-        if let Some(speaker) = speaker.filter(|_| id.starts_with(LOCAL_PREFIX)) {
+        if id.starts_with("single-speaker:") {
+            continue;
+        }
+        if let Some((speaker, true)) =
+            speaker.filter(|_| named(meeting, id) || (!sync_names && id.starts_with(LOCAL_PREFIX)))
+        {
             anchors.entry(speaker).or_default().insert(id.into());
             reverse.entry(id.into()).or_default().insert(speaker);
         }
     }
     // 继续录音时只复用单一且双向匹配的标签，保留用户填写的名称。
+    let anchored: HashSet<_> = anchors.keys().copied().collect();
     let mut labels: HashMap<i32, String> = anchors
         .into_iter()
         .filter_map(|(speaker, ids)| {
-            if ids.len() != 1 {
+            // 优先复用已命名身份。同名的多个编号可合并，不同姓名冲突时不猜。
+            let mut known: Vec<_> = ids.iter().filter(|id| named(meeting, id)).collect();
+            known.sort();
+            let id = if let Some(&first) = known.first() {
+                if known.iter().any(|other| {
+                    text(&meeting["speakerNames"], other) != text(&meeting["speakerNames"], first)
+                }) {
+                    return None;
+                }
+                first.clone()
+            } else if ids.len() == 1 {
+                ids.iter().next()?.clone()
+            } else {
                 return None;
-            }
-            let id = ids.into_iter().next()?;
+            };
             (reverse.get(&id)?.len() == 1).then_some((speaker, id))
         })
         .collect();
@@ -336,10 +389,25 @@ fn speaker_updates(meeting: &Value, turns: &[Turn]) -> Vec<Value> {
         .iter()
         .zip(matches)
         .filter_map(|(segment, speaker)| {
-            if !text(segment, "speaker").is_empty() {
+            // 同步姓名只接收有明确姓名的匹配，既不猜测混合发言，也不覆盖已有姓名。
+            let key = text(segment, "speaker");
+            if named(meeting, key) || (!sync_names && !key.is_empty()) {
                 return None;
             }
-            let speaker = speaker?;
+            let Some((speaker, certain)) = speaker else {
+                if !sync_names && segment.get("speakerCandidate").is_some() {
+                    let mut updated = segment.clone();
+                    updated.as_object_mut()?.remove("speakerCandidate");
+                    return Some(updated);
+                }
+                return None;
+            };
+            if !certain && !key.is_empty() {
+                return None;
+            }
+            if (sync_names || anchored.contains(&speaker)) && !labels.contains_key(&speaker) {
+                return None;
+            }
             let label = labels.entry(speaker).or_insert_with(|| loop {
                 let id = format!("{LOCAL_PREFIX}{next}");
                 next += 1;
@@ -348,8 +416,13 @@ fn speaker_updates(meeting: &Value, turns: &[Turn]) -> Vec<Value> {
                 }
             });
             let mut updated = segment.clone();
-            updated["speaker"] = json!(label);
-            Some(updated)
+            updated.as_object_mut()?.remove("speakerCandidate");
+            updated[if certain {
+                "speaker"
+            } else {
+                "speakerCandidate"
+            }] = json!(label);
+            (updated != *segment).then_some(updated)
         })
         .collect()
 }
@@ -361,8 +434,8 @@ mod tests {
     #[test]
     fn fully_labeled_skips_audio_even_without_recording() {
         let meeting = json!({"segments":[{"speaker":"人工"},{"speaker":"local-speaker:1"}]});
-        assert!(audio_windows(&meeting).unwrap().is_empty());
-        assert!(audio_windows(&json!({"segments":[]})).is_err());
+        assert!(audio_windows(&meeting, false).unwrap().is_empty());
+        assert!(audio_windows(&json!({"segments":[]}), false).is_err());
     }
 
     #[test]
@@ -372,7 +445,7 @@ mod tests {
             {"startMs":60000,"endMs":90000},{"startMs":90000,"endMs":120000}
         ]});
         assert_eq!(
-            audio_windows(&meeting).unwrap(),
+            audio_windows(&meeting, false).unwrap(),
             [Window {
                 source: 0..122000,
                 offset: 0
@@ -387,7 +460,7 @@ mod tests {
             {"speaker":"人工","startMs":10000,"endMs":11000},
             {"id":"b","startMs":29000,"endMs":31000}
         ]});
-        let windows = audio_windows(&meeting).unwrap();
+        let windows = audio_windows(&meeting, false).unwrap();
         assert_eq!(
             windows,
             [
@@ -437,7 +510,7 @@ mod tests {
         );
         assert_eq!(turns.len(), 2);
         assert_eq!((turns[0].end, turns[1].start), (3000, 27000));
-        let updates = speaker_updates(&meeting, &turns);
+        let updates = speaker_updates(&meeting, &turns, false);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0]["speaker"], "local-speaker:5");
     }
@@ -492,10 +565,150 @@ mod tests {
                 speaker: 3,
             },
         ];
-        let updates = speaker_updates(&meeting, &turns);
+        let updates = speaker_updates(&meeting, &turns, false);
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0]["speaker"], "local-speaker:1");
         assert_eq!(updates[1]["speaker"], "local-speaker:2");
         assert_eq!(updates[1]["text"], "另一个人");
+    }
+
+    #[test]
+    fn sync_manual_name_only_to_clear_matches() {
+        let mut meeting = json!({"durationMs":30000,"speakerNames":{"manual-speaker:a":"甲","local-speaker:2":"乙"},
+        "segments":[
+          {"id":"a","startMs":0,"endMs":2000,"speaker":"manual-speaker:a"},
+          {"id":"b","startMs":10000,"endMs":12000,"text":"已校对"},
+          {"id":"c","startMs":12000,"endMs":14000,"speaker":"local-speaker:8"},
+          {"id":"d","startMs":14000,"endMs":16000,"speaker":"local-speaker:2"},
+          {"id":"e","startMs":16000,"endMs":18000},
+          {"id":"f","startMs":18000,"endMs":20000}
+        ]});
+        assert_eq!(audio_windows(&meeting, true).unwrap()[0].source.start, 0);
+        let turns = [
+            Turn {
+                start: 0,
+                end: 14000,
+                speaker: 3,
+            },
+            Turn {
+                start: 14000,
+                end: 16000,
+                speaker: 4,
+            },
+            Turn {
+                start: 16000,
+                end: 17000,
+                speaker: 3,
+            },
+            Turn {
+                start: 17000,
+                end: 18000,
+                speaker: 4,
+            },
+            Turn {
+                start: 18000,
+                end: 20000,
+                speaker: 5,
+            },
+        ];
+        let updates = speaker_updates(&meeting, &turns, true);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["text"], "已校对");
+        assert!(updates.iter().all(|s| s["speaker"] == "manual-speaker:a"));
+        meeting["segments"][2]["speaker"] = json!("local-speaker:2");
+        assert!(speaker_updates(&meeting, &turns, true).is_empty());
+    }
+
+    #[test]
+    #[ignore = "需要公开多人录音和 Pyannote + CAM++"]
+    fn sync_names_public_audio() {
+        let dir = std::path::PathBuf::from(std::env::var_os("PERCH_TEST_SENSE_DIR").unwrap());
+        let wave =
+            sherpa_onnx::Wave::read(dir.join("0-four-speakers-zh.wav").to_str().unwrap()).unwrap();
+        let diarizer = meeting_speech::load_speaker_model(&dir).unwrap();
+        let turns: Vec<_> = diarizer
+            .process(wave.samples())
+            .unwrap()
+            .sort_by_start_time()
+            .into_iter()
+            .map(|t| Turn {
+                start: (t.start * 1000.) as i64,
+                end: (t.end * 1000.) as i64,
+                speaker: t.speaker,
+            })
+            .collect();
+        let mut segments = Vec::new();
+        let mut speakers = Vec::new();
+        for turn in &turns {
+            let seg = json!({"startMs":turn.start,"endMs":turn.end,"id":segments.len()});
+            if let Some((speaker, true)) = classify(&seg, &turns) {
+                segments.push(seg);
+                speakers.push(speaker);
+            }
+        }
+        let anchor = speakers
+            .iter()
+            .position(|s| speakers.iter().filter(|v| *v == s).count() > 1)
+            .unwrap();
+        segments[anchor]["speaker"] = json!("manual-speaker:a");
+        let meeting = json!({"segments":segments,"speakerNames":{"manual-speaker:a":"甲"}});
+        let updated = speaker_updates(&meeting, &turns, true);
+        assert!(!updated.is_empty());
+        assert!(updated.iter().all(|s| s["speaker"] == "manual-speaker:a"
+            && speakers[s["id"].as_u64().unwrap() as usize] == speakers[anchor]));
+        eprintln!("{} matched segments", updated.len());
+    }
+
+    #[test]
+    fn candidate_is_not_a_confirmed_speaker() {
+        let m = json!({"speakerNames":{"manual:a":"测试姓名"},"segments":[
+            {"startMs":0,"endMs":1000,"speaker":"manual:a"},
+            {"startMs":1000,"endMs":2000,"speaker":"local-speaker:8"},
+            {"startMs":2000,"endMs":3000},{"startMs":3000,"endMs":4000},{"startMs":4000,"endMs":5000},
+            {"startMs":5000,"endMs":6000},{"startMs":6000,"endMs":7000}
+        ]});
+        let turns = [
+            Turn {
+                start: 0,
+                end: 2650,
+                speaker: 1,
+            },
+            Turn {
+                start: 2650,
+                end: 3500,
+                speaker: 2,
+            },
+            Turn {
+                start: 3500,
+                end: 4000,
+                speaker: 1,
+            },
+            Turn {
+                start: 4000,
+                end: 5000,
+                speaker: 1,
+            },
+            Turn {
+                start: 5000,
+                end: 6000,
+                speaker: 3,
+            },
+            Turn {
+                start: 6000,
+                end: 6250,
+                speaker: 3,
+            },
+        ];
+        let changes = speaker_updates(&m, &turns, false);
+        assert_eq!(changes.len(), 4);
+        assert_eq!(changes[0]["speakerCandidate"], "manual:a");
+        assert!(changes[0].get("speaker").is_none());
+        assert_eq!(changes[1]["speaker"], "manual:a");
+        assert_eq!(changes[2]["speaker"], changes[3]["speakerCandidate"]);
+        let input = super::super::workflow::generation_input(
+            &json!({"speakerNames":m["speakerNames"],"segments":[changes[0]]}),
+        )
+        .unwrap();
+        assert!(!input.contains("测试姓名"));
     }
 }

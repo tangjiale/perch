@@ -19,6 +19,7 @@ import {
   Pencil,
 } from "lucide-react";
 import { api, command } from "../lib/api";
+import { isSyncBusyError, retryWhileSyncing } from "../lib/sync-retry";
 import type {
   PageProps,
   Provider,
@@ -50,6 +51,13 @@ export default function Settings({
   const [providerBusy, setProviderBusy] = useState(false);
   const providerInFlight = useRef(false);
   const modelInFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [modelBusy, setModelBusy] = useState(false);
   const [removeModel, setRemoveModel] = useState<Model | null>(null);
   const [removeError, setRemoveError] = useState("");
@@ -124,18 +132,35 @@ export default function Settings({
       .getElementById(`settings-tab-${tab}`)
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tab]);
-  async function run(fn: () => Promise<unknown>, notificationTarget?: "statusbar") {
-    setBusy(true);
+  const [checks, setChecks] = useState<Record<string, { state: "pending" | "done" | "expired"; message: string }>>({});
+  function checkKey(p: Provider, m?: Model) {
+    return JSON.stringify([info.workspaceId, p.id, p.revision, m?.id, m?.revision]);
+  }
+  function checkResult(p: Provider, m?: Model) {
+    const result = checks[checkKey(p, m)];
+    return result && (
+      <div role="status" className="connection-result">
+        <span className={`tag ${result.state}`}>{result.message}</span>
+      </div>
+    );
+  }
+  async function testConnection(p: Provider, m?: Model) {
+    const key = checkKey(p, m);
+    const label = m?.name ?? p.name;
+    setChecks(prev => ({ ...prev, [key]: { state: "pending", message: "正在测试连接…" } }));
+    const started = performance.now();
     try {
-      const result = await fn();
-      await refresh();
-      await onInfo();
-      if (typeof result === "string") notify(result, notificationTarget);
-      else notify("操作完成", notificationTarget);
-    } catch (e) {
-      notify((e as Error).message);
-    } finally {
-      setBusy(false);
+      const detail = await command<string>("provider_test", { providerId: p.id, modelId: m?.id });
+      if (!mounted.current) return;
+      const message = `连接成功 · ${Math.round(performance.now() - started)} ms · ${detail}`;
+      setChecks(prev => ({ ...prev, [key]: { state: "done", message } }));
+      notify(`${label}：${message}`);
+    } catch (error) {
+      if (!mounted.current) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      const message = m?.capability === "speech" ? reason : `测试失败 · ${reason}`;
+      setChecks(prev => ({ ...prev, [key]: { state: "expired", message } }));
+      notify(`${label}：${message}`);
     }
   }
   function configureProvider(value?: Provider) {
@@ -281,18 +306,15 @@ export default function Settings({
                     <p>
                       {p.baseUrl} · {p.protocol}
                     </p>
+                    {checkResult(p)}
                   </div>
                   <div className="actions">
                     <button
-                      disabled={busy}
-                      onClick={() =>
-                        run(() =>
-                          command("provider_test", { providerId: p.id }),
-                        )
-                      }
+                      disabled={busy || checks[checkKey(p)]?.state === "pending"}
+                      onClick={() => void testConnection(p)}
                     >
                       <RefreshCw size={14} />
-                      测试连接
+                      {checks[checkKey(p)]?.state === "pending" ? "测试中…" : "测试连接"}
                     </button>
                     <button
                       onClick={() => configureProvider(p)}
@@ -334,7 +356,7 @@ export default function Settings({
                         .filter((m) => m.providerId === p.id)
                         .map((m) => (
                           <tr key={m.id}>
-                            <td>{m.name}</td>
+                            <td>{m.name}{checkResult(p, m)}</td>
                             <td>{m.remoteModelId}</td>
                             <td>
                               {
@@ -367,17 +389,10 @@ export default function Settings({
                             </td>
                             <td className="actions">
                               <button
-                                disabled={busy}
-                                onClick={() =>
-                                  run(() =>
-                                    command("provider_test", {
-                                      providerId: p.id,
-                                      modelId: m.id,
-                                    }),
-                                  )
-                                }
+                                disabled={busy || checks[checkKey(p, m)]?.state === "pending"}
+                                onClick={() => void testConnection(p, m)}
                               >
-                                测试
+                                {checks[checkKey(p, m)]?.state === "pending" ? "测试中…" : "测试"}
                               </button>
                               <button
                                 className="icon-button"
@@ -426,14 +441,30 @@ export default function Settings({
               <div className="actions">
                 <button
                   disabled={busy || zentaoSaving || !zentao.revision}
-                  onClick={() =>
-                    run(
-                      () => command("zentao_sync", { connectionId: zentao.id }),
-                      "statusbar",
-                    )
-                  }
+                  onClick={async () => {
+                    if (busy) return;
+                    setBusy(true);
+                    try {
+                      const result = await retryWhileSyncing(
+                        () =>
+                          command("zentao_sync", { connectionId: zentao.id }),
+                        { aborted: () => !mounted.current },
+                      );
+                      if (!mounted.current) return;
+                      await refresh();
+                      await onInfo();
+                      if (!mounted.current) return;
+                      if (typeof result === "string") notify(result, "statusbar");
+                      else notify("操作完成", "statusbar");
+                    } catch (e) {
+                      if (!mounted.current && isSyncBusyError(e)) return;
+                      if (mounted.current) notify((e as Error).message);
+                    } finally {
+                      if (mounted.current) setBusy(false);
+                    }
+                  }}
                 >
-                  <RefreshCw size={14} />
+                  <RefreshCw size={14} className={busy ? "icon-spin" : undefined} />
                   {busy ? "同步中…" : "同步项目与执行"}
                 </button>
                 <button

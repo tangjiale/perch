@@ -1,4 +1,5 @@
-import type { ZentaoBug } from "./types";
+import { DateTime } from "luxon";
+import type { ZentaoBug, ZentaoBugHistoryEntry } from "./types";
 
 export function bugDetailUrl(baseUrl: string, remoteId: string) {
   const url = new URL("index.php", baseUrl.replace(/\/?$/, "/"));
@@ -8,7 +9,7 @@ export function bugDetailUrl(baseUrl: string, remoteId: string) {
   return url;
 }
 
-function imageLink(source: string, detail?: URL) {
+export function imageLink(source: string, detail?: URL) {
   if (!source || /^(data|blob|file):/i.test(source)) return "[图片无可分享链接]";
   const match = source.match(/^(?:\{|%7B)(\d+)\.(png|jpe?g|gif|webp)(?:\}|%7D)$/i);
   try {
@@ -26,12 +27,10 @@ function imageLink(source: string, detail?: URL) {
   }
 }
 
-export function formatBugCopy(bug: ZentaoBug, baseUrl?: string) {
-  const local = bug.source === "local";
-  const detail = !local && baseUrl ? bugDetailUrl(baseUrl, bug.remoteId) : undefined;
+function htmlToCopyText(html: string, detail?: URL) {
   // template 内容保持离屏且不激活资源，只提取文本和图片地址。
   const template = document.createElement("template");
-  template.innerHTML = bug.steps;
+  template.innerHTML = html;
   const body = template.content;
   body.querySelectorAll("script,style,iframe,object,svg,noscript").forEach(node => node.remove());
   body.querySelectorAll("img").forEach(img => {
@@ -51,14 +50,62 @@ export function formatBugCopy(bug: ZentaoBug, baseUrl?: string) {
       item.after("\n");
     });
   });
-  const steps = body.textContent?.replace(/\u00a0/g, " ").replace(/[ \t]*\n(?:[ \t]*\n)*/g, "\n").trim();
-  return [
+  return body.textContent?.replace(/\u00a0/g, " ").replace(/[ \t]*\n(?:[ \t]*\n)*/g, "\n").trim() ?? "";
+}
+
+function formatHistoryDate(value: string | null) {
+  if (!value) return "时间未提供";
+  const parsed = DateTime.fromISO(value.replace(" ", "T"), { setZone: true });
+  return parsed.isValid ? parsed.toFormat("yyyy-MM-dd HH:mm:ss") : value;
+}
+
+export function formatBugHistorySection(
+  entries: ZentaoBugHistoryEntry[],
+  detail?: URL,
+  convertHtml: (html: string, detail?: URL) => string = htmlToCopyText,
+) {
+  const items: string[] = [];
+  for (const entry of entries) {
+    if (!entry.comment) continue;
+    const content = convertHtml(entry.comment, detail).trim();
+    if (!content) continue;
+    const time = formatHistoryDate(entry.date);
+    const actor = entry.actor?.trim() || "未知操作人";
+    const index = items.length + 1;
+    if (content.includes("\n") || content.includes("图片：")) {
+      const indented = content
+        .split("\n")
+        .map(line => `  ${line}`)
+        .join("\n");
+      items.push(`${index}. ${time} ${actor} 备注：\n${indented}`);
+    } else {
+      items.push(`${index}. ${time} ${actor} 备注：${content}`);
+    }
+  }
+  if (!items.length) return "";
+  return ["历史记录：", ...items].join("\n");
+}
+
+export function formatBugCopy(
+  bug: ZentaoBug,
+  baseUrl?: string,
+  historyEntries?: ZentaoBugHistoryEntry[],
+) {
+  const local = bug.source === "local";
+  const detail = !local && baseUrl ? bugDetailUrl(baseUrl, bug.remoteId) : undefined;
+  const steps = htmlToCopyText(bug.steps, detail);
+  const parts = [
     `禅道地址：${detail?.href ?? (local ? "本地 BUG" : "连接不可用")}`,
     `bugId：${local ? bug.id : bug.remoteId}`,
     `标题：${bug.title}`,
     "复现步骤：",
     steps || "未填写",
-  ].join("\n");
+  ];
+  if (!local && historyEntries?.length) {
+    const historySection = formatBugHistorySection(historyEntries, detail);
+    if (historySection) parts.push("", historySection);
+  }
+  return parts.join("\n");
 }
 
 export function formatBugAgentFooter(
@@ -109,6 +156,10 @@ export function formatBugAgentFooter(
   return lines.join("\n");
 }
 
-export function formatBugCopyForAgent(bug: ZentaoBug, baseUrl?: string) {
-  return `${formatBugCopy(bug, baseUrl)}\n\n${formatBugAgentFooter(bug)}`;
+export function formatBugCopyForAgent(
+  bug: ZentaoBug,
+  baseUrl?: string,
+  historyEntries?: ZentaoBugHistoryEntry[],
+) {
+  return `${formatBugCopy(bug, baseUrl, historyEntries)}\n\n${formatBugAgentFooter(bug)}`;
 }

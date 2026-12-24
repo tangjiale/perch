@@ -4,6 +4,7 @@ export interface MeetingSegment {
   endMs: number;
   text: string;
   speaker?: string;
+  speakerCandidate?: string;
 }
 export interface MindMapNode {
   label: string;

@@ -24,6 +24,13 @@
   const marks = () => window.__calls.filter((call) => call.name === "meeting_mark_speaker");
   const row = (text) => [...document.querySelectorAll(".meeting-segment")].find((item) => item.querySelector("textarea").value.includes(text));
   const speaker = (text) => row(text)?.querySelector(".meeting-segment-speaker");
+  const chooseSpeaker = async (trigger, label) => {
+    trigger.click();
+    const option = () => [...document.querySelectorAll('[role="option"]')].find(el => el.textContent.trim() === label);
+    await until(option, "打开参会人下拉名单：" + label);
+    if (dialog()) throw new Error("选择参会人时不应弹窗");
+    option().click();
+  };
   const native = window.__TAURI_INTERNALS__;
   const original = native.invoke;
   const profiles = [{ id: "profile-1", name: "已登记的晓林", revision: 1 }];
@@ -34,6 +41,16 @@
   let releaseDiarize;
   native.invoke = async (name, args) => {
     if (name === "meeting_realtime_push" && blockedPush) await blockedPush;
+    if (name === "meeting_diarize" && args.syncNames) {
+      const m = window.__meetings.find(meeting => meeting.id === args.id);
+      if (args.revision !== m.revision) throw "版本不匹配";
+      const match = m.segments.find(s => s.speaker === "local-speaker:1");
+      if (match) {
+        match.speaker = m.segments[0].speaker;
+        m.revision++;
+      }
+      return structuredClone({ meeting: m, assigned: match ? 1 : 0 });
+    }
     if (name === "meeting_diarize") await new Promise((resolve) => { releaseDiarize = resolve; });
     switch (name) {
       case "meeting_speaker_profiles":
@@ -98,7 +115,39 @@
   };
 
   await until(() => speaker("本周先完成"), "已有转录");
-  speaker("本周先完成").click();
+  const roster = () => document.querySelector(".meeting-roster");
+  const names = () => [...roster().querySelectorAll("input")];
+  assert(names().length === 2 && roster().textContent.includes("说话人 2 人"), "顶部按发言人计数");
+  names()[0].click();
+  fill(names()[0], "甲方");
+  fill(names()[1], "乙方");
+  await until(() => button("保存全部修改"), "可批量保存");
+  assert(!dialog() && speaker("本周先完成").textContent.includes("甲方") && speaker("下周三").textContent.includes("乙方"), "原位修改同步两人的发言，无弹窗");
+  button("保存全部修改").click();
+  await until(() => !button("保存全部修改"), "批量保存结束");
+  assert(window.__meetings[0].speakerNames.speaker_0 === "甲方" && window.__meetings[0].speakerNames.speaker_1 === "乙方", "一次保存两人姓名");
+  names()[1].focus();
+  fill(names()[1], " 甲方 ");
+  await until(() => button("保存全部修改"), "同名草稿");
+  names()[1].blur();
+  await until(() => names().length === 1, "合并同名说话人");
+  assert(roster().textContent.includes("说话人 1 人") && roster().textContent.includes("2 段"), "合并人数与段数");
+  document.querySelector('[aria-label="筛选说话人"]').click();
+  await until(() => [...document.querySelectorAll('[role=option]')].some(el => el.textContent.includes("甲方 · 2 段")), "合并筛选项");
+  [...document.querySelectorAll('[role=option]')].find(el => el.textContent.includes("甲方 · 2 段")).click();
+  await until(() => !document.querySelector('[role=option]'), "关闭筛选");
+  assert(speaker("本周先完成") && speaker("下周三"), "同名筛选覆盖全部编号");
+  names()[0].focus();
+  fill(names()[0], "合并姓名");
+  await until(() => speaker("下周三")?.textContent.includes("合并姓名"), "合并后统一改名");
+  button("保存全部修改").click();
+  await until(() => !button("保存全部修改"), "保存合并姓名");
+  assert(Object.values(window.__meetings[0].speakerNames).every(name => name === "合并姓名"), "合并改名保存至两个原始编号");
+  document.querySelector('[aria-label="筛选说话人"]').click();
+  await until(() => document.querySelector('[role=option]'), "打开筛选");
+  [...document.querySelectorAll('[role=option]')].find(el => el.textContent.includes("全部说话人")).click();
+  await until(() => !document.querySelector('[role=option]'), "恢复全部");
+  await chooseSpeaker(speaker("本周先完成"), "更多标记选项…");
   await until(() => dialog()?.querySelector("h2")?.textContent === "标记说话人", "标记弹窗");
   assert(!dialog().querySelector('input[type="checkbox"]'), "模型未就绪时隐藏记住声纹");
   action("取消").click();
@@ -114,6 +163,20 @@
   await until(() => button("识别说话人") && !button("识别说话人").disabled, "可以开始识别");
   button("识别说话人").click();
   await until(() => releaseDiarize && document.body.textContent.includes("正在后台识别说话人"), "后台识别提示");
+  const progress = document.querySelector(".meeting-retranscribe-bar .feedback-progress");
+  const root = document.documentElement;
+  const initialTheme = root.dataset.theme;
+  for (const theme of ["light", "dark"]) {
+    root.dataset.theme = theme;
+    const style = getComputedStyle(progress);
+    assert(progress.querySelector("svg") && style.color === (theme === "light" ? "rgb(8, 78, 153)" : "rgb(166, 213, 255)")
+      && style.backgroundColor !== "rgba(0, 0, 0, 0)", theme + " 主题后台进度有独立颜色、底色和图标");
+    progress.style.maxWidth = "215px";
+    assert(progress.scrollWidth <= progress.clientWidth && progress.clientHeight > 42, "窄屏进度自动换行");
+    progress.style.removeProperty("max-width");
+  }
+  if (initialTheme) root.dataset.theme = initialTheme;
+  else delete root.dataset.theme;
   assert(!button("继续录音").disabled && !speaker("本周先完成").disabled, "后台识别不锁住录音和发言标记");
   fill(document.querySelector('[aria-label="会议名称"]'), "未保存标题");
   await until(() => !button("保存修改").disabled, "允许校对");
@@ -122,7 +185,7 @@
   assert(document.querySelector('[aria-label="会议名称"]').value === "未保存标题", "后台识别保留编辑中的标题");
   fill(row("本周先完成").querySelector("textarea"), "未保存校对内容");
   await until(() => speaker("未保存校对内容"), "转录草稿");
-  speaker("未保存校对内容").click();
+  await chooseSpeaker(speaker("未保存校对内容"), "更多标记选项…");
   await until(() => !!nameInput(), "保存段标记弹窗");
   fill(nameInput(), "历史段姓名");
   conflict = true;
@@ -131,6 +194,8 @@
   assert(nameInput().value === "历史段姓名" && marks().length === 1, "版本冲突保留姓名且不自动重放");
   action("保存标记").click();
   await until(() => !dialog() && speaker("未保存校对内容")?.textContent.includes("历史段姓名"), "最新 revision 标记成功");
+  await until(() => speaker("下周三")?.textContent.includes("历史段姓名"), "同步本场姓名");
+  assert(marks()[1].args.request.remember === false, "不登记声纹也能同步本场其他匹配片段");
   assert(marks()[1].args.request.revision > marks()[0].args.request.revision
     && document.querySelector('[aria-label="会议名称"]').value === "未保存标题"
     && !button("保存修改").disabled, "专用标记保留未保存标题与转录草稿");
@@ -150,7 +215,7 @@
   await until(() => speaker("实时转写片段"), "实时段标记按钮");
   const savedButton = speaker("未保存校对内容");
   assert(savedButton && !savedButton.disabled, "录音中已落库段依然能标记");
-  savedButton.click();
+  await chooseSpeaker(savedButton, "更多标记选项…");
   await until(() => dialog() && nameInput(), "录音中已落库段弹窗");
   fill(nameInput(), "录音中改历史段");
   delayMark = true;
@@ -164,14 +229,14 @@
   releaseMark = undefined;
   await until(() => !dialog(), "旧版本标记响应结束");
   const latestRevision = window.__meetings[0].revision;
-  speaker("未保存校对内容").click();
+  await chooseSpeaker(speaker("未保存校对内容"), "更多标记选项…");
   await until(() => !!nameInput(), "重新打开已落库段");
   fill(nameInput(), "用最新版本标记");
   action("保存标记").click();
   await until(() => !dialog(), "用最新 revision 提交已落库段");
   assert(marks().at(-1).args.request.revision === latestRevision, "分片保存的新版本未被延迟的标记响应覆盖");
 
-  speaker("实时转写片段").click();
+  await chooseSpeaker(speaker("实时转写片段"), "更多标记选项…");
   await until(() => !!dialog()?.querySelector('[aria-label="选择已保存说话人或手填名字"]'), "读取已保存说话人");
   const latestRange = { ...session.lines[0] };
   window.__emitRealtime([{ ...latestRange, startMs: latestRange.endMs, endMs: latestRange.endMs + 100, text: "替换为相邻发言" }]);
@@ -180,7 +245,7 @@
   action("取消").click();
   window.__emitRealtime([latestRange]);
   await until(() => speaker("实时转写片段"), "重新选择原实时段");
-  speaker("实时转写片段").click();
+  await chooseSpeaker(speaker("实时转写片段"), "更多标记选项…");
   await until(() => !!dialog()?.querySelector('[aria-label="选择已保存说话人或手填名字"]'), "重新加载说话人选项");
   window.__emitRealtime([{ ...latestRange, startMs: latestRange.startMs + 5 }]);
   await until(() => !!speaker("实时转写片段"), "更新为明显重叠的时间范围");
@@ -196,7 +261,7 @@
     && marks().at(-1).args.request.endMs === latestRange.endMs
     && marks().at(-1).args.request.revision === undefined, "实时段按 sessionId 选择已保存说话人");
 
-  speaker("实时转写片段").click();
+  await chooseSpeaker(speaker("实时转写片段"), "更多标记选项…");
   await until(() => !!dialog()?.querySelector('input[type="checkbox"]'), "声纹模型就绪");
   fill(nameInput(), "已确认的实时姓名");
   dialog().querySelector('input[type="checkbox"]').click();
@@ -223,7 +288,7 @@
       && window.__meetings[0].speakerNames[segment.speaker] === "已确认的实时姓名"), "录音结束后实时标记落库");
   assert(marks().at(-1).args.request.remember && document.body.textContent.includes("音频不足")
     && speaker("实时转写片段").textContent.includes("已确认的实时姓名"), "声纹失败提示可重试，实时姓名保留在落库转录");
-  speaker("实时转写片段").click();
+  await chooseSpeaker(speaker("实时转写片段"), "更多标记选项…");
   await until(() => nameInput()?.value === "已确认的实时姓名", "落库后可再次标记");
   fill(nameInput(), "暂停后更改姓名");
   action("保存标记").click();
@@ -237,7 +302,7 @@
   const nextLine = { id: `realtime:${nextId}:0`, startMs: nextSession.startMs, endMs: nextSession.startMs + 100, text: "收尾时有变化" };
   window.__emitRealtime([nextLine]);
   await until(() => speaker(nextLine.text), "展开收尾期间的实时段");
-  speaker(nextLine.text).click();
+  await chooseSpeaker(speaker(nextLine.text), "更多标记选项…");
   await until(() => !!nameInput(), "收尾期间的标记弹窗");
   fill(nameInput(), "需复核的姓名");
   window.__emitRealtime([{ ...nextLine, endMs: nextLine.endMs + 20 }]);
@@ -263,7 +328,7 @@
   dialog().querySelector('[aria-label="关闭"]')?.click();
   if (dialog()) dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
   await until(() => !dialog(), "关闭管理");
-  speaker("未保存校对内容").click();
+  await chooseSpeaker(speaker("未保存校对内容"), "更多标记选项…");
   await until(() => !!nameInput(), "登记声纹");
   fill(nameInput(), "选段登记测试");
   dialog().querySelector('input[type="checkbox"]').click();
@@ -281,6 +346,10 @@
   const req = marks().at(-1).args.request;
   assert(req.startMs === 12000 && req.sampleRange.startMs === 14000 && req.sampleRange.endMs === 23000,
     "试听选区与整段标注范围独立");
+  await chooseSpeaker(speaker("未保存校对内容"), "陈舟");
+  await until(() => speaker("未保存校对内容").textContent.includes("陈舟"), "直接切换参会人");
+  assert(!dialog() && marks().at(-1).args.request.name === "陈舟" && !marks().at(-1).args.request.remember,
+    "选择参会人直接保存，无弹窗且不登记声纹");
   button("说话人管理").click();
   await until(() => dialog()?.textContent.includes("选段登记测试"), "管理中显示新声纹");
   return { passed: true, checks };

@@ -42,3 +42,14 @@ html[data-theme="dark"] .model-status-switch {
     transition: none;
   }
 }
+
+.connection-result {
+  margin-top: 6px;
+  white-space: normal;
+}
+.connection-result .tag {
+  max-width: min(100%, 32ch);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}

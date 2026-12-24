@@ -32,7 +32,7 @@ function ProfileLoadStatus({ loading, error, reload }: ReturnType<typeof useSpea
   );
 }
 
-export type SpeakerChoice = Pick<MeetingSpeakerMark, "name" | "profileId" | "remember" | "sampleRange">;
+export type SpeakerChoice = Pick<MeetingSpeakerMark, "name" | "profileId" | "remember" | "sampleRange" | "singleSegment">;
 
 export function MeetingSpeakerMarkDialog({
   workspaceId, meetingId, initialName, startMs, endMs, canRemember, retry, available, onClose, onMark,
@@ -51,6 +51,7 @@ export function MeetingSpeakerMarkDialog({
   const saved = useSpeakerProfiles(workspaceId);
   const [profileId, setProfileId] = useState("");
   const [name, setName] = useState(initialName);
+  const [singleSegment, setSingleSegment] = useState(false);
   const [remember, setRemember] = useState(retry);
   const [sampleStart, setSampleStart] = useState(startMs);
   const [sampleEnd, setSampleEnd] = useState(Math.min(endMs, startMs + 20_000));
@@ -93,9 +94,9 @@ export function MeetingSpeakerMarkDialog({
         setError("");
         try {
           await onMark(profileId
-            ? { profileId, remember: false }
+            ? { profileId, remember: false, singleSegment }
             : {
-              name: name.trim(), remember: canRemember && remember,
+              name: name.trim(), singleSegment, remember: canRemember && remember,
               ...(canRemember && remember && canTrim ? { sampleRange } : {}),
             });
         } catch (cause) {
@@ -107,6 +108,12 @@ export function MeetingSpeakerMarkDialog({
         }
       }}>
         <p className="meeting-hint">转录片段 {start === end ? start : `${start}–${end}`}</p>
+        <GlassSelect aria-label="标记范围" disabled={busy} value={singleSegment ? "one" : "all"}
+          options={[{ value: "all", label: "同步本场同一说话人" }, { value: "one", label: "仅修改这一段" }]}
+          onValueChange={v => setSingleSegment(v === "one")} />
+        <p className="meeting-hint">{singleSegment ? "此段独立标记，不更改其他发言。" : canRemember
+          ? "保存后自动匹配本场未命名的发言。录音中标记会在结束后匹配，无需记住声纹。"
+          : "相同说话人编号会同步改名。安装说话人模型后，还可匹配本场其他未命名发言。"}</p>
         <ProfileLoadStatus {...saved} />
         {(saved.profiles.length > 0 || !!profileId) && (
           <GlassSelect

@@ -1,16 +1,20 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Copy, Sparkles, XCircle } from "lucide-react";
 import { formatBugCopy, formatBugCopyForAgent } from "../lib/bug-copy";
-import type { ZentaoBug } from "../lib/types";
+import type { ZentaoBug, ZentaoBugHistoryEntry } from "../lib/types";
 
 export default function BugCopyButton({
   bug,
   baseUrl,
   variant = "default",
+  historyEntries,
+  fetchHistory,
 }: {
   bug: ZentaoBug;
   baseUrl?: string;
   variant?: "default" | "agent";
+  historyEntries?: ZentaoBugHistoryEntry[];
+  fetchHistory?: () => Promise<ZentaoBugHistoryEntry[]>;
 }) {
   const isAgent = variant === "agent";
   const [state, setState] = useState<"idle" | "pending" | "success" | "error">("idle");
@@ -24,9 +28,17 @@ export default function BugCopyButton({
   async function copy() {
     setState("pending");
     try {
+      let entries = historyEntries;
+      if (entries === undefined && fetchHistory) {
+        try {
+          entries = await fetchHistory();
+        } catch {
+          entries = [];
+        }
+      }
       const text = isAgent
-        ? formatBugCopyForAgent(bug, baseUrl)
-        : formatBugCopy(bug, baseUrl);
+        ? formatBugCopyForAgent(bug, baseUrl, entries)
+        : formatBugCopy(bug, baseUrl, entries);
       await navigator.clipboard.writeText(text);
       setState("success");
     } catch {

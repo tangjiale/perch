@@ -694,3 +694,58 @@ async fn summary_request_contains_context_and_uses_transcript_as_fact_source() {
     }
     assert!(sent.contains("用户人工补充"));
 }
+
+#[tokio::test]
+async fn summary_distinguishes_invalid_headers_and_slow_response() {
+    let (_dir, store, meeting) = fixture();
+    let mut job = job_for(&store, &meeting);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    job.provider = json!({"baseUrl":format!("http://{}/v1",listener.local_addr().unwrap()),"protocol":"openai-completions"});
+    job.key = "fixture\ninvalid".into();
+    let error = generate_text(&job, "测试").await.unwrap_err();
+    assert!(error.contains("配置无效") && !error.contains("fixture"));
+    job.key = "fixture".into();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .read_timeout(std::time::Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let error = generate_with_client(&job, "测试", &client)
+        .await
+        .unwrap_err();
+    assert!(error.contains("响应超时") && error.contains("转录已保留"));
+    drop(listener);
+    let error = generate_with_client(&job, "测试", &client)
+        .await
+        .unwrap_err();
+    assert!(error.contains("无法连接纪要服务"));
+}
+
+#[tokio::test]
+async fn summary_long_transcript_reaches_last_segment_and_commits() {
+    let (_dir, store, mut meeting) = fixture();
+    meeting["durationMs"] = json!(2540000);
+    meeting["segments"]=json!((0..106).map(|i|json!({"id":format!("s{i}"),"startMs":i*23960,"endMs":(i+1)*23960,"text":format!("第{i}段 {}", "讨论产品验收计划。".repeat(20))})).collect::<Vec<_>>());
+    let input = generation_input(&meeting).unwrap();
+    let content = document(json!([])).to_string();
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":content}}]})
+    );
+    let (address, server) = http_response(body, "text/event-stream");
+    let mut job = job_for(&store, &meeting);
+    job.provider =
+        json!({"baseUrl":format!("http://{address}/v1"),"protocol":"openai-completions"});
+    let (result, usage) = generate_text(&job, &input).await.unwrap();
+    assert!(server.join().unwrap().contains("第105段"));
+    let saved = commit_analysis(
+        &store,
+        &store.workspace_id,
+        "workflow",
+        &job,
+        &result,
+        usage,
+    )
+    .unwrap();
+    assert_eq!(saved["analysis"]["mindMap"]["label"], "研发周会");
+}

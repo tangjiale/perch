@@ -22,13 +22,63 @@
   flex-wrap: wrap;
 }
 
+.ost-main-toolbar,
+.ost-main-toolbar .ost-toolbar-left,
+.ost-main-toolbar .ost-toolbar-right {
+  flex-wrap: nowrap;
+}
+
+.ost-main-toolbar {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.ost-main-toolbar .ost-toolbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ost-main-toolbar .ost-toolbar-right {
+  flex: none;
+}
+
+.ost-main-toolbar .ost-toolbar-right button,
+.ost-main-toolbar .ost-fav-toggle,
+.ost-main-toolbar .segmented button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ost-main-toolbar .segmented {
+  flex: 0 1 auto;
+  min-width: 160px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  gap: 2px;
+}
+
+.ost-main-toolbar .segmented button {
+  padding-inline: 7px;
+}
+
+.ost-main-toolbar .ost-search-box {
+  flex: 1 0 90px;
+  min-width: 90px;
+  max-width: 200px;
+}
+
+.ost-main-toolbar .ost-search-box input {
+  min-width: 0;
+  width: 100%;
+}
+
 .ost-search-box {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 0 10px;
   height: 36px;
-  min-width: 180px;
+  min-width: 150px;
   border-radius: var(--lg-radius-control);
   border: 1px solid var(--lg-border);
   background: var(--lg-card-bg);
@@ -48,14 +98,11 @@
   background: transparent;
   padding: 0;
   height: 100%;
-  min-width: 130px;
+  min-width: 110px;
+  width: 140px;
   box-shadow: none;
   outline: none;
   font-size: 13px;
-}
-
-.ost-category-select {
-  min-width: 138px;
 }
 
 .ost-fav-toggle.active {
@@ -116,15 +163,15 @@ html[data-theme="dark"] .ost-fav-toggle.active {
 
 .ost-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .ost-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 16px;
+  gap: 8px;
+  padding: 12px;
   border-radius: var(--lg-radius-card);
   border: 1px solid var(--lg-border);
   background: var(--lg-card-bg);
@@ -145,17 +192,18 @@ html[data-theme="dark"] .ost-fav-toggle.active {
 }
 
 .ost-card-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
 .ost-logo {
   flex: none;
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -226,7 +274,8 @@ html[data-theme="dark"] .ost-logo.kind-tool {
   background: transparent;
   box-shadow: none;
   text-align: left;
-  font-size: 14.5px;
+  justify-content: flex-start;
+  font-size: 13.5px;
   font-weight: 650;
   line-height: 1.3;
   color: inherit;
@@ -391,12 +440,6 @@ html[data-theme="dark"] .ost-star-btn.active {
 }
 
 /* 弹窗内部控件 */
-.ost-form-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
 .ost-category-field {
   display: flex;
   align-items: center;
@@ -481,8 +524,15 @@ html[data-theme="dark"] .ost-star-btn.active {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 300px;
+  max-height: min(52vh, 460px);
   overflow-y: auto;
+}
+
+.ost-category-preset {
+  width: 68px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .ost-category-row {
@@ -524,6 +574,17 @@ html[data-theme="dark"] .ost-star-btn.active {
   word-break: break-word;
 }
 
+iframe.ost-export-preview {
+  display: block;
+  width: 100%;
+  height: 340px;
+  padding: 0;
+}
+
+.ost-export-actions {
+  justify-content: flex-end;
+}
+
 html[data-theme="dark"] .ost-export-preview {
   background: rgba(18, 20, 23, 0.65);
 }
@@ -537,11 +598,20 @@ html[data-theme="dark"] .ost-export-preview {
   color: var(--muted);
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1120px) {
   .ost-grid {
-    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-  .ost-form-row {
+}
+
+@media (max-width: 800px) {
+  .ost-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 500px) {
+  .ost-grid {
     grid-template-columns: 1fr;
   }
 }

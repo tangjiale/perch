@@ -34,6 +34,7 @@
         transcription: window.__speechModel,
         "x-asr-480": missingModel("x-asr-480", 133895136),
         "zipformer-zh": missingModel("zipformer-zh", 167360920),
+        sensevoice: missingModel("sensevoice", 239 * 1024 * 1024),
       };
       window.__speechRecommendation = {
         model: "r2t2",
@@ -120,6 +121,16 @@
         unregisterCallback: (id) => delete window.__callbacks[id],
         invoke: async (name, args) => {
           window.__calls.push({ name, args });
+          if (name === "meeting_local_preview") {
+            window.__preview = { segments: [{ id: "replacement", startMs: 0, endMs: 500, text: "本机候选稿" }], speakerNames: {} };
+            return structuredClone(window.__preview);
+          }
+          if (name === "meeting_local_finish") {
+            const target = window.__meetings.find(m => m.id === args.id);
+            if (args.apply) Object.assign(target, window.__preview, { revision: target.revision + 1 });
+            window.__preview = null;
+            return args.apply ? structuredClone(target) : null;
+          }
           if (name === "meeting_speech_status") return structuredClone(window.__speechModels[args.model ?? "transcription"]);
           if (name === "meeting_speech_recommendation") return structuredClone(window.__speechRecommendation);
           if (name === "prepare_meeting_speech_model") {
@@ -164,6 +175,28 @@
             model.downloadedBytes = Math.ceil(model.totalBytes * 0.6);
             model.canUninstall = false;
             return;
+          }
+          if (name === "meeting_groups") {
+            const state = window.__groups ??= { revision: 0, groups: [] };
+            const c = args.change;
+            if (c) {
+              if (args.revision !== state.revision) throw "版本冲突";
+              const groups = state.groups;
+              const g = groups.find(item => item.id === c.id);
+              if (c.type === "create") groups.push({ id: crypto.randomUUID(), name: c.name, collapsed: false, members: [] });
+              if (c.type === "rename") g.name = c.name;
+              if (c.type === "collapse") g.collapsed = c.collapsed;
+              if (c.type === "sort") {
+                const to = groups.findIndex(item => item.id === c.target);
+                groups.splice(to, 0, groups.splice(groups.indexOf(g), 1)[0]);
+              }
+              if (c.type === "move") for (const item of groups) {
+                item.members = item.members.filter(id => id !== c.meeting);
+                if (item.id === c.group) { item.members.push(c.meeting); item.collapsed = false; }
+              }
+              state.revision++;
+            }
+            return structuredClone(state);
           }
           if (name === "meeting_list")
             return structuredClone(window.__meetings);
@@ -218,7 +251,8 @@
           }
           if (name === "meeting_audio") {
             if (window.__audioReadPending) await new Promise(resolve => { window.__releaseAudio = resolve; });
-            const rate = 16000, frames = rate * 60, buffer = new ArrayBuffer(44 + frames * 2), view = new DataView(buffer);
+            const clip = window.__meetings.find(m => m.id === args.id)?.segments.find(s => s.id === args.segmentId);
+            const rate = 16000, frames = clip ? (clip.endMs - clip.startMs) * 16 : rate * 60, buffer = new ArrayBuffer(44 + frames * 2), view = new DataView(buffer);
             const label = (offset, text) => [...text].forEach((char, index) => view.setUint8(offset + index, char.charCodeAt(0)));
             label(0, "RIFF"); view.setUint32(4, buffer.byteLength - 8, true); label(8, "WAVE"); label(12, "fmt ");
             view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);

@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   collectAllTags,
   filterOpenSourceTools,
+  formatOpenSourceToolsHtml,
   formatOpenSourceToolsMarkdown,
   normalizeTags,
   parseTagInput,
   safeWebUrl,
-  UNGROUPED_CATEGORY,
+  toolCategoryNames,
+  toolCategoryFields,
 } from "./open-source-tools";
 import type { OpenSourceTool, OpenSourceToolCategory } from "./types";
 
@@ -47,6 +49,18 @@ const tools: OpenSourceTool[] = [
 ];
 
 describe("open-source-tools helpers", () => {
+  it("exports standalone HTML with safe links and escaped text", () => {
+    const html = formatOpenSourceToolsHtml([
+      { ...tools[0], description: "<script>alert(1)</script>", tags: ["A&B"] },
+      { ...tools[1], url: "javascript:alert(1)" },
+    ], categories);
+    expect(html).toContain("<h2>效率软件</h2>");
+    expect(html).toContain('href="https://www.raycast.com/"');
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("#A&amp;B");
+    expect(html).not.toMatch(/<script|javascript:/i);
+  });
+
   it("validates web URLs safely", () => {
     expect(safeWebUrl("https://github.com/tauri-apps/tauri")).toBe(
       "https://github.com/tauri-apps/tauri",
@@ -62,12 +76,16 @@ describe("open-source-tools helpers", () => {
     expect(collectAllTags(tools)).toEqual(["免费", "macOS", "Rust"]);
   });
 
-  it("filters by kind, category, uncategorized, tag, favorite, and query", () => {
-    const names = new Map(categories.map((c) => [c.id, c.name]));
+  it("uses one category per tool and combines it with tags, favorite and search", () => {
+    const names = toolCategoryNames(categories);
+    const filter = { categoryId: "software", tag: "", favoriteOnly: false, query: "" };
+    expect(filterOpenSourceTools(tools, filter, names)).toEqual([]);
+    expect(toolCategoryFields("c1", "software")).toEqual({ kind: "software", categoryId: "c1" });
+    expect(toolCategoryFields("skill", "software")).toEqual({ kind: "skill", categoryId: null });
     expect(
       filterOpenSourceTools(
         tools,
-        { kind: "all", categoryId: UNGROUPED_CATEGORY, tag: "", favoriteOnly: false, query: "" },
+        { categoryId: "opensource", tag: "", favoriteOnly: false, query: "" },
         names,
       ).map((t) => t.id),
     ).toEqual(["t2"]);
@@ -75,19 +93,19 @@ describe("open-source-tools helpers", () => {
     expect(
       filterOpenSourceTools(
         tools,
-        { kind: "software", categoryId: "", tag: "MACOS", favoriteOnly: true, query: "启动器" },
+        { categoryId: "c1", tag: "MACOS", favoriteOnly: true, query: "启动器" },
         names,
       ).map((t) => t.id),
     ).toEqual(["t1"]);
   });
 
-  it("exports grouped markdown with escaped link names and uncategorized last", () => {
+  it("exports grouped markdown with escaped link names under the displayed category", () => {
     const md = formatOpenSourceToolsMarkdown(tools, categories, "我的开源工具");
     expect(md).toContain("# 我的开源工具");
     expect(md).toContain("## 效率软件");
-    expect(md).toContain("## 未分类");
-    expect(md.indexOf("## 效率软件")).toBeLessThan(md.indexOf("## 未分类"));
-    expect(md).toContain("★ [Raycast \\[macOS\\]](https://www.raycast.com/)（软件）");
+    expect(md).toContain("## 开源项目");
+    expect(md).not.toContain("（软件）");
+    expect(md).toContain("★ [Raycast \\[macOS\\]](https://www.raycast.com/)");
     expect(md).toContain("  - 快速启动器");
     expect(md).toContain("  - 支持丰富插件");
   });

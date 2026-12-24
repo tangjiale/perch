@@ -111,8 +111,8 @@ export default function AppLogoPicker({
       setStatus("图片不能超过 2 MB");
       return;
     }
-    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-      setStatus("请选择 PNG、JPEG 或 WebP 图片");
+    if (!["image/png", "image/jpeg", "image/webp", "image/svg+xml"].includes(file.type)) {
+      setStatus("请选择 PNG、JPEG、WebP 或 SVG 图片");
       return;
     }
     const request = ++generation.current;
@@ -172,7 +172,7 @@ export default function AppLogoPicker({
         hidden
         type="file"
         aria-labelledby="app-logo-label"
-        accept="image/png,image/jpeg,image/webp"
+        accept="image/png,image/jpeg,image/webp,image/svg+xml"
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";

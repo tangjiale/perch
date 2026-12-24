@@ -6,6 +6,7 @@ export const localMeetingSpeechModelIds = [
   "transcription",
   "x-asr-480",
   "zipformer-zh",
+  "sensevoice",
 ] as const;
 export type LocalMeetingSpeechModelId = typeof localMeetingSpeechModelIds[number];
 export const defaultLocalMeetingSpeechModelId: LocalMeetingSpeechModelId = "transcription";
@@ -60,6 +61,13 @@ export const localMeetingSpeechModels: Record<LocalMeetingSpeechModelId, {
     speed: "中文首字快，适合优先查看实时文字。",
     accuracy: "已测普通话样本的准确率低于 X-ASR，含专有名词的场景需实测。",
   },
+  sensevoice: {
+    name: "SenseVoiceSmall INT8",
+    devices: "macOS / Windows · CPU 推理",
+    speed: "分段准实时转录，每段语音结束后显示文字。",
+    accuracy: "支持普通话、粤语、英语、日语和韩语。",
+    sizeNote: "模型约 239 MB。",
+  },
 };
 
 export type MeetingSpeechPreferences = (
@@ -67,9 +75,16 @@ export type MeetingSpeechPreferences = (
   | { mode: "api"; modelId: string }
 ) & {
   inputDeviceId?: string;
+  summaryModelId?: string;
   localModelId?: LocalMeetingSpeechModelId;
   localSpeakerDiarization?: boolean;
 };
+
+export function eligibleSummaryModels({ models, providers }: Snapshot) {
+  const enabled = new Set(providers.filter(p => p.enabled).map(p => p.id));
+  return models.filter(m => m.enabled && enabled.has(m.providerId) &&
+    (m.capability === "chat" || m.capability === "vision"));
+}
 
 export function eligibleMeetingSpeechModels({ models, providers }: Snapshot) {
   const enabledProviders = new Set(
