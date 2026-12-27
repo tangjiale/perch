@@ -89,6 +89,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           components: clippy
+      - name: Windows 与语音库统一使用静态 MSVC 运行库
+        if: runner.os == 'Windows'
+        run: |
+          echo 'CARGO_BUILD_TARGET=x86_64-pc-windows-msvc' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -126,6 +131,29 @@ jobs:
         run: |
           cargo test --locked --lib -- --test-threads=1
           cargo clippy --locked --lib -- -D warnings
+      - name: 诊断 Windows 测试程序缺失的导入符号
+        if: failure() && runner.os == 'Windows'
+        working-directory: src-tauri
+        run: |
+          python -m pip install pefile==2024.8.26
+          python - <<'PY'
+          import ctypes, pathlib, pefile
+          for exe in pathlib.Path("target/x86_64-pc-windows-msvc/debug").rglob("perch_lib-*.exe"):
+              print(exe)
+              pe = pefile.PE(str(exe), fast_load=True)
+              pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+              for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                  try:
+                      lib = ctypes.WinDLL(entry.dll.decode())
+                  except OSError as err:
+                      print(entry.dll, err)
+                      continue
+                  for imp in entry.imports:
+                      try:
+                          lib[imp.name.decode() if imp.name else imp.ordinal]
+                      except (AttributeError, OSError) as err:
+                          print(entry.dll, imp.name, err)
+          PY
       - name: 生成此仓库的在线更新配置
         env:
           PERCH_RELEASE_REPOSITORY: ${{ github.repository }}
