@@ -6,6 +6,19 @@ fn main() {
     {
         prepare_resource_cache(&profile.join("resources/parser")).expect("无法准备解析器构建缓存");
     }
+    // Tauri 默认只给主程序加清单，库测试也需要 Common Controls v6。
+    println!("cargo:rerun-if-env-changed=PERCH_LIB_TEST");
+    if std::env::var("PERCH_LIB_TEST").as_deref() == Ok("1")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let manifest = std::env::current_dir()
+            .unwrap()
+            .join("windows-test.manifest");
+        println!("cargo:rerun-if-changed=windows-test.manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
     tauri_build::build()
 }
 
