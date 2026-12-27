@@ -22,17 +22,28 @@ fn assets(release: &Value, repo: &str) -> Option<Value> {
         return None;
     }
     let files = release["assets"].as_array()?;
-    let url = |suffix: &str| {
-        let name = format!("Perch_{suffix}");
-        files
+    // 只匹配本次查询到的正式版，旧文件名仅在同一个 Release 内兼容。
+    let url = |names: &[String]| {
+        names
             .iter()
-            .any(|a| {
-                a["name"] == name && a["state"] == "uploaded" && a["size"].as_u64().unwrap_or(0) > 0
+            .find(|name| {
+                files.iter().any(|a| {
+                    a["name"].as_str() == Some(name.as_str())
+                        && a["state"] == "uploaded"
+                        && a["size"].as_u64().unwrap_or(0) > 0
+                })
             })
-            .then(|| format!("https://github.com/{repo}/releases/latest/download/{name}"))
+            .map(|name| format!("https://github.com/{repo}/releases/download/{tag}/{name}"))
     };
-    let apk = url("arm64-v8a.apk");
-    let ipa = url("unsigned.ipa");
+    let apk = url(&[
+        format!("Perch_{version}.apk"),
+        format!("Perch_{version}_arm64-v8a.apk"),
+        "Perch_arm64-v8a.apk".into(),
+    ]);
+    let ipa = url(&[
+        format!("Perch_{version}_unsigned.ipa"),
+        "Perch_unsigned.ipa".into(),
+    ]);
     (apk.is_some() || ipa.is_some()).then(|| json!({"version":version,"apk":apk,"ipa":ipa}))
 }
 
@@ -97,8 +108,8 @@ pub async fn download_mobile_package(
 ) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let suffix = match platform.as_str() {
-        "apk" => "arm64-v8a",
-        "ipa" => "unsigned",
+        "apk" => "",
+        "ipa" => "_unsigned",
         _ => return Err("不支持的安装包类型".into()),
     };
     let desktop = app.path().desktop_dir().map_err(|_| "找不到桌面目录")?;
@@ -106,7 +117,7 @@ pub async fn download_mobile_package(
     let info = assets(&release, REPO).ok_or("最新正式版暂无安装包")?;
     let url = info[&platform].as_str().ok_or("最新正式版暂无此安装包")?;
     let version = info["version"].as_str().ok_or("版本号无效")?;
-    let name = format!("Perch_{suffix}.{platform}");
+    let name = url.rsplit('/').next().ok_or("安装包地址无效")?;
     let file = release["assets"]
         .as_array()
         .and_then(|list| list.iter().find(|a| a["name"] == name))
@@ -154,7 +165,7 @@ pub async fn download_mobile_package(
     save_package(
         path,
         &desktop,
-        &format!("Perch_{version}_{suffix}"),
+        &format!("Perch_{version}{suffix}"),
         &platform,
     )
 }
@@ -179,20 +190,24 @@ mod tests {
     #[test]
     fn links_follow_latest_across_tags() {
         let mut release = json!({"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[
-            {"name":"Perch_arm64-v8a.apk","state":"uploaded","size":12,"browser_download_url":"https://example.org/bad"},
-            {"name":"Perch_unsigned.ipa","state":"uploaded","size":10}
+            {"name":"Perch_arm64-v8a.apk","state":"uploaded","size":12},
+            {"name":"Perch_1.2.3.apk","state":"uploaded","size":12,"browser_download_url":"https://example.org/bad"},
+            {"name":"Perch_1.2.3_unsigned.ipa","state":"uploaded","size":10}
         ]});
         let a = assets(&release, "org/app").unwrap();
         assert_eq!(
             a["apk"],
-            "https://github.com/org/app/releases/latest/download/Perch_arm64-v8a.apk"
+            "https://github.com/org/app/releases/download/v1.2.3/Perch_1.2.3.apk"
         );
         assert_eq!(
             a["ipa"],
-            "https://github.com/org/app/releases/latest/download/Perch_unsigned.ipa"
+            "https://github.com/org/app/releases/download/v1.2.3/Perch_1.2.3_unsigned.ipa"
         );
         release["tag_name"] = json!("v1.2.4");
-        assert_eq!(assets(&release, "org/app").unwrap()["apk"], a["apk"]);
+        assert_eq!(
+            assets(&release, "org/app").unwrap()["apk"],
+            "https://github.com/org/app/releases/download/v1.2.4/Perch_arm64-v8a.apk"
+        );
         release["prerelease"] = json!(true);
         assert!(assets(&release, "org/app").is_none());
     }
@@ -200,7 +215,7 @@ mod tests {
     #[test]
     fn missing_packages_never_fall_back_to_pinned_versions() {
         let mut release = json!({"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[
-            {"name":"Perch_1.2.3_arm64-v8a.apk","state":"uploaded","size":12},
+            {"name":"Perch_1.2.2.apk","state":"uploaded","size":12},
             {"name":"Perch_unsigned.ipa","state":"uploaded","size":0}
         ]});
         assert!(assets(&release, "org/app").is_none());

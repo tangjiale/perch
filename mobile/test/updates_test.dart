@@ -62,6 +62,8 @@ void main() {
       {...asset, 'name': 'Perch_arm64-v8a.apk'},
       {...asset, 'name': 'Perch_0.2.20_arm64-v8a.apk'},
       {...asset, 'name': 'Perch_unsigned.ipa'},
+      {...asset, 'name': 'Perch_0.2.20.apk'},
+      {...asset, 'name': 'Perch_0.2.20_unsigned.ipa'},
     ],
   };
   test('模拟 GitHub 检查、下载、权限返回后复用，离开页面不弹安装器', () async {
@@ -122,11 +124,11 @@ void main() {
   test('仅用项目 GitHub 的固定版本和指定平台资产', () {
     expect(
       parse(data)!.url.toString(),
-      'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_arm64-v8a.apk',
+      'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20.apk',
     );
     expect(
       Release.parse(data, '0.1.0', ios: true)!.url.path,
-      endsWith('/v0.2.20/Perch_unsigned.ipa'),
+      endsWith('/v0.2.20/Perch_0.2.20_unsigned.ipa'),
     );
   });
   test('缺包、未上传、无摘要和过大安装包不会进入更新流程', () {

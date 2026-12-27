@@ -33,11 +33,11 @@
 
 ## 手机安装包
 
-移动端构建与桌面构建并行，全部通过后才统一发布。版本名取稳定标签去掉 v，构建号取发布工作流运行编号。移动包不进入桌面端的 latest.json。电脑打开「设置 → 移动端连接 → 下载 App」，仅查询 GitHub 最新正式版。发布时另上传内容一致的 Perch_arm64-v8a.apk 和 Perch_unsigned.ipa，供下载按钮与二维码通过 releases/latest/download/ 访问。最新版本缺包时不回退到旧版。
+移动端构建与桌面构建并行，全部通过后才统一发布。版本名取稳定标签去掉 v，构建号取发布工作流运行编号。移动包不进入桌面端的 latest.json。电脑打开「设置 → 移动端连接 → 下载 App」，仅查询 GitHub 最新正式版。仅发布各一个带版本号的 APK 和 IPA。打开下载弹窗时根据最新标签生成二维码，保存到桌面时重新查询最新版本。最新版本缺包时不回退到旧版。
 
 | Release 文件 | 用途 |
 | --- | --- |
-| `Perch_X.Y.Z_arm64-v8a.apk` | 仅含 ARM64 原生库，使用固定发布密钥签名 |
+| `Perch_X.Y.Z.apk` | 仅含 ARM64 原生库，使用固定发布密钥签名 |
 | `Perch_X.Y.Z_unsigned.ipa` | 未签名真机包，需重签主应用、扩展和嵌入框架 |
 
 首次发布前，在 Actions 仓库 Secrets 设置 `ANDROID_KEYSTORE_BASE64`（专用 JKS 文件的 Base64）、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。请在仓库外备份密钥和密码。缺少任何一项即中止发布，禁止用调试签名替代。后续保持签名和应用标识一致，否则无法覆盖安装。个人安装步骤见 [移动端说明](../mobile/README.md)。

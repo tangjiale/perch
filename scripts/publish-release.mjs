@@ -49,8 +49,8 @@ export async function releaseArtifacts(root, version, publicKey) {
     const bytes = await readFile(unique(target, suffix));
     if (bytes.length < 4 || bytes.readUInt32LE() !== 0x04034b50)
       throw Error("移动端安装包格式无效");
-    // 固定文件名保证已生成的下载二维码也能跟随最新正式版。
-    artifacts.push({ name: `Perch_${version}_${suffix}`, bytes }, { name: `Perch_${suffix}`, bytes });
+    const name = target === "android" ? `Perch_${version}.apk` : `Perch_${version}_unsigned.ipa`;
+    artifacts.push({ name, bytes });
   }
   return artifacts;
 }

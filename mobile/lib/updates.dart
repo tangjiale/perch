@@ -44,7 +44,11 @@ class Release {
     if (!newer(version, installed)) return null;
     final suffix = ios ? 'unsigned.ipa' : 'arm64-v8a.apk';
     final assets = data['assets'] as List;
-    for (final name in ['Perch_${version}_$suffix', 'Perch_$suffix']) {
+    for (final name in [
+      if (!ios) 'Perch_$version.apk',
+      'Perch_${version}_$suffix',
+      'Perch_$suffix',
+    ]) {
       for (final a in assets) {
         if (a['name'] != name || a['state'] != 'uploaded') continue;
         final bytes = a['size'] as int;
