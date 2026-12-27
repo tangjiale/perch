@@ -22,7 +22,9 @@ mod mail;
 mod mail_history;
 mod mcp;
 mod mcp_server;
+mod mobile_download;
 mod meetings;
+mod mobile;
 mod meeting_realtime;
 mod meeting_speech;
 mod natapp;
@@ -145,6 +147,7 @@ pub(crate) fn ensure_background_idle() -> Result<(), String> {
     mail::ensure_idle()?;
     meeting_realtime::ensure_all_idle()?;
     mcp_server::ensure_idle()?;
+    mobile::ensure_idle()?;
     Ok(())
 }
 #[tauri::command]
@@ -163,6 +166,7 @@ async fn storage_move(app: tauri::AppHandle, target: String) -> Result<Value, St
         app_credentials::close_embedded_apps(&app);
         app.state::<mcp_server::McpServerManager>().stop();
         next.activate_default_bootstrap()?;
+        app.state::<mobile::Mobile>().stop();
         *store = next;
         Ok::<Value, String>(store.info())
     })
@@ -193,6 +197,7 @@ async fn data_restore(
         app_credentials::close_embedded_apps(&app);
         app.state::<mcp_server::McpServerManager>().stop();
         next.activate_default_bootstrap()?;
+        app.state::<mobile::Mobile>().stop();
         *store = next;
         Ok::<Value, String>(store.info())
     })
@@ -203,6 +208,7 @@ async fn data_restore(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(mobile::Mobile::default())
         .manage(meeting_realtime::replay::Replays::default())
         .manage(natapp::NatappManager::default())
         .manage(app_credentials::EmbeddedManager::default())
@@ -249,6 +255,7 @@ pub fn run() {
             task_reminders::start(app.handle().clone());
             assignment_notifications::start(app.handle().clone());
             backup::start(app.handle().clone());
+            mobile::resume(app.handle().clone());
             mcp_server::start_if_enabled(app.handle().clone());
             Ok(())
         })
@@ -263,8 +270,11 @@ pub fn run() {
             assignment_notifications::assignment_notification_read,
             assignment_notifications::assignment_notification_read_entity,
             exchange_rates::get_exchange_rates,
+            mobile::mobile_control,
             workspace_snapshot,
             task_page,
+            mobile_download::latest_mobile_release,
+            mobile_download::download_mobile_package,
             backup::backup_state,
             backup::backup_save,
             backup::backup_test,

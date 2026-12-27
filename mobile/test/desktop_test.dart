@@ -1,0 +1,342 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:perch_mobile/desktop.dart';
+import 'package:perch_mobile/main.dart' show Workbench;
+import 'package:perch_mobile/recorder.dart';
+
+class _NamedDesktop extends Desktop {
+  @override
+  String get owner => '019abcde-1234-7234-8123-1234deadbeef';
+  @override
+  String get machineName => '测试电脑';
+  @override
+  bool get connected => true;
+  @override
+  Future<void> init() async {}
+  @override
+  Future<dynamic> post(String path, RowData body) async => [];
+}
+
+class _Transfer extends Recorder {
+  String? recipient;
+  @override
+  Future<void> init() async {}
+  @override
+  int get pending => 1;
+  @override
+  bool get needsConsent => true;
+  @override
+  Future<void> sync(
+    String owner,
+    RecorderPost post, {
+    bool confirm = false,
+  }) async {
+    if (confirm) recipient = owner;
+  }
+}
+
+class _Headers extends Fake implements HttpHeaders {
+  @override
+  set contentType(ContentType? value) {}
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+}
+
+class _Response extends Stream<List<int>> implements HttpClientResponse {
+  _Response(
+    this.statusCode, [
+    this.body = const {'token': 'test', 'owner': 'pc'},
+  ]);
+  final Object body;
+  @override
+  final int statusCode;
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => Stream<List<int>>.value(utf8.encode(jsonEncode(body))).listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Request extends Fake implements HttpClientRequest {
+  _Request(this.reply);
+  final Future<HttpClientResponse> Function() reply;
+  @override
+  final headers = _Headers();
+  @override
+  set followRedirects(bool value) {
+    expect(value, isFalse);
+  }
+
+  @override
+  void add(List<int> data) {}
+  @override
+  Future<HttpClientResponse> close() => reply();
+}
+
+class _Client extends Fake implements HttpClient {
+  _Client(this.onOpen);
+  final Future<HttpClientRequest> Function(Uri) onOpen;
+  @override
+  void close({bool force = false}) {}
+  @override
+  set findProxy(String Function(Uri)? f) {}
+  @override
+  set connectionTimeout(Duration? d) {}
+  @override
+  set badCertificateCallback(bool Function(X509Certificate, String, int)? cb) {}
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) => onOpen(url);
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final qr = jsonEncode({
+    'urls': ['https://192.168.1.8:19483', 'https://100.65.2.5:19483'],
+    'code': 'demo',
+    'pin': 'a' * 64,
+  });
+  late Desktop host;
+  late List<Uri> calls;
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+    host = Desktop();
+    calls = [];
+  });
+
+  Future<void> run(
+    Future<HttpClientRequest> Function(Uri) open,
+    Future<void> Function() work,
+  ) => HttpOverrides.runZoned(
+    work,
+    createHttpClient: (_) => _Client((url) {
+      calls.add(url);
+      return open(url);
+    }),
+  );
+
+  test('首个局域网地址握手不匹配时可改走 Tailscale 配对', () async {
+    await run((url) async {
+      if (url.host.startsWith('192.')) throw const HandshakeException();
+      return _Request(() async => _Response(200));
+    }, () => host.pair(qr));
+    expect(host.connected, true);
+    expect(host.owner, 'pc');
+    expect(host.machineName, isNull);
+    expect(host.deviceLabel, '设备标识  pc');
+    expect(calls.last.host, '100.65.2.5');
+  });
+
+  testWidgets('设备弹层和转交确认展示同一电脑名、短标识，传输仍用完整归属', (t) async {
+    final pc = _NamedDesktop();
+    final rec = _Transfer();
+    await t.pumpWidget(
+      CupertinoApp(
+        home: Workbench(
+          mode: Brightness.light,
+          change: (_) {},
+          desktop: pc,
+          recorder: rec,
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.tap(find.text(' 已连接'));
+    await t.pumpAndSettle();
+    expect(find.text('测试电脑\n设备标识  deadbeef'), findsOneWidget);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    await t.tap(find.textContaining('确认转交'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('测试电脑\n设备标识  deadbeef'), findsOneWidget);
+    expect(rec.recipient, isNull);
+    await t.tap(find.text('确认'));
+    await t.pumpAndSettle();
+    expect(rec.recipient, pc.owner);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  test('配对持久化电脑名，重连更新名称，旧数组和无效名称不覆盖，不更改归属', () async {
+    const id = '019abcde-1234-7234-8123-1234deadbeef';
+    Object probe = {'machineName': '办公室电脑', 'owner': '不可信的替换值'};
+    await run(
+      (url) async => _Request(
+        () async => _Response(
+          200,
+          url.path == '/pair'
+              ? {'owner': id, 'token': 'test', 'machineName': '  测试电脑  '}
+              : probe,
+        ),
+      ),
+      () async {
+        await host.pair(qr);
+        expect(host.machineName, '测试电脑');
+        expect(host.deviceLabel, '测试电脑\n设备标识  deadbeef');
+        final restored = Desktop();
+        await restored.init();
+        expect(restored.machineName, '测试电脑');
+        await restored.connect();
+        expect(restored.machineName, '办公室电脑');
+        expect(restored.owner, id);
+        final again = Desktop();
+        await again.init();
+        expect(again.machineName, '办公室电脑');
+        for (final old in [
+          [],
+          {'machineName': '   '},
+          {'machineName': 12},
+        ]) {
+          probe = old;
+          await again.connect();
+          expect(again.connected, isTrue);
+          expect(again.machineName, '办公室电脑');
+          expect(again.owner, id);
+        }
+        await again.forget();
+        expect(again.machineName, isNull);
+        expect(again.owner, isNull);
+      },
+    );
+  });
+
+  test('旧配对升到新版探测后补齐名称，手动重连可刷新名称', () async {
+    var name = '书房电脑';
+    await run(
+      (url) async => _Request(
+        () async => url.path == '/pair'
+            ? _Response(200)
+            : _Response(200, {'machineName': name}),
+      ),
+      () async {
+        await host.pair(qr);
+        expect(host.machineName, isNull);
+        await host.connect();
+        expect(host.deviceLabel, '书房电脑\n设备标识  pc');
+        name = '新名称';
+        await host.connect();
+        expect(host.machineName, name);
+        expect(host.owner, 'pc');
+      },
+    );
+  });
+
+  test('迟到的名称探测不能恢复已解除的设备或凭据', () async {
+    final response = Completer<HttpClientResponse>();
+    final sent = Completer<void>();
+    await run(
+      (url) async => _Request(() async {
+        if (url.path == '/pair') return _Response(200);
+        sent.complete();
+        return response.future;
+      }),
+      () async {
+        await host.pair(qr);
+        final reconnect = host.connect();
+        await sent.future;
+        await host.forget();
+        response.complete(_Response(200, {'machineName': '旧电脑'}));
+        await reconnect;
+        expect(host.connected, isFalse);
+        expect(host.machineName, isNull);
+        final restored = Desktop();
+        await restored.init();
+        expect(restored.owner, isNull);
+      },
+    );
+  });
+
+  test('已发出的配对结果未知，不向下一个地址重发一次性配对码', () async {
+    await run(
+      (url) async => _Request(() async => throw const SocketException('lost')),
+      () async {
+        await expectLater(host.pair(qr), throwsA(isA<SocketException>()));
+      },
+    );
+    expect(calls, hasLength(1));
+    expect(host.connected, false);
+  });
+
+  test('旧连接的迟到失败不会清除新连接', () async {
+    final delayed = Completer<HttpClientResponse>();
+    final started = Completer<void>();
+    await run(
+      (url) async => _Request(() async {
+        if (url.path == '/save') {
+          started.complete();
+          return delayed.future;
+        }
+        if (url.path == '/audio') throw const SocketException('lost');
+        return _Response(200);
+      }),
+      () async {
+        await host.pair(qr);
+        final lateResult = expectLater(
+          host.post('/save', {}),
+          throwsA(isA<SocketException>()),
+        );
+        await started.future;
+        await expectLater(
+          host.post('/audio', {}),
+          throwsA(isA<SocketException>()),
+        );
+        await host.connect();
+        expect(host.connected, true);
+        delayed.completeError(const SocketException('late'));
+        await lateResult;
+        expect(host.connected, true);
+        expect(calls.where((u) => u.path == '/save'), hasLength(1));
+      },
+    );
+  });
+
+  test('无效配对码始终返回格式错误', () {
+    for (final value in ['null', '[]', '{}', '{"urls":[2]}']) {
+      expect(() => parseQr(value), throwsFormatException);
+    }
+  });
+
+  test('无效录音回执不能推进分片或确认整场已保存', () async {
+    await run((_) async => _Request(() async => _Response(200)), () async {
+      await host.pair(qr);
+      await expectLater(host.post('/chunk', {'seq': 0}), throwsStateError);
+      await expectLater(
+        host.post('/finish', {'id': 'a', 'count': 2}),
+        throwsStateError,
+      );
+    });
+  });
+
+  test('撤销授权不会反复尝试所有地址，保持原归属直到手动解绑', () async {
+    await run(
+      (url) async =>
+          _Request(() async => _Response(url.path == '/pair' ? 200 : 401)),
+      () async {
+        await host.pair(qr);
+        await expectLater(
+          host.post('/list', {}),
+          throwsA(isA<HttpException>()),
+        );
+        expect(host.revoked, true);
+        expect(host.connected, false);
+        expect(host.owner, 'pc');
+        await host.connect();
+        expect(calls, hasLength(3));
+        await host.forget();
+        expect(host.revoked, false);
+        expect(host.owner, isNull);
+      },
+    );
+  });
+}

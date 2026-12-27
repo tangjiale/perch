@@ -8,6 +8,7 @@ import {
   mindMapSvg,
   mindMapLines,
   defaultMeetingContext,
+  waitForMeetingMarks,
 } from "./meetings";
 describe("会议录音编码", () => {
   it("将48k麦克风输入转为独立16k单声道PCM WAV", () => {
@@ -193,4 +194,22 @@ it("旧版本纪要导出明确标记且保留现有成果", () => {
   expect(markdown).toContain("旧版本纪要");
   expect(markdown).toContain("转录或录音已更新，请重新生成");
   expect(markdown).toContain("旧版摘要");
+});
+
+describe("会议标记与录音收尾", () => {
+  it.each(["重点", "说话人"])("另一类标记失败时仍等待%s写入，且不向录音传播错误", async (kind) => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const failed = Promise.reject(new Error("标记未确认"));
+    let finished = false;
+    const stop = (kind === "重点"
+      ? waitForMeetingMarks(failed, pending)
+      : waitForMeetingMarks(pending, failed)
+    ).then(() => { finished = true; });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(finished).toBe(false);
+    release();
+    await stop;
+    expect(finished).toBe(true);
+  });
 });

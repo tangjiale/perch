@@ -58,7 +58,7 @@ fn metadata(r: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn detail(conn: &Connection, id: &str) -> Result<Value, String> {
+pub(crate) fn detail(conn: &Connection, id: &str) -> Result<Value, String> {
     conn.query_row(
         &format!("SELECT {COLUMNS},description,attachments FROM requirements WHERE id=?1"),
         [id],
@@ -113,7 +113,7 @@ pub fn list_requirements(
     list(&store, &workspace_id)
 }
 
-fn list(store: &Store, id: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn list(store: &Store, id: &str) -> Result<Vec<Value>, String> {
     workspace(store, id)?;
     let conn = store.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
@@ -154,7 +154,7 @@ pub async fn save_requirement(
     save(&store, &workspace_id, value)
 }
 
-fn save(store: &Store, workspace_id: &str, v: Draft) -> Result<(), String> {
+pub(crate) fn save(store: &Store, workspace_id: &str, v: Draft) -> Result<(), String> {
     workspace(store, workspace_id)?;
     if !uuid::Uuid::parse_str(&v.id).is_ok_and(|id| id.to_string() == v.id) || v.revision < 0 {
         return Err("需求标识或版本无效".into());

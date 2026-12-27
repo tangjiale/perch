@@ -39,12 +39,17 @@ fn confirmation(remote: &Value) -> Result<Value, String> {
         _ => Err("禅道 BUG 确认字段无效，请重新同步".into()),
     }
 }
+fn optional_bug_field<'a>(remote: &'a Value, key: &str) -> Option<&'a Value> {
+    let value = text(remote, key);
+    (!value.is_empty() && !value.starts_with("0000-")).then_some(&remote[key])
+}
+
 pub(super) fn normalized(
     remote: &Value,
     connection: &str,
     old: Option<&Value>,
 ) -> Result<Value, String> {
-    if remote["deleted"] == true || remote["deleted"] == "1" {
+    if is_remote_deleted(remote) {
         return Err("禅道 BUG 已删除，请重新同步".into());
     }
     let id = remote_id(&remote["id"])?;
@@ -79,8 +84,8 @@ pub(super) fn normalized(
         "resolvedDate",
         "deadline",
     ] {
-        if !text(remote, key).is_empty() && !text(remote, key).starts_with("0000-") {
-            value[key] = remote[key].clone();
+        if let Some(field) = optional_bug_field(remote, key) {
+            value[key] = field.clone();
         }
     }
     if let Some(name) = remote["assignedTo"]["realname"].as_str() {
@@ -161,10 +166,7 @@ impl Adapter<'_> {
         }
         let body: Value =
             serde_json::from_slice(&bytes).map_err(|_| "BUG 响应无效，请重新同步核对")?;
-        if remote_id(&body["id"]).ok().as_deref() != Some(id)
-            || body["deleted"] == true
-            || body["deleted"] == "1"
-        {
+        if remote_id(&body["id"]).ok().as_deref() != Some(id) || is_remote_deleted(&body) {
             return Err("禅道未返回有效 BUG 结果，请同步核对；未保存本地修改".into());
         }
         Ok(body)
@@ -206,10 +208,9 @@ impl Adapter<'_> {
         }
         let verify_body: Value =
             serde_json::from_slice(&bytes).map_err(|_| "BUG 删除核验响应无效，请重新同步核对")?;
-        let deleted = verify_body["deleted"] == true
-            || verify_body["deleted"] == "1"
-            || verify_body["deleted"] == 1;
-        if remote_id(&verify_body["id"]).ok().as_deref() == Some(id) && deleted {
+        if remote_id(&verify_body["id"]).ok().as_deref() == Some(id)
+            && is_remote_deleted(&verify_body)
+        {
             return Ok(());
         }
         Err("禅道未确认 BUG 已删除，请检查删除权限或重新同步核对".into())
@@ -225,6 +226,9 @@ async fn fetch_bugs(adapter: &Adapter<'_>, account: &str) -> Result<Vec<Value>, 
     for product in products {
         let id = remote_id(&product["id"])?;
         for bug in adapter.all(&format!("products/{id}/bugs"), "bugs").await? {
+            if is_remote_deleted(&bug) {
+                continue;
+            }
             let assignee = assigned_account(&bug)?;
             let bug_id = remote_id(&bug["id"])?;
             if !ids.insert(bug_id.clone()) {
@@ -234,8 +238,7 @@ async fn fetch_bugs(adapter: &Adapter<'_>, account: &str) -> Result<Vec<Value>, 
                 return Err("BUG 产品关联不一致，本次同步未发布".into());
             }
             let resolved = resolved_by_me(&bug, account);
-            if (assignee != account && !resolved) || bug["deleted"] == true || bug["deleted"] == "1"
-            {
+            if assignee != account && !resolved {
                 continue;
             }
             // 列表可能省略 steps；详情提供编辑基线和产品名。
@@ -785,11 +788,21 @@ fn verify_delete_permission(old: &Value, remote: &Value, account: &str) -> Resul
     if opened_by.is_empty() || opened_by != account {
         return Err("只能删除自己创建的禅道 BUG".into());
     }
-    if old["readOnly"] == true {
-        verify_read_baseline(old, remote, account)
-    } else {
-        verify_baseline(old, remote, account)
+    if text(old, "openedBy") != opened_by {
+        return Err("BUG 创建人与缓存不一致，请重新同步".into());
     }
+    // 删除同时适用于本人创建的可编辑和只读记录，两者都必须有可核对的版本。
+    let version = text(remote, "lastEditedDate").trim();
+    if version.is_empty() || version.starts_with("0000-") {
+        return Err("禅道未返回可核对的 BUG 版本，请重新同步".into());
+    }
+    verify_read_baseline(old, remote, account)?;
+    for key in ["resolution", "resolvedDate", "openedDate", "deadline"] {
+        if old.get(key) != optional_bug_field(remote, key) {
+            return Err(format!("BUG 远端数据已变化（{key}），请重新同步"));
+        }
+    }
+    Ok(())
 }
 
 async fn delete_bug_with_adapter(
@@ -804,6 +817,10 @@ async fn delete_bug_with_adapter(
     let id = text(old, "id");
     let connection_id = text(connection, "id");
     let account = adapter.account().await?;
+    let synced_account = text(connection, "syncAccount");
+    if !synced_account.is_empty() && synced_account != account {
+        return Err("禅道账号已变化，未提交删除，请重新同步".into());
+    }
     let remote_id = remote_id(&old["remoteId"])?;
     let remote = adapter.bug_request(&remote_id, None).await?;
     verify_delete_permission(old, &remote, &account)?;
@@ -891,6 +908,34 @@ mod tests {
         )
         .unwrap()
     }
+    #[tokio::test]
+    async fn numeric_deleted_flag_skips_list_rows_and_rejects_detail() {
+        let mut deleted = bug(2, "me");
+        deleted["deleted"] = json!(1);
+        assert!(normalized(&deleted, "c", None).is_err());
+        let mut live = bug(1, "me");
+        live["deleted"] = json!(0);
+        let (base, server) = auth_server(vec![
+            (
+                200,
+                json!({"page":1,"total":1,"limit":100,"products":[{"id":1}]}),
+            ),
+            (
+                200,
+                json!({"page":1,"total":2,"limit":100,"bugs":[deleted,live]}),
+            ),
+            (200, live),
+            (200, deleted),
+        ]);
+        let client = adapter(&base);
+        let result = fetch_bugs(&client, "me").await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["id"], 1);
+        assert!(client.bug_request("2", None).await.is_err());
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("GET /api.php/v1/bugs/1 "));
+    }
+
     #[tokio::test]
     async fn unassigned_and_closed_null_users_do_not_abort_personal_sync() {
         let mut unassigned = bug(2, "unused");
@@ -1606,11 +1651,47 @@ mod tests {
         assert!(saved_str.get("openedByName").is_none());
     }
 
+    #[test]
+    fn delete_requires_matching_creator_version_and_business_fields() {
+        let mut remote = bug(11, "me");
+        remote["openedBy"] = json!("me");
+        let old = normalized(&remote, "c", None).unwrap();
+        verify_delete_permission(&old, &remote, "me").unwrap();
+        for (key, value) in [
+            ("openedBy", json!("other")),
+            ("openedBy", Value::Null),
+            ("remoteEditedDate", json!("2026-09-09 11:00:00")),
+            ("resolution", json!("fixed")),
+            ("resolvedDate", json!("2026-09-09")),
+            ("openedDate", json!("2026-09-08")),
+            ("deadline", json!("2026-09-10")),
+        ] {
+            let mut stale = old.clone();
+            stale[key] = value;
+            assert!(
+                verify_delete_permission(&stale, &remote, "me").is_err(),
+                "{key}"
+            );
+        }
+        for version in [Value::Null, json!(" "), json!("0000-00-00 00:00:00")] {
+            remote["lastEditedDate"] = version;
+            let cached = normalized(&remote, "c", None).unwrap();
+            assert!(verify_delete_permission(&cached, &remote, "me").is_err());
+        }
+    }
+
     fn delete_fixture(
         base: &str,
         remote_bug: &Value,
         readonly: bool,
-    ) -> (tempfile::TempDir, AppState, Value, Value, String, std::path::PathBuf) {
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Value,
+        Value,
+        String,
+        std::path::PathBuf,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let store = crate::storage::Store::open_at(tmp.path().join("store")).unwrap();
         let connection = store
@@ -1623,7 +1704,9 @@ mod tests {
         if readonly {
             mark_resolved_scope(remote_bug, &mut local, "me", false);
         }
-        let saved = store.save_bug_snapshot_for_account(vec![local], &connection, "me").unwrap();
+        let saved = store
+            .save_bug_snapshot_for_account(vec![local], &connection, "me")
+            .unwrap();
         let snapshot = store.snapshot().unwrap();
         let connection = get(&snapshot, "connections", "c").unwrap();
         let old = saved[0].clone();
@@ -1633,6 +1716,57 @@ mod tests {
             store: Mutex::new(store),
         };
         (tmp, state, old, connection, workspace, generation)
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_changed_sync_account_before_reading_bug() {
+        let mut cached = bug(11, "me");
+        cached["openedBy"] = json!("me");
+        let (base, server) = auth_server(vec![(200, json!({"profile":{"account":"other"}}))]);
+        let (_tmp, state, old, conn, ws, gen) = delete_fixture(&base, &cached, false);
+        let err = delete_bug_with_adapter(
+            &state,
+            &old,
+            &conn,
+            &ws,
+            &gen,
+            &adapter(&base),
+            old["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("账号已变化"));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_conflict_keeps_cache_and_stops_before_delete() {
+        let mut cached = bug(11, "me");
+        cached["openedBy"] = json!("other");
+        let mut remote = cached.clone();
+        remote["openedBy"] = json!({"account":"me"});
+        let (base, server) = auth_server(vec![
+            (200, json!({"profile":{"account":"me"}})),
+            (200, remote),
+        ]);
+        let (_tmp, state, old, conn, ws, gen) = delete_fixture(&base, &cached, false);
+        let err = delete_bug_with_adapter(
+            &state,
+            &old,
+            &conn,
+            &ws,
+            &gen,
+            &adapter(&base),
+            old["revision"].as_i64().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("创建人与缓存不一致"));
+        assert_eq!(
+            state.store.lock().unwrap().snapshot().unwrap()["bugs"][0],
+            old
+        );
+        assert!(server.join().unwrap().iter().all(|r| r.starts_with("GET ")));
     }
 
     #[tokio::test]

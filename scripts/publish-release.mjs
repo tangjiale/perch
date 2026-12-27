@@ -45,6 +45,13 @@ export async function releaseArtifacts(root, version, publicKey) {
     name: `Perch_${version}_aarch64.dmg`,
     bytes: await readFile(dmg),
   });
+  for (const [target, suffix] of [["android", "arm64-v8a.apk"], ["ios", "unsigned.ipa"]]) {
+    const bytes = await readFile(unique(target, suffix));
+    if (bytes.length < 4 || bytes.readUInt32LE() !== 0x04034b50)
+      throw Error("移动端安装包格式无效");
+    // 固定文件名保证已生成的下载二维码也能跟随最新正式版。
+    artifacts.push({ name: `Perch_${version}_${suffix}`, bytes }, { name: `Perch_${suffix}`, bytes });
+  }
   return artifacts;
 }
 export async function publish() {

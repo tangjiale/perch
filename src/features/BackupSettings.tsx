@@ -47,7 +47,7 @@ function dateLabel(date?: string | null) {
 
 export default function BackupSettings({ info, onRestored, notify }: {
   info: StorageInfo;
-  onRestored: () => Promise<unknown>;
+  onRestored: (next: StorageInfo) => Promise<unknown>;
   notify: (message: string) => void;
 }) {
   const [state, setState] = useState<BackupState | null>(null);
@@ -82,7 +82,7 @@ export default function BackupSettings({ info, onRestored, notify }: {
         // 原生定时任务只刷新运行状态与记录，保留正在编辑的配置。
         if (!dirtyRef.current) setForm(next.config);
       } catch (cause) {
-        if (!cancelled && request === version.current) setError(String(cause instanceof Error ? cause.message : cause));
+        if (!cancelled && request === version.current) setError(`备份配置读取失败，请重新打开此设置页。${cause instanceof Error ? cause.message : String(cause)}`);
       }
     }
     if (native) {
@@ -148,7 +148,7 @@ export default function BackupSettings({ info, onRestored, notify }: {
     }
   }
   async function saveConfig() { accept(await api.backupSave(input()), true); }
-  async function workspaceChanged() {
+  async function workspaceChanged(next: StorageInfo) {
     // 即使外层刷新失败，也不能把恢复前的密钥草稿带到新工作空间。
     dirtyRef.current = false;
     setDirty(false);
@@ -156,8 +156,8 @@ export default function BackupSettings({ info, onRestored, notify }: {
     setSecretAccessKey("");
     setForm(null);
     setState(null);
-    accept(await api.backupState(), true);
-    await onRestored();
+    // 原生端已提交切换。先发布新身份，备份配置交给新实例加载。
+    await onRestored(next);
   }
   async function createBackup() {
     const id = crypto.randomUUID();
@@ -205,8 +205,7 @@ export default function BackupSettings({ info, onRestored, notify }: {
     if (typeof archive !== "string") return;
     const target = await open({ directory: true, title: "选择空目录用于恢复" });
     if (typeof target !== "string" || !confirm("验证备份并恢复到所选空目录？验证成功后切换，当前数据保留。")) return;
-    await command("data_restore", { archive, target });
-    await workspaceChanged();
+    await workspaceChanged(await command<StorageInfo>("data_restore", { archive, target }));
     notify("备份已还原，原数据目录已保留");
   }
   const disabled = !!busy || !!state?.running;
@@ -226,11 +225,11 @@ export default function BackupSettings({ info, onRestored, notify }: {
         <button disabled={!native || disabled} onClick={() => void act("迁移数据", async () => {
           const target = await open({ directory: true });
           if (typeof target !== "string" || !confirm("将数据复制到所选空目录并切换？原目录保留。")) return;
-          await command("storage_move", { target }); await workspaceChanged(); notify("数据目录已迁移");
+          await workspaceChanged(await command<StorageInfo>("storage_move", { target })); notify("数据目录已迁移");
         })}>迁移数据目录</button>
         <button disabled={!native || disabled || info.dataRoot === info.defaultRoot} onClick={() => void act("恢复默认目录", async () => {
           if (!confirm("迁移回默认目录？存在旧数据时将拒绝覆盖。")) return;
-          await command("storage_move", { target: info.defaultRoot }); await workspaceChanged(); notify("已恢复默认目录");
+          await workspaceChanged(await command<StorageInfo>("storage_move", { target: info.defaultRoot })); notify("已恢复默认目录");
         })}>恢复默认路径</button>
       </div>
       <p className="backup-hint">备份包含数据库、加密配置与文档原件。本机模型、主密钥和独立登录凭据不随备份导出。跨机还原需要原本机主密钥。</p>
@@ -264,7 +263,7 @@ export default function BackupSettings({ info, onRestored, notify }: {
               <label>Cron 表达式<input required value={form.cron} spellCheck={false} placeholder="0 2 * * *" onChange={(e) => update({ cron: e.target.value })} /><small>分 时 日 月 周，例如 0 2 * * * 表示每天凌晨 2 点。</small></label>
             </div>
             <p className="backup-hint">退出期间不执行，休眠唤醒后最多补执行一次。</p>
-            <p className="backup-next-run">下次备份：{state?.config.enabled ? dateLabel(state.nextRunAt) : "未启用"}{dirty && <span className="backup-hint"> · 配置有未保存修改</span>}</p>
+            <p className="backup-next-run">下次备份：{!state?.config.enabled ? "未启用" : !configured ? "已暂停，缺少 S3 凭据" : state.nextRunAt ? dateLabel(state.nextRunAt) : "暂无可执行时间，请检查定时配置"}{dirty && <span className="backup-hint"> · 配置有未保存修改</span>}</p>
           </section>
           <div className="backup-save-bar"><span className="backup-hint">更换端点、区域或存储桶后，需重新填写两项密钥。</span><div className="actions"><button type="button" disabled={!form.endpoint || !form.bucket} onClick={() => void act("测试连接", async () => { await api.backupTest(input()); }, "连接正常，已确认可以读取此备份目录；上传权限将在备份时验证。")}>测试连接</button><button type="submit" className="primary">保存配置</button></div></div>
         </fieldset>
@@ -290,9 +289,9 @@ export default function BackupSettings({ info, onRestored, notify }: {
       <p className="backup-hint">请先保存其他页面的修改。加密配置需要原本机主密钥，登录凭据不包含在备份中。</p>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="backup-modal-actions"><button disabled={!!busy} onClick={() => setRestoreRecord(null)}>取消</button><button className="primary" disabled={!!busy} onClick={() => void act("还原备份", async () => {
-        await api.backupRestore(restoreRecord.id);
+        const next = await api.backupRestore(restoreRecord.id);
         setRestoreRecord(null);
-        await workspaceChanged();
+        await workspaceChanged(next);
         notify("备份已还原，原数据目录已保留");
       })}>{busy ? "正在还原…" : "确认还原"}</button></div>
     </Modal>}

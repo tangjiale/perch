@@ -6,6 +6,7 @@ import TopbarClock from "./components/TopbarClock";
 import { createRoot } from "react-dom/client";
 import {
   HashRouter,
+  Link,
   NavLink,
   Routes,
   Route,
@@ -31,6 +32,7 @@ import {
   Wrench,
   MessagesSquare,
   Settings2,
+  Smartphone,
   Search,
   RefreshCw,
   ChartNoAxesCombined,
@@ -47,7 +49,9 @@ import {
 } from "./lib/appearance";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import UpdatePopover from "./components/UpdatePopover";
-import { listen } from "@tauri-apps/api/event";
+import { mobileRefreshKeys, type MobileUpdate } from "./lib/mobile-updates";
+import { subscribeNative } from "./lib/native-listener";
+import { switchWorkspace, workspaceKey } from "./lib/workspace-switch";
 import { mailApi, mailKeys } from "./lib/mail";
 import "./features/mail.css";
 function isModuleLoadFailure(error: unknown) {
@@ -147,7 +151,12 @@ function App() {
     },
     refetch: refreshInfo,
   } = useQuery({ queryKey: ["storage"], queryFn: api.info });
+  const instanceKey = workspaceKey(info);
   const [search, setSearch] = useState("");
+  const [showMobile, setShowMobile] = useState(() => {
+    try { return localStorage.getItem("perch:show-mobile") !== "0"; }
+    catch { return true; }
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return localStorage.getItem("perch:sidebar-collapsed") === "1";
@@ -180,12 +189,13 @@ function App() {
     setStatusMessage(null);
   }, [info.workspaceId, info.dataRoot]);
   const location = useLocation();
+  const [mobileMeetingsVersion, setMobileMeetingsVersion] = useState(0);
   const [meetingsVisited, setMeetingsVisited] = useState(location.pathname === "/meetings");
   const [meetingRecording, setMeetingRecording] = useState(false);
   useEffect(() => {
     if (location.pathname === "/meetings") setMeetingsVisited(true);
   }, [location.pathname]);
-  useEffect(() => { setMeetingRecording(false); }, [info.workspaceId]);
+  useEffect(() => { setMeetingRecording(false); }, [instanceKey]);
   const navigate = useNavigate();
   const { data: mailUnread } = useQuery({
     queryKey: mailKeys.unread,
@@ -197,51 +207,28 @@ function App() {
   }, [info.workspaceId, info.dataRoot]);
   useEffect(() => {
     if (!native) return;
-    let stopped = false;
-    const disposers: (() => void)[] = [];
-    const register = async () => {
-      const offMail = await listen<{ workspaceId: string }>(
-        "mail-updated",
-        (event) => {
-          if (event.payload.workspaceId === info.workspaceId)
-            void client.invalidateQueries({ queryKey: ["mail"] });
-        },
-      );
-      if (stopped) offMail();
-      else disposers.push(offMail);
-      const offZentao = await listen<{ workspaceId: string }>(
-        "zentao-updated",
-        (event) => {
-          if (event.payload.workspaceId === info.workspaceId)
-            void client.invalidateQueries({ queryKey: ["workspace"] });
-        },
-      );
-      if (stopped) offZentao();
-      else disposers.push(offZentao);
-      const offApps = await listen<{ workspaceId: string }>("apps-updated", (event) => {
-        if (event.payload.workspaceId === info.workspaceId)
-          void client.invalidateQueries({ queryKey: ["workspace"] });
+    const subscribeUpdate = (event: string, key: string) =>
+      subscribeNative<{ workspaceId: string }>(event, ({ payload }) => {
+        if (payload.workspaceId === info.workspaceId)
+          void client.invalidateQueries({ queryKey: [key] });
       });
-      if (stopped) offApps();
-      else disposers.push(offApps);
-      const offVault = await listen<{ workspaceId: string }>("password-vault-updated", (event) => {
-        if (event.payload.workspaceId === info.workspaceId)
-          void client.invalidateQueries({ queryKey: ["password-vault"] });
-      });
-      if (stopped) offVault();
-      else disposers.push(offVault);
-      const offTray = await listen<string>("tray-navigate", (event) => {
-        if (event.payload === "/tasks") navigate("/tasks");
-      });
-      if (stopped) offTray();
-      else disposers.push(offTray);
-    };
-    void register().catch(() => {});
-    return () => {
-      stopped = true;
-      disposers.forEach((dispose) => dispose());
-    };
-  }, [info.workspaceId, navigate]);
+    const disposers = [
+      subscribeNative<MobileUpdate>("mobile-updated", ({ payload }) => {
+        for (const queryKey of mobileRefreshKeys(info, payload)) {
+          if (queryKey[0] === "meetings") setMobileMeetingsVersion(v => v + 1);
+          else void client.invalidateQueries({ queryKey });
+        }
+      }),
+      subscribeUpdate("mail-updated", "mail"),
+      subscribeUpdate("zentao-updated", "workspace"),
+      subscribeUpdate("apps-updated", "workspace"),
+      subscribeUpdate("password-vault-updated", "password-vault"),
+      subscribeNative<string>("tray-navigate", ({ payload }) => {
+        if (payload === "/tasks") navigate("/tasks");
+      }),
+    ];
+    return () => disposers.forEach(dispose => dispose());
+  }, [instanceKey, navigate]);
   const notify = (text: string, target?: "statusbar") => {
     const clean = text.trim();
     if (!clean) return;
@@ -270,6 +257,8 @@ function App() {
     }
     showStatus();
   };
+  const inSettings = location.pathname === "/settings";
+  const inMobile = showMobile && inSettings && new URLSearchParams(location.search).get("tab") === "mobile";
   const props = { data, refresh: refetch, notify, workspaceId: info.workspaceId };
   const statusText =
     statusMessage?.workspaceId === info.workspaceId &&
@@ -349,13 +338,20 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <NavLink
-            to="/settings"
-            title={sidebarCollapsed ? "设置与连接" : undefined}
-          >
+          {showMobile && (
+            <Link to="/settings?tab=mobile" className={inMobile ? "active" : undefined}
+              aria-current={inMobile ? "page" : undefined} aria-label="移动端连接"
+              title={sidebarCollapsed ? "移动端连接" : undefined}>
+              <Smartphone size={18} />
+              <span>移动端连接</span>
+            </Link>
+          )}
+          <Link to="/settings" className={inSettings && !inMobile ? "active" : undefined}
+            aria-current={inSettings && !inMobile ? "page" : undefined} aria-label="设置与连接"
+            title={sidebarCollapsed ? "设置与连接" : undefined}>
             <Settings2 size={18} />
             <span>设置与连接</span>
-          </NavLink>
+          </Link>
           <div className="identity">
             <span>我</span>
             <div>
@@ -452,10 +448,11 @@ function App() {
               {meetingsVisited && (
                 <div className="meeting-route-view" hidden={location.pathname !== "/meetings"}>
                   <Meetings
-                    key={info.workspaceId}
+                    key={instanceKey}
                     data={data}
                     workspaceId={info.workspaceId}
                     notify={notify}
+                    mobileVersion={mobileMeetingsVersion}
                     onRecordingChange={setMeetingRecording}
                     onTasksChanged={refetch}
                     onOpenTask={(id) => navigate(`/tasks?taskId=${encodeURIComponent(id)}`)}
@@ -547,7 +544,7 @@ function App() {
                 <Route path="/chat" element={<Chat {...props} />} />
                 <Route
                   path="/mail"
-                  element={<Mail key={info.workspaceId} notify={notify} />}
+                  element={<Mail key={instanceKey} notify={notify} />}
                 />
                 <Route
                   path="/statistics"
@@ -559,9 +556,15 @@ function App() {
                   path="/settings"
                   element={
                     <Settings
+                      key={instanceKey}
+                      mobileShortcut={{ shown: showMobile, toggle: () => {
+                        setShowMobile(!showMobile);
+                        try { localStorage.setItem("perch:show-mobile", showMobile ? "0" : "1"); }
+                        catch { /* 只在本次会话中生效。 */ }
+                      } }}
                       {...props}
                       info={info}
-                      onInfo={refreshInfo}
+                      onInfo={next => next ? switchWorkspace(client, next) : refreshInfo()}
                       search={search}
                     />
                   }

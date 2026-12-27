@@ -1,5 +1,5 @@
 //! 按本机说话人分离结果标注已有转录，保留正文和人工标记。
-use super::{context, db, read, stale_analysis, workspace, write_metadata, CONFLICT, MAX_PCM};
+use super::{context, db, read, stale_analysis, workspace, write_metadata, CONFLICT, MAX_PLAYBACK};
 use crate::{data::text, meeting_realtime, meeting_speech, AppState};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ fn audio_windows(meeting: &Value, sync_names: bool) -> Result<Vec<Window>, Strin
     }
     let duration = meeting["durationMs"]
         .as_i64()
-        .filter(|d| (1..=(MAX_PCM / 32) as i64).contains(d))
+        .filter(|d| *d > 0)
         .ok_or(NO_AUDIO)?;
     let mut ranges = Vec::new();
     let mut anchors = HashMap::<&str, Range<i64>>::new();
@@ -209,6 +209,11 @@ pub async fn meeting_diarize(
         let windows = audio_windows(&meeting, sync_names)?;
         if windows.is_empty() {
             return Ok(json!({ "meeting": meeting, "assigned": 0 }));
+        }
+        if windows.last().is_some_and(|w| {
+            w.offset + (w.source.end - w.source.start) > (MAX_PLAYBACK / 32) as i64
+        }) {
+            return Err("单次说话人识别窗口超过 2 小时，请使用本机分窗重转录".into());
         }
         let slot = RUN
             .try_acquire()

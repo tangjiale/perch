@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, path::PathBuf};
 use tauri::State;
 
-const MAX_PCM: usize = 16000 * 2 * 60 * 120;
+// 只限制单次处理窗口，录音总时长不设上限。
+const MAX_PLAYBACK: usize = 32_000 * 60 * 60 * 2;
+pub(crate) mod upload;
 const GROUP_PCM: usize = 20 * 1024 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const CONFLICT: &str = "会议已被修改，请刷新后重试";
@@ -92,6 +94,10 @@ pub(crate) fn write_metadata(
     value: &mut Value,
     expected: i64,
 ) -> Result<(), String> {
+    update_metadata(conn, value, expected)?;
+    capacity(conn)
+}
+fn update_metadata(conn: &Connection, value: &mut Value, expected: i64) -> Result<(), String> {
     let id = text(value, "id").to_owned();
     value["revision"] = json!(expected + 1);
     value["updatedAt"] = json!(now());
@@ -110,7 +116,6 @@ pub(crate) fn write_metadata(
     if changed != 1 {
         return Err(CONFLICT.into());
     }
-    capacity(conn)?;
     Ok(())
 }
 fn capacity(conn: &Connection) -> Result<(), String> {
@@ -145,7 +150,27 @@ pub(crate) fn insert_segment(
     conn.execute("INSERT INTO meeting_segments(meeting_id,id,source_chunk,start_ms,end_ms,data) VALUES(?1,?2,?3,?4,?5,?6)", params![meeting,text(segment,"id"),source,segment["startMs"].as_i64(),segment["endMs"].as_i64(),segment.to_string()]).map_err(db)?;
     Ok(())
 }
-fn save(store: &Store, workspace_id: &str, mut value: Value) -> Result<Value, String> {
+fn create_meeting(
+    tx: &Connection,
+    id: &str,
+    title: &Value,
+    supplied_context: Option<Value>,
+) -> Result<(), String> {
+    let count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
+        .map_err(db)?;
+    if count >= 500 {
+        return Err("最多保存 500 场会议，请先导出并清理历史会议".into());
+    }
+    let created = json!({"id":id,"revision":1,"title":title,"createdAt":now(),"updatedAt":now(),"speakerNames":{},"context":supplied_context.unwrap_or(workflow::normalize_context(None)?)});
+    tx.execute(
+        "INSERT INTO meetings(id,revision,data) VALUES(?1,1,?2)",
+        params![id, created.to_string()],
+    )
+    .map_err(db)?;
+    capacity(tx)
+}
+pub(crate) fn save(store: &Store, workspace_id: &str, mut value: Value) -> Result<Value, String> {
     workspace(store, workspace_id)?;
     crate::meeting_realtime::ensure_idle(workspace_id, text(&value, "id"))?;
     bounded(text(&value, "title"), 200, "会议标题", true)?;
@@ -243,22 +268,10 @@ fn save(store: &Store, workspace_id: &str, mut value: Value) -> Result<Value, St
         }
         write_metadata(&tx, &mut old, revision)?;
     } else {
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
-            .map_err(db)?;
-        if count >= 500 {
-            return Err("最多保存 500 场会议，请先导出并清理历史会议".into());
-        }
         if !segments.is_empty() || value["revision"].as_i64().unwrap_or(0) != 0 {
             return Err("新会议不能包含转录或历史版本".into());
         }
-        let created = json!({"id":id,"revision":1,"title":value["title"],"createdAt":now(),"updatedAt":now(),"speakerNames":{},"context":supplied_context.unwrap_or(workflow::normalize_context(None)?)});
-        tx.execute(
-            "INSERT INTO meetings(id,revision,data) VALUES(?1,1,?2)",
-            params![id, created.to_string()],
-        )
-        .map_err(db)?;
-        capacity(&tx)?;
+        create_meeting(&tx, &id, &value["title"], supplied_context)?;
     }
     let result = read(&tx, &id)?;
     tx.commit().map_err(db)?;
@@ -279,7 +292,7 @@ pub async fn meeting_list(
     .map_err(|_| "读取会议列表任务异常中断".to_string())?
 }
 
-fn list_meetings(store: &Store, workspace_id: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn list_meetings(store: &Store, workspace_id: &str) -> Result<Vec<Value>, String> {
     workspace(store, workspace_id)?;
     let conn = store.conn.lock().map_err(|e| e.to_string())?;
     let mut statement = conn
@@ -363,12 +376,20 @@ pub fn meeting_delete(
     workspace_id: String,
     id: String,
     revision: i64,
+    discard_upload: Option<bool>,
 ) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     workspace(&store, &workspace_id)?;
     crate::meeting_realtime::ensure_idle(&workspace_id, &id)?;
     let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(db)?;
+    // 分片只保留在手机直到最终确认，直接删除会让该录音再也无法按当前序号续传。
+    if discard_upload != Some(true) && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND json_extract(data,'$.mobileUpload.finished')=0)",
+        [&id], |r| r.get::<_, bool>(0),
+    ).map_err(db)? {
+        return Err("手机录音仍在同步，请完成补传后再删除".into());
+    }
     if tx
         .execute(
             "DELETE FROM meetings WHERE id=?1 AND revision=?2",
@@ -428,15 +449,7 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
     out.extend(pcm);
     out
 }
-fn append(
-    store: &Store,
-    workspace_id: &str,
-    id: &str,
-    chunk_id: &str,
-    encoded: &str,
-) -> Result<Value, String> {
-    workspace(store, workspace_id)?;
-    identifier(chunk_id)?;
+fn validated_pcm(encoded: &str) -> Result<Vec<u8>, String> {
     if encoded.len() > 900_000 {
         return Err("每块音频最多 20 秒".into());
     }
@@ -448,6 +461,18 @@ fn append(
     if !pcm.len().is_multiple_of(32) {
         return Err("音频长度必须为整毫秒".into());
     }
+    Ok(pcm.to_vec())
+}
+fn append(
+    store: &Store,
+    workspace_id: &str,
+    id: &str,
+    chunk_id: &str,
+    encoded: &str,
+) -> Result<Value, String> {
+    workspace(store, workspace_id)?;
+    identifier(chunk_id)?;
+    let pcm = validated_pcm(encoded)?;
     let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(db)?;
     let mut value = read(&tx, id)?;
@@ -465,11 +490,12 @@ fn append(
         }
         return Ok(value);
     }
+    if value["mobileUpload"]["finished"] == false {
+        return Err("请先在手机完成录音同步".into());
+    }
     let duration = value["durationMs"].as_i64().ok_or("录音时长无效")?;
     let added = (pcm.len() / 32) as i64;
-    if duration + added > (MAX_PCM / 32) as i64 {
-        return Err("单场会议录音最多 2 小时".into());
-    }
+    duration.checked_add(added).ok_or("录音时长溢出")?;
     let seq: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(sequence)+1,0) FROM meeting_audio_chunks WHERE meeting_id=?1",
@@ -507,6 +533,7 @@ pub fn meeting_append_audio(
         &audio_base64,
     )
 }
+#[cfg(test)]
 fn audio_chunks(conn: &Connection, id: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut q = conn
         .prepare(
@@ -527,6 +554,7 @@ pub fn meeting_audio(
     id: String,
     sample_range: Option<speaker_profiles::SampleRange>,
     segment_id: Option<String>,
+    playback_start_ms: Option<i64>,
 ) -> Result<Value, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     workspace(&store, &workspace_id)?;
@@ -539,7 +567,7 @@ pub fn meeting_audio(
             .ok_or("找不到该转录片段")?;
         let start = segment["startMs"].as_i64().ok_or("片段开始时间无效")?;
         let end = segment["endMs"].as_i64().ok_or("片段结束时间无效")?;
-        if start < 0 || end <= start || end - start > (MAX_PCM / 32) as i64 {
+        if start < 0 || end <= start || end - start > (MAX_PLAYBACK / 32) as i64 {
             return Err("片段录音范围无效或超过播放容量限制".into());
         }
         let pcm = speakers::read_interval(&conn, &id, start..end)?;
@@ -549,16 +577,22 @@ pub fn meeting_audio(
         let pcm = speaker_profiles::sample_pcm(&conn, &id, range)?;
         return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
     }
-    let mut pcm = Vec::new();
-    for (_, bytes) in audio_chunks(&conn, &id)? {
-        if pcm.len() + bytes.len() > MAX_PCM {
-            return Err("录音超过播放容量限制".into());
-        }
-        pcm.extend(bytes);
-    }
-    if pcm.is_empty() {
+    let end = meeting["durationMs"].as_i64().ok_or("录音时长无效")?;
+    if end <= 0 {
         return Err("会议尚无录音".into());
     }
+    if let Some(start) = playback_start_ms {
+        if !(0..end).contains(&start) {
+            return Err("回听位置超出录音范围".into());
+        }
+        let pcm =
+            speakers::read_interval(&conn, &id, start..end.min(start.saturating_add(300_000)))?;
+        return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
+    }
+    if end > (MAX_PLAYBACK / 32) as i64 {
+        return Err("长会议请按时间段读取录音".into());
+    }
+    let pcm = speakers::read_interval(&conn, &id, 0..end)?;
     Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}))
 }
 
@@ -718,6 +752,46 @@ async fn request_transcription(
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| "转录服务返回非 JSON 内容")?;
     transcription_segments(&value, diarized, offset, duration, scope)
 }
+// 只规划序号和时间偏移，网络请求期间不持有数据库锁或整场 PCM。
+fn transcription_groups(
+    conn: &Connection,
+    id: &str,
+    chunk: Option<&str>,
+) -> Result<Vec<(i64, i64, i64)>, String> {
+    let mut q=conn.prepare("SELECT sequence,chunk_id,length(pcm),full_transcribed FROM meeting_audio_chunks WHERE meeting_id=?1 ORDER BY sequence").map_err(db)?;
+    let mut rows = q.query([id]).map_err(db)?;
+    let mut groups: Vec<(i64, i64, i64)> = Vec::new();
+    let (mut offset, mut used) = (0, 0);
+    while let Some(row) = rows.next().map_err(db)? {
+        let seq: i64 = row.get(0).map_err(db)?;
+        let bytes: usize = row.get(2).map_err(db)?;
+        if bytes == 0 || bytes > GROUP_PCM || !bytes.is_multiple_of(32) {
+            return Err("音频分片长度异常".into());
+        }
+        if let Some(key) = chunk {
+            if row.get::<_, String>(1).map_err(db)? == key {
+                if row.get::<_, bool>(3).map_err(db)? {
+                    return Err("该片段已完成整场转录，请使用重新转录整场会议".into());
+                }
+                return Ok(vec![(seq, seq, offset)]);
+            }
+        } else if used == 0 || used + bytes > GROUP_PCM {
+            groups.push((seq, seq, offset));
+            used = bytes;
+        } else if let Some(group) = groups.last_mut() {
+            group.1 = seq;
+            used += bytes;
+        }
+        offset += (bytes / 32) as i64;
+    }
+    if chunk.is_some() {
+        return Err("音频分片不存在".into());
+    }
+    if groups.is_empty() {
+        return Err("会议尚无录音".into());
+    }
+    Ok(groups)
+}
 #[tauri::command]
 pub async fn meeting_transcribe(
     state: State<'_, AppState>,
@@ -726,58 +800,39 @@ pub async fn meeting_transcribe(
     model_id: String,
     chunk_id: Option<String>,
 ) -> Result<Value, String> {
-    let (job, chunks, glossary) = {
+    let (job, groups, glossary) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         crate::meeting_realtime::ensure_idle(&workspace_id, &id)?;
         let job = job(&store, &workspace_id, &id, &model_id, true)?;
         let conn = store.conn.lock().map_err(|e| e.to_string())?;
-        if let Some(chunk) = &chunk_id {
-            let covered: Option<bool> = conn.query_row(
-                "SELECT full_transcribed FROM meeting_audio_chunks WHERE meeting_id=?1 AND chunk_id=?2",
-                params![id,chunk], |r| r.get(0)
-            ).optional().map_err(db)?;
-            if covered == Some(true) {
-                return Err("该片段已完成整场转录，请使用重新转录整场会议".into());
-            }
-        }
-        let meeting = read(&conn, &id)?;
-        (
-            job,
-            audio_chunks(&conn, &id)?,
-            workflow::glossary_prompt(&meeting),
-        )
+        let groups = transcription_groups(&conn, &id, chunk_id.as_deref())?;
+        (job, groups, workflow::glossary_prompt(&read(&conn, &id)?))
     };
-    let mut groups: Vec<(i64, Vec<u8>)> = Vec::new();
-    let mut offset = 0i64;
-    if let Some(chunk_id) = &chunk_id {
-        for (key, bytes) in &chunks {
-            if key == chunk_id {
-                groups.push((offset, bytes.clone()));
-                break;
-            }
-            offset += bytes.len() as i64 / 32;
-        }
-        if groups.is_empty() {
-            return Err("音频分片不存在".into());
-        }
-    } else {
-        for (_, bytes) in chunks {
-            if groups
-                .last()
-                .is_none_or(|(_, pcm)| pcm.len() + bytes.len() > GROUP_PCM)
-            {
-                groups.push((offset, Vec::new()));
-            }
-            groups.last_mut().ok_or("音频分组失败")?.1.extend(&bytes);
-            offset += bytes.len() as i64 / 32;
-        }
-        if groups.is_empty() {
-            return Err("会议尚无录音".into());
-        }
-    }
     let multiple = groups.len() > 1;
     let mut segments = Vec::new();
-    for (index, (offset, pcm)) in groups.into_iter().enumerate() {
+    for (index, (first, last, offset)) in groups.into_iter().enumerate() {
+        let pcm = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            context(&store, &workspace_id, &job.generation)?;
+            let conn = store.conn.lock().map_err(|e| e.to_string())?;
+            let rev: i64 = conn
+                .query_row("SELECT revision FROM meetings WHERE id=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .map_err(db)?;
+            if rev != job.revision {
+                return Err(CONFLICT.into());
+            }
+            let mut q=conn.prepare("SELECT pcm FROM meeting_audio_chunks WHERE meeting_id=?1 AND sequence BETWEEN ?2 AND ?3 ORDER BY sequence").map_err(db)?;
+            let mut out = Vec::new();
+            for bytes in q
+                .query_map(params![id, first, last], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(db)?
+            {
+                out.extend(bytes.map_err(db)?);
+            }
+            out
+        };
         let scope = if let Some(chunk) = &chunk_id {
             format!("chunk:{chunk}:")
         } else if multiple {
@@ -786,8 +841,9 @@ pub async fn meeting_transcribe(
             String::new()
         };
         segments.extend(request_transcription(&job, pcm, offset, &scope, Some(&glossary)).await?);
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        context(&store, &workspace_id, &job.generation)?;
+        if segments.len() > 50_000 {
+            return Err("转录片段超过限制".into());
+        }
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     commit_transcription(

@@ -495,6 +495,7 @@ export interface NatappLogs {
   truncated: boolean;
 }
 export interface StorageInfo {
+  generationId?: string;
   dataRoot: string;
   defaultRoot: string;
   workspaceId: string;

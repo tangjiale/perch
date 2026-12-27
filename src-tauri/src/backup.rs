@@ -329,7 +329,7 @@ fn upload_outcome(record: &mut BackupRecord, success: bool) {
 }
 fn output(mut s: BackupState) -> BackupState {
     s.running = operation().try_lock().is_err();
-    s.next_run_at = if s.config.enabled {
+    s.next_run_at = if s.config.enabled && s.config.has_credentials {
         CronSchedule::parse(&s.config.cron)
             .and_then(|c| c.next_after(Utc::now()))
             .ok()
@@ -1106,6 +1106,7 @@ pub async fn backup_restore(app: AppHandle, id: String) -> Result<Value, String>
         let _ = crate::natapp::close_console(&worker_app);
         crate::app_credentials::close_embedded_apps(&worker_app);
         next.activate_default_bootstrap()?;
+        worker_app.state::<crate::mobile::Mobile>().stop();
         *store = next;
         Ok::<Value, String>(store.info())
     })
@@ -1202,6 +1203,17 @@ mod tests {
 
     // 这些测试共享进程级备份操作锁，串行隔离以免将其他测试误判为活动备份。
     static OPERATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn next_run_requires_enabled_schedule_and_credentials() {
+        let mut state = BackupState::default();
+        state.config.enabled = true;
+        assert!(output(state.clone()).next_run_at.is_none());
+        state.config.has_credentials = true;
+        assert!(output(state.clone()).next_run_at.is_some());
+        state.config.enabled = false;
+        assert!(output(state).next_run_at.is_none());
+    }
 
     #[test]
     fn config_roundtrip_and_secrets_stay_out_of_view() {

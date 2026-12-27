@@ -26,7 +26,10 @@
   const speaker = (text) => row(text)?.querySelector(".meeting-segment-speaker");
   const chooseSpeaker = async (trigger, label) => {
     trigger.click();
-    const option = () => [...document.querySelectorAll('[role="option"]')].find(el => el.textContent.trim() === label);
+    const option = () => {
+      const menu = document.getElementById(trigger.getAttribute("aria-controls"));
+      return [...(menu?.querySelectorAll('[role="option"]') ?? [])].find(el => el.textContent.trim() === label);
+    };
     await until(option, "打开参会人下拉名单：" + label);
     if (dialog()) throw new Error("选择参会人时不应弹窗");
     option().click();
@@ -346,7 +349,15 @@
   const req = marks().at(-1).args.request;
   assert(req.startMs === 12000 && req.sampleRange.startMs === 14000 && req.sampleRange.endMs === 23000,
     "试听选区与整段标注范围独立");
+  delayMark = true;
+  releaseMark = undefined;
   await chooseSpeaker(speaker("未保存校对内容"), "陈舟");
+  await until(() => !!releaseMark, "快捷标记等待响应");
+  assert(button("标记重点").disabled && button("继续录音").disabled &&
+    document.querySelector('[aria-label="会议名称"]').disabled, "快捷标记期间保护会议编辑与其他写入");
+  assert(document.querySelector(".meeting-list-item")?.disabled, "快捷标记期间暂时禁止切换会议");
+  delayMark = false;
+  releaseMark();
   await until(() => speaker("未保存校对内容").textContent.includes("陈舟"), "直接切换参会人");
   assert(!dialog() && marks().at(-1).args.request.name === "陈舟" && !marks().at(-1).args.request.remember,
     "选择参会人直接保存，无弹窗且不登记声纹");

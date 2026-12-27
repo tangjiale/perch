@@ -1,0 +1,338 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+const _repo = 'tangjiale/perch';
+const _limit = 200 * 1024 * 1024;
+const _channel = MethodChannel('perch/update');
+
+List<int> _parts(String version) {
+  if (!RegExp(r'^\d{1,9}\.\d{1,9}\.\d{1,9}$').hasMatch(version)) {
+    throw const FormatException();
+  }
+  return version.split('.').map(int.parse).toList();
+}
+
+bool newer(String version, String installed) {
+  final next = _parts(version), current = _parts(installed);
+  for (var i = 0; i < 3; i++) {
+    if (next[i] != current[i]) return next[i] > current[i];
+  }
+  return false;
+}
+
+class Release {
+  final String version, notes, digest;
+  final Uri url;
+  final int bytes;
+  Release(this.version, this.notes, this.digest, this.url, this.bytes);
+
+  static Release? parse(Map data, String installed, {required bool ios}) {
+    final tag = data['tag_name'] as String;
+    if (data['draft'] != false ||
+        data['prerelease'] != false ||
+        !tag.startsWith('v')) {
+      throw const FormatException();
+    }
+    final version = tag.substring(1);
+    if (!newer(version, installed)) return null;
+    final suffix = ios ? 'unsigned.ipa' : 'arm64-v8a.apk';
+    final assets = data['assets'] as List;
+    for (final name in ['Perch_${version}_$suffix', 'Perch_$suffix']) {
+      for (final a in assets) {
+        if (a['name'] != name || a['state'] != 'uploaded') continue;
+        final bytes = a['size'] as int;
+        final digest = a['digest'];
+        if (bytes < 1 ||
+            bytes > _limit ||
+            digest is! String ||
+            !RegExp(r'^sha256:[0-9a-f]{64}$').hasMatch(digest)) {
+          continue;
+        }
+        return Release(
+          version,
+          (data['body'] as String? ?? '').trim(),
+          digest,
+          Uri.https('github.com', '/$_repo/releases/download/$tag/$name'),
+          bytes,
+        );
+      }
+    }
+    throw const FormatException('最新正式版暂未提供可校验的本平台安装包');
+  }
+}
+
+Future<HttpClientResponse> _get(HttpClient client, Uri uri) async {
+  for (var i = 0; i < 5; i++) {
+    if (uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        uri.port != 443 ||
+        !(uri.host == 'github.com' ||
+            uri.host == 'api.github.com' ||
+            uri.host.endsWith('.githubusercontent.com'))) {
+      throw const FormatException();
+    }
+    final request = await client
+        .getUrl(uri)
+        .timeout(const Duration(seconds: 15));
+    request.followRedirects = false;
+    final response = await request.close().timeout(const Duration(seconds: 20));
+    if (response.statusCode == 200) return response;
+    final target = response.headers.value(HttpHeaders.locationHeader);
+    if (!response.isRedirect || target == null) {
+      throw const HttpException('GitHub 不可用');
+    }
+    uri = uri.resolve(target);
+    await response.drain<void>().timeout(const Duration(seconds: 10));
+  }
+  throw const FormatException();
+}
+
+Future<bool> verified(File file, Release release) async =>
+    await file.exists() &&
+    await file.length() == release.bytes &&
+    'sha256:${await sha256.bind(file.openRead()).first}' == release.digest;
+
+class AppUpdates extends ChangeNotifier {
+  String version = '', build = '', message = '';
+  Release? release;
+  bool busy = false, ready = false, _closed = false;
+  double? progress;
+  String? dismissed;
+  DateTime? checked;
+  HttpClient? _client;
+  String get label => version.isEmpty ? '版本与更新' : '栖点 $version · 构建 $build';
+  bool get showNotice => release != null && dismissed != release!.version;
+  void dismiss() {
+    dismissed = release?.version;
+    _refresh();
+  }
+
+  void _refresh() {
+    if (!_closed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _closed = true;
+    _client?.close(force: true);
+    super.dispose();
+  }
+
+  Future<void> check({bool automatic = false}) async {
+    if (busy ||
+        _closed ||
+        (automatic &&
+            checked != null &&
+            DateTime.now().difference(checked!) < const Duration(hours: 6))) {
+      return;
+    }
+    busy = true;
+    message = '正在检查 GitHub 最新正式版…';
+    _refresh();
+    try {
+      if (version.isEmpty) {
+        final info = await _channel.invokeMapMethod<String, String>('version');
+        if (_closed) return;
+        version = info!['version']!;
+        build = info['build']!;
+        _refresh();
+      }
+      final client = _client = HttpClient()
+        ..userAgent = 'Perch-Mobile/$version';
+      final response = await _get(
+        client,
+        Uri.https('api.github.com', '/repos/$_repo/releases/latest'),
+      );
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+        if (bytes.length + chunk.length > 2 * 1024 * 1024) {
+          throw const FormatException();
+        }
+        bytes.add(chunk);
+      }
+      final next = Release.parse(
+        jsonDecode(utf8.decode(bytes.takeBytes())) as Map,
+        version,
+        ios: Platform.isIOS,
+      );
+      if (next?.digest != release?.digest) ready = false;
+      release = next;
+      checked = DateTime.now();
+      message = next == null ? '已是最新版本' : '发现新版本 ${next.version}';
+    } catch (e) {
+      release = null;
+      ready = false;
+      message = version.isEmpty
+          ? '无法读取当前版本'
+          : e is FormatException && e.message.isNotEmpty
+          ? e.message
+          : '检查失败，请确认能访问 GitHub 后重试';
+    } finally {
+      _finish();
+    }
+  }
+
+  void _finish() {
+    _client?.close(force: true);
+    _client = null;
+    busy = false;
+    progress = null;
+    _refresh();
+  }
+
+  Future<void> update(bool Function() canOpen) async {
+    final item = release;
+    if (busy || item == null || _closed) return;
+    busy = true;
+    message = '正在校验安装包…';
+    _refresh();
+    try {
+      final dir = await getTemporaryDirectory();
+      final file = File(
+        '${dir.path}/updates/Perch.${Platform.isIOS ? "ipa" : "apk"}',
+      );
+      await file.parent.create(recursive: true);
+      if (!await verified(file, item)) {
+        if (_closed) return;
+        ready = false;
+        final client = _client = HttpClient()
+          ..userAgent = 'Perch-Mobile/$version';
+        final response = await _get(client, item.url);
+        final partial = File('${file.path}.part');
+        var count = 0;
+        final sink = partial.openWrite();
+        try {
+          await sink.addStream(
+            response.timeout(const Duration(seconds: 30)).map((chunk) {
+              count += chunk.length;
+              if (count > item.bytes) throw const FormatException();
+              final percent = count * 100 ~/ item.bytes;
+              if (progress != percent / 100) {
+                progress = percent / 100;
+                message = '正在下载 $percent%';
+                _refresh();
+              }
+              return chunk;
+            }),
+          );
+        } finally {
+          await sink.close();
+        }
+        if (!await verified(partial, item)) throw const FormatException();
+        await partial.rename(file.path);
+      }
+      ready = true;
+      message = '已下载，点击继续';
+      // 用户离开页面、切到后台或开始录音后，不主动弹出安装器。
+      if (_closed || !canOpen()) return;
+      final result = await _channel.invokeMethod<String>('install', {
+        'version': item.version,
+      });
+      message = result == 'permission'
+          ? '请允许栖点安装应用，返回后点击继续安装'
+          : Platform.isIOS
+          ? '请在电脑上完成签名并覆盖安装'
+          : '已打开系统安装器，若已取消可继续安装';
+    } on PlatformException catch (e) {
+      message = e.message ?? '无法打开安装包';
+    } catch (_) {
+      message = '下载或校验失败，请检查网络和剩余空间后重试';
+    } finally {
+      _finish();
+    }
+  }
+}
+
+class UpdatePage extends StatelessWidget {
+  const UpdatePage(this.updates, this.canOpen, {super.key});
+  final AppUpdates updates;
+  final bool Function() canOpen;
+
+  @override
+  Widget build(BuildContext context) => CupertinoPageScaffold(
+    navigationBar: const CupertinoNavigationBar(middle: Text('版本与更新')),
+    child: SafeArea(
+      child: ListenableBuilder(
+        listenable: updates,
+        builder: (context, _) {
+          final u = updates, item = u.release;
+          return ListView(
+            padding: const EdgeInsets.all(24),
+            children: [
+              const SizedBox(height: 24),
+              const Icon(
+                CupertinoIcons.arrow_down_circle_fill,
+                size: 60,
+                color: CupertinoColors.systemBlue,
+              ),
+              const SizedBox(height: 14),
+              Text(
+                u.label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(u.message, textAlign: TextAlign.center),
+              if (u.busy)
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: CupertinoActivityIndicator(),
+                ),
+              if (item != null) ...[
+                const SizedBox(height: 22),
+                Text(
+                  'GitHub 正式版 ${item.version} · ${(item.bytes / 1048576).toStringAsFixed(1)} MB',
+                ),
+                if (item.notes.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    child: Text(
+                      item.notes,
+                      style: const TextStyle(fontSize: 15),
+                    ),
+                  ),
+                if (Platform.isIOS)
+                  const Text(
+                    '此 IPA 未签名。下载后可通过隔空投送发送到 Mac，使用原 Apple 账号重新签名并覆盖安装。请勿卸载栖点。',
+                  ),
+                const SizedBox(height: 18),
+                CupertinoButton.filled(
+                  onPressed: u.busy
+                      ? null
+                      : () {
+                          if (!canOpen()) return;
+                          u.update(
+                            () =>
+                                context.mounted &&
+                                ModalRoute.of(context)?.isCurrent == true &&
+                                canOpen(),
+                          );
+                        },
+                  child: Text(
+                    Platform.isIOS
+                        ? (u.ready ? '分享 IPA' : '下载并分享 IPA')
+                        : (u.ready ? '继续安装' : '下载并安装'),
+                  ),
+                ),
+              ],
+              CupertinoButton(
+                onPressed: u.busy ? null : () => u.check(),
+                child: const Text('检查更新'),
+              ),
+            ],
+          );
+        },
+      ),
+    ),
+  );
+}

@@ -420,7 +420,7 @@ impl Store {
         )
     }
     pub fn info(&self) -> Value {
-        json!({"dataRoot":self.root,"defaultRoot":dirs::home_dir().map(|p|p.join(DEFAULT_DATA_DIR)),"workspaceId":self.workspace_id,"version":env!("CARGO_PKG_VERSION")})
+        json!({"dataRoot":self.root,"defaultRoot":dirs::home_dir().map(|p|p.join(DEFAULT_DATA_DIR)),"workspaceId":self.workspace_id,"generationId":self.generation.file_name().and_then(|id| id.to_str()),"version":env!("CARGO_PKG_VERSION")})
     }
 
     pub fn prompt_list(&self) -> Result<Vec<Value>, String> {
@@ -3078,6 +3078,11 @@ mod tests {
         assert!(zip.file_names().all(|name| !name.starts_with("models/")));
         drop(zip);
         let restored = Store::restore_to(&archive, &sandbox.path().join("restore")).unwrap();
+        assert_eq!(store.info()["workspaceId"], restored.info()["workspaceId"]);
+        assert_ne!(
+            store.info()["generationId"],
+            restored.info()["generationId"]
+        );
         assert_eq!(
             restored.snapshot().unwrap()["skills"][0]["content"],
             "hello"

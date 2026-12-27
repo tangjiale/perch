@@ -2,7 +2,7 @@
 
 ## 当前方案
 
-推送稳定 Tag `vX.Y.Z` 触发 `.github/workflows/release.yml`：校验版本与中文提交，构建 macOS Apple Silicon 和 Windows x64，验证更新包签名，再统一公开 GitHub Release。普通分支提交只执行 CI，不发布安装包。暂不支持预发布 Tag、Intel Mac 和 Linux。
+推送稳定 Tag `vX.Y.Z` 触发 `.github/workflows/release.yml`：校验版本与中文提交，构建 macOS Apple Silicon、Windows x64、Android arm64-v8a 与 iOS 未签名包，验证更新包签名，再统一公开 GitHub Release。普通分支提交只执行 CI，不发布安装包。暂不支持预发布 Tag、Intel Mac 和 Linux。
 
 仓库已接入 GitHub Actions 正式发布与 GitHub Pages 宣传主页；Windows 原生安装与已安装应用在线升级仍需按版本执行真实验收。
 
@@ -30,6 +30,17 @@
 5. 初始化 Git 后执行 `npm run dev:hooks` 启用中文提交主题检查。这是纯 Node Git hook，不调用模型，不会增加模型请求。已有自定义 hooksPath 时先合并原有 hook，不直接覆盖其流程。
 
 生成的 `src-tauri/tauri.release.conf.json`、本地密钥和随包运行时均已加入忽略规则；GitHub Secrets 只注入构建步骤。不要提交私钥或把测试密钥用于正式分发。
+
+## 手机安装包
+
+移动端构建与桌面构建并行，全部通过后才统一发布。版本名取稳定标签去掉 v，构建号取发布工作流运行编号。移动包不进入桌面端的 latest.json。电脑打开「设置 → 移动端连接 → 下载 App」，仅查询 GitHub 最新正式版。发布时另上传内容一致的 Perch_arm64-v8a.apk 和 Perch_unsigned.ipa，供下载按钮与二维码通过 releases/latest/download/ 访问。最新版本缺包时不回退到旧版。
+
+| Release 文件 | 用途 |
+| --- | --- |
+| `Perch_X.Y.Z_arm64-v8a.apk` | 仅含 ARM64 原生库，使用固定发布密钥签名 |
+| `Perch_X.Y.Z_unsigned.ipa` | 未签名真机包，需重签主应用、扩展和嵌入框架 |
+
+首次发布前，在 Actions 仓库 Secrets 设置 `ANDROID_KEYSTORE_BASE64`（专用 JKS 文件的 Base64）、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。请在仓库外备份密钥和密码。缺少任何一项即中止发布，禁止用调试签名替代。后续保持签名和应用标识一致，否则无法覆盖安装。个人安装步骤见 [移动端说明](../mobile/README.md)。
 
 ## 每次发布
 

@@ -90,6 +90,8 @@ export function checkVersions(tag) {
     readFileSync(resolve(root, "src-tauri/Cargo.lock"), "utf8"),
   );
   const versions = [
+    readFileSync(resolve(root, "mobile/pubspec.yaml"), "utf8")
+      .match(/^version: (\d+\.\d+\.\d+)\+\d+$/m)?.[1],
     lock.version,
     lock.packages[""].version,
     tauri.version,
@@ -138,6 +140,11 @@ function prepare(version) {
   ).package.name;
   const cargo = updateTomlPackage("src-tauri/Cargo.toml", name, version);
   const cargoLock = updateTomlPackage("src-tauri/Cargo.lock", name, version);
+  const mobile = resolve(root, "mobile/pubspec.yaml");
+  const yaml = readFileSync(mobile, "utf8");
+  const versionLine = /^version: \d+\.\d+\.\d+(?=\+\d+$)/m;
+  if (!versionLine.test(yaml)) throw new Error("无法读取手机版本号");
+  writeFileSync(mobile, yaml.replace(versionLine, `version: ${version}`));
   pkg.version =
     lock.version =
     lock.packages[""].version =

@@ -64,12 +64,16 @@ pub async fn local_bug_save(
     save(&store, value)
 }
 
+pub(crate) fn prepare_mobile(value: LocalBugInput) -> Result<LocalBugInput, String> {
+    if value.steps_format.is_some() {prepare_html(value)} else {Ok(value)}
+}
+
 fn prepare_html(mut value: LocalBugInput) -> Result<LocalBugInput, String> {
     value.steps = HtmlSteps::parse(&value.steps)?.local_html();
     Ok(value)
 }
 
-fn save(store: &Store, value: LocalBugInput) -> Result<Value, String> {
+pub(crate) fn save(store: &Store, value: LocalBugInput) -> Result<Value, String> {
     let title = value.title.trim();
     if value.id.is_nil()
         || title.is_empty()

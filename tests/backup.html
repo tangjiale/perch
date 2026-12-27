@@ -14,8 +14,8 @@ window.__TAURI_INTERNALS__={transformCallback:fn=>{callbacks[++callbackId]=fn;re
   if(name==='plugin:event|unlisten')return;
   if(name==='plugin:dialog|open')return window.__dialogResponses.shift();
   if(name==='plugin:dialog|save')return window.__dialogResponses.shift();
-  if(name==='data_restore'){window.__state.config={...window.__state.config,prefix:'restored/',revision:0};return;}
-  if(name==='backup_state')return structuredClone(window.__state);
+  if(name==='data_restore'){window.__state.config={...window.__state.config,prefix:'restored/',revision:0};return {dataRoot:args.target,defaultRoot:'/mock/perch',workspaceId:'fixture-workspace',version:'test',generationId:'restored'};}
+  if(name==='backup_state'){if(window.__failState)throw '模拟备份配置读取失败';return structuredClone(window.__state);}
   if(window.__fail)throw window.__fail;
   if(name==='backup_save') { const {accessKeyId,secretAccessKey,...config}=args.value;window.__state.config={...config,revision:config.revision+1,hasCredentials:!!secretAccessKey||config.hasCredentials};return structuredClone(window.__state); }
   if(name==='backup_test')return;

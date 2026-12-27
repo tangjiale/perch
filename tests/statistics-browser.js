@@ -106,6 +106,11 @@
     sortOrder: i,
     notes: "",
   }));
+  const deadline = new Date(Date.now() - 1);
+  fixture.tasks[0].schedule = {
+    kind: "timed", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    start: new Date(deadline.getTime() - 60000).toISOString(), end: deadline.toISOString(),
+  };
   fixture.knowledge = ["产品资料库", "技术文档库", "团队规范"].map(
     (name, i) => ({ id: `k${i}`, name, description: "", modelId: "embedding" }),
   );
@@ -220,6 +225,7 @@
     await wait(() => win.ready && chartCount() === 5);
     await wait(pixels);
     assert("工作维度五张图表渲染非空", pixels());
+    assert("当天刚到期的任务计入逾期", /已逾期\s*1/.test(host.textContent));
     assert(
       "统计使用传入工作空间记录",
       doc.querySelector(".statistics-summary dd").textContent === "36",

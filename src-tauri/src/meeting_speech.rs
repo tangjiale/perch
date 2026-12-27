@@ -108,6 +108,17 @@ fn read_preferences(store: &Store) -> Result<SpeechPreferences, String> {
     Ok(preferences)
 }
 
+pub(crate) fn upload_model(store: &Store) -> Result<Option<(MeetingSpeechModel, bool)>, String> {
+    let p = read_preferences(store)?;
+    if !matches!(p.mode, SpeechMode::Local) {
+        return Ok(None);
+    }
+    Ok(Some((
+        p.local_model_id.unwrap_or_default().transcription()?,
+        p.local_speaker_diarization,
+    )))
+}
+
 pub(crate) fn local_selection(store: &Store) -> Result<(MeetingSpeechModel, bool), String> {
     let preferences = read_preferences(store)?;
     Ok((
@@ -465,7 +476,10 @@ impl MeetingSpeechModel {
     }
 }
 
-fn cache_paths(app: &AppHandle, model: MeetingSpeechModel) -> Result<(PathBuf, PathBuf), String> {
+fn cache_paths(
+    app: &AppHandle<impl tauri::Runtime>,
+    model: MeetingSpeechModel,
+) -> Result<(PathBuf, PathBuf), String> {
     let models = default_data_root()?.join("models");
     check_cache_directory(&models)?;
     let root = models.join("meeting-speech");
@@ -502,17 +516,23 @@ fn migrate_model(path: &Path, legacy: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn resolved_model_path(app: &AppHandle, model: MeetingSpeechModel) -> Result<PathBuf, String> {
+fn resolved_model_path(
+    app: &AppHandle<impl tauri::Runtime>,
+    model: MeetingSpeechModel,
+) -> Result<PathBuf, String> {
     let (path, legacy) = cache_paths(app, model)?;
     migrate_model(&path, &legacy)?;
     Ok(path)
 }
 
-pub(crate) fn model_path(app: &AppHandle, model: MeetingSpeechModel) -> Result<PathBuf, String> {
+pub(crate) fn model_path(
+    app: &AppHandle<impl tauri::Runtime>,
+    model: MeetingSpeechModel,
+) -> Result<PathBuf, String> {
     resolved_model_path(app, model.transcription()?)
 }
 
-pub(crate) fn speaker_model_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn speaker_model_path(app: &AppHandle<impl tauri::Runtime>) -> Result<PathBuf, String> {
     resolved_model_path(app, MeetingSpeechModel::Speaker)
 }
 

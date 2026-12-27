@@ -241,7 +241,20 @@
     "重点保存失败保留备注且不中断录音",
   );
   window.__markerFail = false;
+  window.__markerPending = true;
   button("重试标记").click();
+  await until(() => typeof window.__releaseMarker === "function");
+  assert(document.querySelector(".meeting-segment-speaker")?.disabled, "保存重点时禁止并发标记说话人");
+  window.__emitAudio(1);
+  await until(() => calls("meeting_realtime_push").length > 1);
+  const stopCount = calls("meeting_realtime_stop").length;
+  button("结束录音").click();
+  await until(() => !window.__micActive);
+  await tick();
+  assert(calls("meeting_realtime_stop").length === stopCount, "停止采集后等待重点保存再提交最终转录");
+  window.__markerPending = false;
+  window.__releaseMarker();
+  window.__releaseMarker = undefined;
   await until(() => meeting().markers.length === 1 && !!button("标记重点"));
   assert(!errorIncludes("重点标记保存未确认"), "重点重试成功后清除旧失败提示");
   assert(
@@ -249,10 +262,7 @@
       meeting().markers[0].atMs === markedAt,
     "重点手动重试沿用ID与已保存音频时间",
   );
-  window.__emitAudio(1);
-  await until(() => calls("meeting_realtime_push").length > 1);
-  button("结束录音").click();
-  await until(() => !!button("继续录音") && !button("继续录音").disabled);
+  await until(() => calls("meeting_realtime_stop").length === stopCount + 1 && !button("继续录音")?.disabled);
   assert(
     meeting().markers.length === 1 &&
       document

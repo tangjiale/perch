@@ -7,6 +7,11 @@
   const field = text => [...document.querySelectorAll('label')].find(l=>l.textContent.startsWith(text))?.querySelector('input');
   const fill = (text,value) => {const el=field(text);if(!el)throw Error('缺少字段 '+text);Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}));};
   await wait(()=>field('上传目录'));
+  window.__state.config.hasCredentials=false;window.__emit();
+  await wait(()=>document.body.textContent.includes('已暂停，缺少 S3 凭据'));
+  assert(!document.querySelector('.backup-next-run').textContent.includes('02:00'),'缺少凭据时不展示下次执行时间');
+  window.__state.config.hasCredentials=true;window.__emit();
+  await wait(()=>!document.body.textContent.includes('已暂停，缺少 S3 凭据'));
   assert(document.body.textContent.includes('还没有备份记录'),'空态提示');
   assert(!field('保留天数') && !field('最大保留份数') && !field('保留月度归档'),'统一的保留规则去掉旧配置入口');
   assert(field('Secret Access Key').value==='' && field('Access Key ID').value==='','已存凭据不回显');
@@ -54,7 +59,7 @@
   assert(!window.__calls.some(c=>c.name==='backup_restore'),'还原先确认再执行');
   button('取消').click(); await wait(()=>!document.querySelector('dialog'));
   button('还原').click(); await wait(()=>button('确认还原')); button('确认还原').click();
-  await wait(()=>!document.querySelector('dialog'));
+  await wait(()=>!document.querySelector('dialog') && document.querySelector('.path-text')?.textContent==='/mock/restored' && button('立即备份'));
   assert(window.__calls.filter(c=>c.name==='backup_restore').length===1,'选择记录一键还原');
   assert(window.__calls.find(c=>c.name==='backup_restore').args.id===window.__calls.find(c=>c.name==='backup_create').args.id,'按记录ID还原');
   window.__state.running=true;window.__emit();
@@ -73,9 +78,16 @@
   button('从文件还原').click();
   await wait(()=>field('上传目录')?.value==='restored/');
   assert(field('Secret Access Key').value==='' && field('Access Key ID').value==='','本地还原清除旧密钥草稿');
+  assert(document.body.textContent.includes('/mock/target'),'还原返回的新目录已通知工作空间');
   assert(field('上传目录').value==='restored/','本地还原强制读取还原后的配置');
   window.__state.records=window.__state.records.map(r=>({...r,status:'unknown'}));window.__emit();
   await wait(()=>button('核验结果'));
   assert(!button('下载'),'未确认成功的记录不提供下载');
+  window.__failState=true;
+  window.__dialogResponses=['/mock/archive.zip','/mock/new-target'];
+  button('从文件还原').click();
+  await wait(()=>document.querySelector('.backup-feedback.error')?.textContent.includes('模拟备份配置读取失败'));
+  assert(document.body.textContent.includes('/mock/new-target') && !field('上传目录'),'配置读取失败仍切换目录并清除旧配置');
+  assert(window.__calls.filter(c=>c.name==='data_restore').length===2,'配置读取失败没有重放还原操作');
   return {passed:results.length,results};
 })()

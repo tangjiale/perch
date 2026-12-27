@@ -195,8 +195,8 @@ export default function Statistics({
     return () => clearInterval(timer);
   }, []);
   const stats = useMemo(
-    () => buildStatistics(data, days, dayStart, timezone),
-    [data, days, dayStart, timezone],
+    () => buildStatistics(data, days, now, timezone),
+    [data, days, now, timezone],
   );
   const bugs = useMemo(
     () => buildBugStatistics(data.bugs, days, dayStart, timezone),

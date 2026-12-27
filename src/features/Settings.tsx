@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Agents, Skills, KnowledgePage } from "./Resources";
 import McpSettings from "./McpSettings";
+import MobileSettings from "./MobileSettings";
 import GeneralSettings from "./GeneralSettings";
 import MailSettings from "./MailSettings";
 import DingCalendarSettings from "./DingCalendarSettings";
@@ -41,10 +42,12 @@ export default function Settings({
   info,
   onInfo,
   search = "",
+  mobileShortcut,
 }: PageProps & {
   info: StorageInfo;
-  onInfo: () => Promise<unknown>;
+  onInfo: (next?: StorageInfo) => Promise<unknown>;
   search?: string;
+  mobileShortcut?: { shown: boolean; toggle: () => void };
 }) {
   const [params, setParams] = useSearchParams();
   const [catalogProvider, setCatalogProvider] = useState<Provider | null>(null);
@@ -113,6 +116,7 @@ export default function Settings({
     ["zentao", "禅道连接"],
     ["models", "大模型管理"],
     ["meeting-speech", "会议语音"],
+    ["mobile", "移动端连接"],
     ["mail", "邮箱设置"],
     ["ding-calendar", "钉钉日历"],
     ["agents", "Agent"],
@@ -517,11 +521,12 @@ export default function Settings({
           <BackupSettings
             key={`${info.workspaceId}:${info.dataRoot}`}
             info={info}
-            onRestored={async () => { await Promise.all([refresh(), onInfo()]); }}
+            onRestored={onInfo}
             notify={notify}
           />
         )}
         {tab === "mail" && <MailSettings />}
+        {tab === "mobile" && <MobileSettings shortcut={mobileShortcut} />}
         {tab === "meeting-speech" && (
           <MeetingSpeechSettings
             key={`${info.workspaceId}:${info.dataRoot}`}

@@ -30,6 +30,14 @@ export interface MeetingMarker {
   atMs: number;
   text: string;
 }
+/** 标记错误由各自入口报告，录音收尾和分片识别只需等两类写入结束。 */
+export async function waitForMeetingMarks(
+  speaker: Promise<unknown> | undefined,
+  marker: Promise<unknown> | undefined,
+): Promise<void> {
+  await Promise.allSettled([speaker, marker]);
+}
+
 export function defaultMeetingContext(): MeetingContext {
   return {
     background: "",
@@ -47,6 +55,7 @@ export interface Meeting {
   updatedAt: number;
   durationMs: number;
   audioChunks: number;
+  mobileUpload?: { finished: boolean };
   segments: MeetingSegment[];
   speakerNames: Record<string, string>;
   transcriptionModelId?: string;

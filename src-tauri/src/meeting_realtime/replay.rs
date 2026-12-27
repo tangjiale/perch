@@ -189,7 +189,14 @@ fn window_len(samples: &[f32], window_ms: i64) -> usize {
         return samples.len();
     }
     let mut quiet = 0;
-    for (i, part) in samples.as_chunks::<320>().0.iter().enumerate().rev().take(300) {
+    for (i, part) in samples
+        .as_chunks::<320>()
+        .0
+        .iter()
+        .enumerate()
+        .rev()
+        .take(300)
+    {
         if has_audible_signal(part) {
             quiet = 0;
         } else {
@@ -321,6 +328,55 @@ fn transcribe(
         segments,
         speaker_names,
     })
+}
+
+// 只处理已封存、未转写的手机录音。网络回执与本机模型处理相互独立。
+pub(crate) fn transcribe_upload(
+    app: &AppHandle<impl tauri::Runtime>,
+    generation: PathBuf,
+    id: String,
+    revision: i64,
+) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let (job, diarize) = {
+        let store = state.store.lock().map_err(|_| CHANGED)?;
+        if store.generation != generation {
+            return Err(CHANGED.into());
+        }
+        let Some((model, diarize)) = meeting_speech::upload_model(&store)? else {
+            return Ok(false);
+        };
+        let conn = store.conn.lock().map_err(|_| CHANGED)?;
+        let value = meetings::read(&conn, &id)?;
+        if value["revision"] != revision
+            || value["mobileUpload"]["finished"] != true
+            || !value["segments"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Ok(false);
+        }
+        (
+            Replay {
+                workspace: store.workspace_id.clone(),
+                meeting: id,
+                generation,
+                revision,
+                request: uuid::Uuid::now_v7().to_string(),
+                model,
+                cancelled: AtomicBool::new(false),
+                preview: Mutex::new(None),
+            },
+            diarize,
+        )
+    };
+    job.model.check_supported()?;
+    let path = meeting_speech::model_path(app, job.model)?;
+    let speakers = diarize
+        .then(|| meeting_speech::speaker_model_path(app))
+        .transpose()?;
+    let preview = transcribe(&job, &state.store, &path, speakers.as_deref(), |_| {})?;
+    let store = state.store.lock().map_err(|_| CHANGED)?;
+    job.commit(&store, &preview)?;
+    Ok(true)
 }
 
 type BatchDecoder =

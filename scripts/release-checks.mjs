@@ -175,7 +175,19 @@ test("发布前必须同时存在两个平台产物和有效签名", async (t) =
   writeFileSync(join(mac, "栖点.dmg"), bytes);
   writeFileSync(join(win, "栖点.exe"), bytes);
   writeFileSync(join(win, "栖点.exe.sig"), fixture.signature);
+  await assert.rejects(() => releaseArtifacts(root, "1.2.3", fixture.publicKey), /android/);
+  for (const [target, name] of [["android","arm64-v8a.apk"],["ios","unsigned.ipa"]]) {
+    const dir = join(root, "installers-" + target);
+    mkdirSync(dir, {recursive:true});
+    writeFileSync(join(dir,name), Buffer.from([80,75,3,4]));
+  }
   const result = await releaseArtifacts(root, "1.2.3", fixture.publicKey);
+  for (const suffix of ["arm64-v8a.apk", "unsigned.ipa"]) {
+    const pinned = result.find(a => a.name === `Perch_1.2.3_${suffix}`);
+    const latest = result.find(a => a.name === `Perch_${suffix}`);
+    assert.ok(pinned && latest);
+    assert.deepEqual(latest.bytes, pinned.bytes);
+  }
   assert.deepEqual(
     result.filter((a) => a.platform).map((a) => a.platform),
     ["darwin-aarch64", "windows-x86_64"],
