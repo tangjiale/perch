@@ -80,6 +80,12 @@ jobs:
           node-version: '22'
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Windows'
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: runner.os == 'Windows'
         with:
           targets: ${{ matrix.target }}
           components: clippy
@@ -181,6 +187,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: matrix.platform == 'android'
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.38.9'
@@ -206,7 +214,15 @@ jobs:
           umask 077
           printf %s "$KEYSTORE_BASE64" | base64 -d > "$PERCH_KEYSTORE"
           unset KEYSTORE_BASE64
-          flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_NUMBER"
+          for delay in 0 60 180 360; do
+            if (( delay )); then sleep "$delay"; fi
+            if flutter build apk --release --target-platform android-arm64 --split-per-abi --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/perch-gradle.log"; then
+              break
+            fi
+            if ! grep -qE '(^|[^0-9])429([^0-9]|$)|Too Many Requests' "$RUNNER_TEMP/perch-gradle.log" || (( delay == 360 )); then
+              exit 1
+            fi
+          done
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk out/arm64-v8a.apk
           test "$(unzip -Z1 out/arm64-v8a.apk | awk -F/ '/^lib\/.*\.so$/ {print $2}' | sort -u)" = arm64-v8a
           "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)" verify out/arm64-v8a.apk
