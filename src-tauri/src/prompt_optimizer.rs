@@ -366,7 +366,7 @@ mod tests {
                 json!({"name":"保留项目","source":"local","status":"todo"}),
             )
             .unwrap();
-        store.conn.lock().unwrap().execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE meeting_segments; DROP TABLE meeting_audio_chunks; DROP TABLE meetings; DROP TABLE prompts; DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;").unwrap();
+        store.conn.lock().unwrap().execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE meeting_segments; DROP TABLE meeting_audio_chunks; DROP TABLE meetings; DROP TABLE prompts; DELETE FROM schema_migrations WHERE version>=9; DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=8;").unwrap();
         drop(store);
         let store = crate::storage::Store::open_at(path).unwrap();
         assert_eq!(store.snapshot().unwrap()["projects"][0]["name"], "保留项目");

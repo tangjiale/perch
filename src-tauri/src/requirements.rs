@@ -375,7 +375,7 @@ mod tests {
                     ALTER TABLE requirements DROP COLUMN summary;
                     ALTER TABLE requirements DROP COLUMN attachment_count;
                     DELETE FROM schema_migrations WHERE version>=19;
-                    PRAGMA user_version=18;",
+                    DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=18;",
                 )
                 .unwrap();
                 if !with_files {

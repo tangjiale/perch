@@ -314,7 +314,7 @@ mod tests {
         {
             // 在临时库重现 schema 6；真实工作空间不参与验证。
             let conn = store.conn.lock().unwrap();
-            conn.execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE meeting_segments; DROP TABLE meeting_audio_chunks; DROP TABLE meetings; DROP TABLE prompts; DROP TABLE task_reminder_deliveries; DELETE FROM schema_migrations WHERE version>=7; PRAGMA user_version=6;").unwrap();
+            conn.execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE meeting_segments; DROP TABLE meeting_audio_chunks; DROP TABLE meetings; DROP TABLE prompts; DROP TABLE task_reminder_deliveries; DELETE FROM schema_migrations WHERE version>=7; DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=6;").unwrap();
         }
         drop(store);
         let store = Store::open_at(root).unwrap();

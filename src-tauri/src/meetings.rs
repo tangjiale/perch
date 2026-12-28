@@ -1246,7 +1246,7 @@ mod tests {
                 .unwrap();
         }
         conn.execute_batch(
-            "DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DELETE FROM schema_migrations WHERE version>=11; PRAGMA user_version=10;",
+            "DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DELETE FROM schema_migrations WHERE version>=11; DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=10;",
         )
         .unwrap();
     }

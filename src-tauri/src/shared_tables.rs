@@ -523,7 +523,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute_batch(
-                "DROP TABLE app_credentials; DROP TABLE shared_tables; DROP TABLE shared_table_groups; PRAGMA user_version=13;",
+                "DROP TABLE app_credentials; DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=13;",
             )
             .unwrap();
         drop(store);
@@ -579,6 +579,7 @@ mod tests {
                 .unwrap();
             conn.execute_batch(include_str!("../migrations/014_shared_tables.sql"))
                 .unwrap();
+            conn.execute_batch("DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; ").unwrap();
             conn.pragma_update(None, "user_version", 14).unwrap();
             for (id, group) in [("a", "财务"), ("b", "财务"), ("c", ""), ("d", "归档")] {
                 conn.execute(

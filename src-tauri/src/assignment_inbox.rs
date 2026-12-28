@@ -343,7 +343,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE assignment_notifications; DROP TABLE assignment_members; DROP TABLE assignment_scopes; DELETE FROM schema_migrations WHERE version>=12; PRAGMA user_version=11;").unwrap();
+            conn.execute_batch("DROP TABLE shared_tables; DROP TABLE shared_table_groups; DROP TABLE local_bugs; DROP TABLE assignment_notifications; DROP TABLE assignment_members; DROP TABLE assignment_scopes; DELETE FROM schema_migrations WHERE version>=12; DROP TABLE IF EXISTS agent_hub_events; DROP TABLE IF EXISTS agent_hub_runs; DROP TABLE IF EXISTS agent_hub_native_bindings; DROP TABLE IF EXISTS agent_hub_messages; DROP TABLE IF EXISTS agent_hub_conversations; DROP TABLE IF EXISTS agent_hub_projects; DROP TABLE IF EXISTS agent_hub_usage_snapshots; DROP TABLE IF EXISTS agent_hub_connections; PRAGMA user_version=11;").unwrap();
         }
         drop(store);
         let store = Store::open_at(root).unwrap();
