@@ -2,8 +2,11 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn key(body: &Value) -> Result<&str, String> {
-    let id = text(body, "id");
+pub(crate) fn key(body: &Value) -> Result<&str, String> {
+    validate_uuid(text(body, "id"))
+}
+
+fn validate_uuid(id: &str) -> Result<&str, String> {
     if !uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id) {
         return Err("手机会议标识无效".into());
     }
@@ -18,6 +21,10 @@ pub(crate) fn push(store: &Store, body: &Value) -> Result<Value, String> {
         .filter(|n| *n < i64::MAX as u64)
         .ok_or("音频序号无效")?;
     let pcm = validated_pcm(text(body, "wav"))?;
+    let capture = body
+        .get("capture")
+        .map(|_| validate_uuid(text(body, "capture")))
+        .transpose()?;
     let mut conn = store.conn.lock().map_err(|_| "会议不可用")?;
     let tx = conn.transaction().map_err(db)?;
     let raw: Option<String> = tx
@@ -28,11 +35,27 @@ pub(crate) fn push(store: &Store, body: &Value) -> Result<Value, String> {
         Some(raw) => {
             let saved: Value = serde_json::from_str(&raw).map_err(|_| "会议记录损坏")?;
             if !saved["mobileUpload"]["nextSeq"].is_u64() {
-                return Err("不能向已有的电脑会议追加手机录音".into());
+                // 只有用户刚选定、版本未变且尚无音频和文字的会议可开始手机采集。
+                if seq != 0
+                    || capture.is_none()
+                    || saved["revision"] != body["meetingRevision"]
+                    || !saved["mobileUpload"].is_null()
+                    || tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM meeting_segments WHERE meeting_id=?1)",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .map_err(db)?
+                {
+                    return Err("会议已变更或已有录音，请刷新会议".into());
+                }
+            } else if saved["mobileUpload"]["capture"].as_str() != capture {
+                return Err("该会议已由其他录音使用".into());
             }
             saved
         }
-        None if seq == 0 => {
+        None if seq == 0 && capture.is_none() && body.get("meetingRevision").is_none() => {
             // 离线上传可能跨天，按实际开始时间建会。旧分片没有该字段时保留原行为。
             let started = body["startedAt"]
                 .as_i64()
@@ -40,8 +63,18 @@ pub(crate) fn push(store: &Store, body: &Value) -> Result<Value, String> {
                 .and_then(chrono::DateTime::from_timestamp_millis)
                 .map(|t| t.with_timezone(&chrono::Local))
                 .unwrap_or_else(chrono::Local::now);
-            let title = json!(format!("手机会议 {}", started.format("%m-%d %H:%M")));
-            create_meeting(&tx, id, &title, None)?;
+            let title = match body.get("title") {
+                Some(title) => {
+                    bounded(text(body, "title"), 200, "会议标题", true)?;
+                    title.clone()
+                }
+                None => json!(format!("手机会议 {}", started.format("%m-%d %H:%M"))),
+            };
+            let context = body
+                .get("context")
+                .map(|v| workflow::normalize_context(Some(v)))
+                .transpose()?;
+            create_meeting(&tx, id, &title, context)?;
             let mut created = read(&tx, id)?;
             created["createdAt"] = json!(started.timestamp_millis());
             created
@@ -80,6 +113,9 @@ pub(crate) fn push(store: &Store, body: &Value) -> Result<Value, String> {
     let rev = meta["revision"].as_i64().ok_or(CONFLICT)?;
     stale_analysis(&mut meta);
     meta["mobileUpload"] = json!({"nextSeq":seq+1,"durationMs":total,"finished":false});
+    if let Some(capture) = capture {
+        meta["mobileUpload"]["capture"] = json!(capture);
+    }
     // 只有首片会增加上传字段，后续只更新定长计数，避免每秒扫描所有会议文本。
     update_metadata(&tx, &mut meta, rev)?;
     if seq == 0 {
@@ -104,7 +140,9 @@ pub(crate) fn finish(store: &Store, body: &Value) -> Result<Value, String> {
     let mut conn = store.conn.lock().map_err(|_| "会议不可用")?;
     let tx = conn.transaction().map_err(db)?;
     let mut value = read(&tx, id)?;
-    if value["mobileUpload"]["nextSeq"] != count {
+    if value["mobileUpload"]["nextSeq"] != count
+        || value["mobileUpload"]["capture"] != body["capture"]
+    {
         return Err("录音分片尚未传齐".into());
     }
     if value["mobileUpload"]["finished"] == true {
@@ -157,6 +195,60 @@ pub(crate) fn audio(store: &Store, body: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mobile_capture_attaches_once_and_preserves_meeting_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(dir.path().join("temp")).unwrap();
+        let draft = save(
+            &store,
+            &store.workspace_id,
+            json!({
+                "title":"周会","segments":[],"speakerNames":{},"context":{"participants":["许明"]}
+            }),
+        )
+        .unwrap();
+        let id = draft["id"].as_str().unwrap();
+        let capture = uuid::Uuid::now_v7().to_string();
+        let mut packet = json!({"id":id,"seq":0,"capture":capture,
+            "meetingRevision":100,"wav":STANDARD.encode(wav(&vec![1;32000]))});
+        assert!(push(&store, &packet).is_err());
+        packet["meetingRevision"] = draft["revision"].clone();
+        assert_eq!(push(&store, &packet).unwrap()["nextSeq"], 1);
+        assert_eq!(push(&store, &packet).unwrap()["nextSeq"], 1);
+        packet["capture"] = json!(uuid::Uuid::now_v7().to_string());
+        assert!(push(&store, &packet).is_err());
+        packet["seq"] = json!(1);
+        assert!(push(&store, &packet).is_err());
+        assert!(finish(&store, &json!({"id":id,"count":1,"marks":[]})).is_err());
+        let saved = finish(
+            &store,
+            &json!({"id":id,"capture":capture,"count":1,"marks":[300]}),
+        )
+        .unwrap();
+        assert_eq!(saved["title"], "周会");
+        assert_eq!(saved["audioChunks"], 1);
+        assert_eq!(saved["context"]["participants"], json!(["许明"]));
+        assert_eq!(list_meetings(&store, &store.workspace_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mobile_offline_materials_are_validated_before_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(dir.path().join("temp")).unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        let mut packet = json!({"id":id,"title":"离线会议","context":{"glossary":"invalid"},
+            "seq":0,"wav":STANDARD.encode(wav(&vec![2;32000]))});
+        assert!(push(&store, &packet).is_err());
+        assert!(list_meetings(&store, &store.workspace_id)
+            .unwrap()
+            .is_empty());
+        packet["context"] = json!({"glossary":["栖点"],"notes":"待补充"});
+        push(&store, &packet).unwrap();
+        let saved = finish(&store, &json!({"id":id,"count":1,"marks":[]})).unwrap();
+        assert_eq!(saved["title"], "离线会议");
+        assert_eq!(saved["context"]["glossary"], json!(["栖点"]));
+        assert_eq!(saved["context"]["notes"], "待补充");
+    }
     #[test]
     fn delayed_upload_keeps_recording_time_and_never_appends_to_desktop_draft() {
         let dir = tempfile::tempdir().unwrap();

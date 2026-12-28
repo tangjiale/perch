@@ -260,6 +260,18 @@ async fn handle<R: tauri::Runtime>(
     if let Some(name) = machine_name {
         return reply(S::OK, json!({"machineName":name}));
     }
+    if path == "/live-transcript" {
+        let _guard = active;
+        return match with_service(&app, &stop, |s, store| {
+            if !s.identity.authorized(&token) {
+                return Err(UNAVAILABLE.into());
+            }
+            crate::meeting_realtime::mobile::poll(&app, store, &mut s.live, &body)
+        }) {
+            Ok(value) => reply(S::OK, value),
+            Err(_) => error(S::CONFLICT, "实时转录暂不可用"),
+        };
+    }
     let task = tokio::spawn(async move {
         let _guard = active;
         let kind = if path == "/finish" {
@@ -275,6 +287,12 @@ async fn handle<R: tauri::Runtime>(
         let result = domain::dispatch(app.state::<AppState>(), &path, body).await;
         if let ("/finish", Ok(value)) = (path.as_str(), &result) {
             if let (Some(id), Some(revision)) = (value["id"].as_str(), value["revision"].as_i64()) {
+                let _ = with_service(&app, &stop, |s, _| {
+                    if s.live.as_ref().is_some_and(|live| live.meeting == id) {
+                        s.live = None;
+                    }
+                    Ok(())
+                });
                 let id = id.to_owned();
                 let handle = app.clone();
                 let update = update.clone();
@@ -437,7 +455,12 @@ mod tests {
         let (_dir, app) = fixture();
         let state = app.state::<AppState>();
         let mut service = Service::load(&state.store.lock().unwrap()).unwrap();
-        // 避免访问本机语音模型，测试止于音频与标记落库。
+        // 默认不访问模型。显式指定合成语音时使用隔离 HOME 中的测试模型。
+        let speech = if std::env::var_os("PERCH_TEST_LIVE_PCM").is_some() {
+            json!({"mode":"local","localSpeakerDiarization":std::env::var_os("PERCH_TEST_LIVE_SPEAKERS").is_some()})
+        } else {
+            json!({"mode":"api","modelId":"fixture"})
+        };
         state
             .store
             .lock()
@@ -447,7 +470,7 @@ mod tests {
             .unwrap()
             .execute(
                 "INSERT OR REPLACE INTO settings(key,value) VALUES('meeting-speech',?1)",
-                [json!({"mode":"api","modelId":"fixture"}).to_string()],
+                [speech.to_string()],
             )
             .unwrap();
         service.identity.enabled = true;
@@ -544,6 +567,14 @@ mod tests {
         };
         let res = list().send().await.unwrap();
         assert_eq!(res.status(), 401);
+        let image = |kind: &str| {
+            client
+                .post(format!("{url}/{kind}-image"))
+                .json(&json!({"id":"t","source":"{1.png}"}))
+        };
+        for kind in ["task", "bug"] {
+            assert_eq!(image(kind).send().await.unwrap().status(), 401);
+        }
         assert_eq!(
             digest(
                 res.extensions()
@@ -577,6 +608,14 @@ mod tests {
         let data: Value = task.await.unwrap().unwrap().json().await.unwrap();
         let token = data["token"].as_str().unwrap();
         assert_eq!(data["machineName"], "测试电脑");
+        for kind in ["task", "bug"] {
+            let missing = image(kind).bearer_auth(token).send().await.unwrap();
+            assert_eq!(missing.status(), 409);
+            assert!(!missing.json::<Value>().await.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("不支持的移动端请求"));
+        }
         let probe = client
             .post(format!("{url}/list"))
             .bearer_auth(token)
@@ -627,6 +666,17 @@ mod tests {
         assert_eq!(event["generationId"], info["generationId"]);
         assert_eq!(event["kind"], "meeting");
         with_service(app.handle(), &cancel, |s, _| s.revoke(&id)).unwrap();
+        for kind in ["task", "bug"] {
+            assert_eq!(
+                image(kind)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+        }
         assert_eq!(
             list().bearer_auth(token).send().await.unwrap().status(),
             401
@@ -637,6 +687,129 @@ mod tests {
             .authorized(token));
         manager.stop();
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_project_create_and_image_use_verified_execution() {
+        let (_dir, app) = fixture();
+        let state = app.state::<AppState>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .save(
+                    "connection",
+                    json!({"id":"c","name":"模拟","baseUrl":base,"enabled":true}),
+                )
+                .unwrap();
+            crate::integrations::credential(&store.workspace_id, "c")
+                .unwrap()
+                .set_password("mock")
+                .unwrap();
+            store.save_batch(vec![("project",json!({"id":"p","name":"项目","source":"zentao","connectionId":"c","remoteId":"12"}))],vec![],true).unwrap();
+        }
+        let projects = dispatch(state.clone(), "/list", json!({"kind":"project"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            projects,
+            json!([{"id":"p","name":"项目","source":"zentao","connectionId":"c","remoteId":"12"}])
+        );
+        let notes = r#"<img src="{7.png}">"#;
+        let server = tokio::spawn(async move {
+            for expected in [
+                "GET /api.php/v1/user",
+                "GET /api.php/v1/projects/12",
+                "POST /api.php/v1/executions?project=12",
+                "GET /api.php/v1/user",
+                "GET /api.php/v1/executions/99",
+                "GET /api.php/v1/user",
+                "GET /api.php/v1/executions/99",
+                "GET /api.php/v1/files/7",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let handler = service_fn(move |req: Request<Incoming>| async move {
+                    assert_eq!(req.headers()["token"], "mock");
+                    let path = format!("{} {}", req.method(), req.uri());
+                    assert_eq!(path, expected);
+                    let response = match path.as_str() {
+                        "GET /api.php/v1/user" => {
+                            reply(StatusCode::OK, json!({"profile":{"account":"me"}}))
+                        }
+                        "GET /api.php/v1/projects/12" => {
+                            reply(StatusCode::OK, json!({"id":12,"model":"scrum"}))
+                        }
+                        "POST /api.php/v1/executions?project=12"
+                        | "GET /api.php/v1/executions/99" => {
+                            if req.method() == hyper::Method::POST {
+                                let body: Value = serde_json::from_slice(
+                                    &req.into_body().collect().await.unwrap().to_bytes(),
+                                )
+                                .unwrap();
+                                assert_eq!(body["project"], 12);
+                                assert_eq!(body["end"], "2026-09-09");
+                                assert!(body.get("reminder").is_none());
+                            }
+                            reply(
+                                StatusCode::OK,
+                                json!({"id":99,"project":12,"name":"执行","desc":notes,"type":"sprint","lifetime":"short","status":"wait","PM":{"account":"me"},"begin":"2026-09-08","end":"2026-09-09"}),
+                            )
+                        }
+                        "GET /api.php/v1/files/7" => Response::builder()
+                            .header("content-type", "image/png")
+                            .body(Full::new(Bytes::from_static(b"\x89PNG\r\n\x1a\n")))
+                            .unwrap(),
+                        _ => panic!("未授权的模拟请求 {path}"),
+                    };
+                    Ok::<_, Infallible>(response)
+                });
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), handler)
+                    .await
+                    .unwrap();
+            }
+        });
+        let id = uuid::Uuid::now_v7().to_string();
+        let mut body = json!({"kind":"task","item":{"title":"执行","id":id,"revision":0,"projectId":"p","notes":notes,
+            "schedule":{"kind":"all_day","start":"2026-09-08","end":"2026-09-10","timezone":"Asia/Shanghai"},
+            "reminder":{"enabled":true,"advanceMinutes":60}}});
+        assert!(dispatch(state.clone(), "/save", body.clone())
+            .await
+            .unwrap_err()
+            .contains("确认"));
+        body["action"] = json!("createExecution");
+        let saved = dispatch(state.clone(), "/save", body).await.unwrap();
+        assert_eq!(saved["id"], id);
+        assert!(saved.get("draftId").is_none());
+        assert_eq!(saved["remoteId"], "99");
+        assert_eq!(saved["reminder"]["advanceMinutes"], 60);
+        assert_eq!(saved["schedule"]["timezone"], "Asia/Shanghai");
+        assert_eq!(saved["schedule"]["end"], "2026-09-10");
+        let read = |source: &str| {
+            dispatch(
+                state.clone(),
+                "/task-image",
+                json!({"id":id,"source":source}),
+            )
+        };
+        assert!(read("https://other.invalid/file-read-7.png")
+            .await
+            .unwrap_err()
+            .contains("当前禅道站点"));
+        assert!(read("{8.png}")
+            .await
+            .unwrap_err()
+            .contains("不在当前禅道执行描述"));
+        assert_eq!(
+            read("{7.png}").await.unwrap(),
+            json!({"dataUrl":"data:image/png;base64,iVBORw0KGgo="})
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

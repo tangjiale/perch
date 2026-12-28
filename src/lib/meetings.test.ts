@@ -177,6 +177,14 @@ describe("长会议脑图", () => {
     expect(svg).toContain("<tspan");
     expect(svg).toContain(`height="${long.height}"`);
   });
+
+  it("宽大写英文字符按更紧凑宽度折行，避免溢出节点框", () => {
+    const label = "WWWWWWWWWWWWWWWWWWWW";
+    const lines = mindMapLines(label);
+    expect(lines.join("")).toBe(label);
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThanOrEqual(14);
+  });
 });
 
 it("旧版本纪要导出明确标记且保留现有成果", () => {

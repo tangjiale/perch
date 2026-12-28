@@ -34,6 +34,76 @@ void main() {
     await tmp.delete(recursive: true);
   });
 
+  test('预先创建的会议沿用同一标识，录音完成后忽略迟到的文字', () async {
+    await r.start(
+      'A',
+      meeting: {'title': '评审会', 'id': 'remote-id', 'revision': 4},
+    );
+    expect(r.meetingTitle, '评审会');
+    await r.preview('A', post);
+    expect(log, isEmpty);
+    mic.feed(32000);
+    await r.sync('A', post);
+    expect(log.single['meetingRevision'], 4);
+    expect(log.single['id'], 'remote-id');
+    expect(log.single['capture'], isNotNull);
+    await r.preview('B', post);
+    expect(log, hasLength(1));
+    final delayed = Completer<dynamic>();
+    final preview = r.preview('A', (path, body) {
+      expect(path, '/live-transcript');
+      expect(body['id'], 'remote-id');
+      return delayed.future;
+    });
+    mic.feed(16000);
+    await r.stop();
+    delayed.complete({'id': 'remote-id', 'status': 'notConfigured'});
+    await preview;
+    expect(r.live.message, isNot(contains('未启用')));
+    await r.sync('A', post);
+    expect(log.map((e) => e['path']), ['/chunk', '/chunk', '/finish']);
+    expect(log.map((e) => e['id']).toSet(), {'remote-id'});
+    expect(log.map((e) => e['capture']).toSet(), {log.first['capture']});
+  });
+
+  test('离线会议资料加密恢复，转交新电脑不沿用原电脑会议标识', () async {
+    for (final linked in [false, true]) {
+      log.clear();
+      await r.start(
+        'A',
+        meeting: {
+          if (linked) ...{'id': 'remote-id', 'revision': 2},
+          'title': 'confidential',
+          'context': {
+            'participants': ['李明'],
+          },
+        },
+      );
+      mic.feed(64000);
+      await r.stop();
+      final dir = await tmp.list().firstWhere(
+        (f) => f is Directory && !f.path.endsWith('.done'),
+      );
+      expect(
+        latin1.decode(await File('${dir.path}/meeting').readAsBytes()),
+        isNot(contains('confidential')),
+      );
+      final restored = reopen();
+      final owner = linked ? 'B' : 'A';
+      await restored.sync(owner, post);
+      if (linked) {
+        expect(log, isEmpty);
+        await restored.sync(owner, post, confirm: true);
+      }
+      expect(log.first['id'], isNot('remote-id'));
+      expect(log.first['title'], 'confidential');
+      expect(log.first['context']['participants'], ['李明']);
+      expect(log.last.containsKey('capture'), isFalse);
+      expect(log[1].containsKey('context'), isFalse);
+      restored.dispose();
+    }
+  });
+
   test('暂停续录同一场；解密后是规范 WAV，尾片补齐整毫秒，标记按采集时长', () async {
     await Future.wait([r.start('host'), r.start('host')]);
     mic.feed(32000);

@@ -126,6 +126,7 @@ struct Service {
     listener: Option<CancellationToken>,
     code: Option<PairCode>,
     pending: Option<Pending>,
+    live: Option<crate::meeting_realtime::mobile::Preview>,
 }
 impl Drop for Service {
     fn drop(&mut self) {
@@ -154,6 +155,7 @@ impl Service {
             listener: None,
             code: None,
             pending: None,
+            live: None,
         })
     }
     fn persist(&mut self, next: Identity) -> Result<(), String> {
@@ -175,6 +177,7 @@ impl Service {
         Ok(())
     }
     fn stop(&mut self) {
+        self.live = None;
         if let Some(cancel) = self.listener.take() {
             cancel.cancel();
         }
@@ -291,7 +294,9 @@ impl Service {
         if next.devices.len() == self.identity.devices.len() {
             return Err("未找到此设备".into());
         }
-        self.persist(next)
+        self.persist(next)?;
+        self.live = None;
+        Ok(())
     }
     fn status(&mut self, addresses: &[http::Address]) -> Value {
         self.expire();

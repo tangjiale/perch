@@ -20,11 +20,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{ipc::Channel, AppHandle, State};
 use tokio::sync::{mpsc, oneshot, Notify};
 
+pub(crate) mod mobile;
 pub(crate) mod replay;
 mod speakers;
 pub(crate) use speakers::exclusive_regions;
@@ -41,6 +42,7 @@ const MAX_LINE_GAP_MS: i64 = 1_600;
 const MAX_LINE_DURATION_MS: i64 = 30_000;
 const COARSE_SEGMENT_MS: i64 = 8_000;
 const AUDIO_LOOKBACK_MS: i64 = 300;
+const ORPHAN_SESSION_IDLE: Duration = Duration::from_secs(45);
 
 type Sessions = HashMap<(String, String), Arc<Session>>;
 static SESSIONS: OnceLock<Mutex<Sessions>> = OnceLock::new();
@@ -61,11 +63,43 @@ struct Session {
     first_sequence: i64,
     tx: mpsc::Sender<Command>,
     events: Option<Events>,
-    profiles: Mutex<Arc<[VoiceProfile]>>,
-    result: Mutex<Transcript>,
+    profiles: Arc<Mutex<Arc<[VoiceProfile]>>>,
+    result: Arc<Mutex<Transcript>>,
     stopping: AtomicBool,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     finished: Notify,
+    last_activity: Mutex<Instant>,
+}
+
+impl Session {
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_activity.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    fn is_orphaned(&self) -> bool {
+        let ended = self.result.lock().is_ok_and(|r| r.ended);
+        if ended {
+            return true;
+        }
+        self.last_activity
+            .lock()
+            .is_ok_and(|ts| ts.elapsed() > ORPHAN_SESSION_IDLE)
+    }
+}
+
+pub(crate) fn shutdown_all() {
+    let active: Vec<Arc<Session>> = {
+        let Ok(mut all) = sessions().lock() else {
+            return;
+        };
+        all.drain().map(|(_, s)| s).collect()
+    };
+    for session in active {
+        session.cancelled.store(true, Ordering::Release);
+        let _ = session.tx.try_send(Command::Stop);
+    }
 }
 
 struct Segment {
@@ -82,6 +116,7 @@ struct Transcript {
     turns: Vec<Turn>,
     coarse_timing: bool,
     speaker_settled_ms: Option<i64>,
+    speaker_failed: bool,
     recognized_names: HashMap<String, String>,
     manual_speakers: Vec<ManualSpeaker>,
     processed: i64,
@@ -188,8 +223,10 @@ pub(crate) fn mark_live_speaker(
         entry
             .speaker
             .clone()
+            .filter(|id| !id.starts_with("single-speaker:"))
             .unwrap_or_else(speaker_profiles::manual_key)
     };
+    session.touch();
     if let Some(mark) = current
         .manual_speakers
         .iter_mut()
@@ -634,6 +671,9 @@ pub async fn meeting_realtime_start(
         let path = meeting_speech::model_path(&app, model)?;
         let conn = store.conn.lock().map_err(|e| e.to_string())?;
         let value = meetings::read(&conn, &id)?;
+        if value["mobileUpload"]["finished"] == false {
+            return Err("请先在手机完成录音同步".into());
+        }
         let sequence = conn
             .query_row(
                 "SELECT COALESCE(MAX(sequence)+1,0) FROM meeting_audio_chunks WHERE meeting_id=?1",
@@ -664,17 +704,30 @@ pub async fn meeting_realtime_start(
             first_sequence: sequence,
             tx,
             events: Some(events),
-            profiles: Mutex::new(profiles),
-            result: Mutex::new(Transcript {
+            profiles: Arc::new(Mutex::new(profiles)),
+            result: Arc::new(Mutex::new(Transcript {
                 coarse_timing: model.audio_cpp_model().is_some()
                     || model == MeetingSpeechModel::SenseVoice,
                 ..Transcript::default()
-            }),
+            })),
             stopping: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::default(),
             finished: Notify::new(),
+            last_activity: Mutex::new(Instant::now()),
         });
         let mut all = sessions().lock().map_err(|_| "实时转录状态不可用")?;
+        let orphan_keys: Vec<(String, String)> = all
+            .iter()
+            .filter(|(_, existing)| existing.is_orphaned())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for orphan_key in orphan_keys {
+            if let Some(stale) = all.remove(&orphan_key) {
+                stale.cancelled.store(true, Ordering::Release);
+                let _ = stale.tx.try_send(Command::Stop);
+                let _ = commit_result(&store, &orphan_key.0, &orphan_key.1, &stale);
+            }
+        }
         if !all.is_empty() {
             return Err("请先结束当前实时转录".into());
         }
@@ -740,9 +793,34 @@ struct Decoder {
     elapsed_ms: i64,
     segment_start_ms: i64,
     last_audible_ms: Option<i64>,
+    r2t2_has_partial: bool,
     text_bytes: usize,
     last_partial: String,
     speakers: Option<Worker>,
+}
+
+// 桌面 IPC 与手机预览共用解码器，手机只拉取增量，不注册第二个写入会议的会话。
+#[derive(Clone, Copy)]
+struct DecodeTarget<'a> {
+    result: &'a Mutex<Transcript>,
+    cancelled: &'a AtomicBool,
+    events: Option<&'a Events>,
+}
+
+impl<'a> DecodeTarget<'a> {
+    fn desktop(session: &'a Session, events: &'a Events) -> Self {
+        Self {
+            result: &session.result,
+            cancelled: &session.cancelled,
+            events: Some(events),
+        }
+    }
+
+    fn preview(self, current: &Transcript) {
+        if let Some(events) = self.events {
+            events.preview(current);
+        }
+    }
 }
 
 impl Decoder {
@@ -752,18 +830,19 @@ impl Decoder {
             elapsed_ms: 0,
             segment_start_ms: 0,
             last_audible_ms: None,
+            r2t2_has_partial: false,
             text_bytes: 0,
             last_partial: String::new(),
             speakers: None,
         }
     }
 
-    fn feed(&mut self, pcm: &[u8], session: &Session, events: &Events) -> Result<(), String> {
+    fn feed(&mut self, pcm: &[u8], target: DecodeTarget<'_>) -> Result<(), String> {
         if pcm.is_empty() || !pcm.len().is_multiple_of(PCM_BYTES_PER_MS) {
             return Err("实时音频采样格式无效".into());
         }
         for frame in pcm.chunks(100 * PCM_BYTES_PER_MS) {
-            if session.cancelled.load(Ordering::Acquire) {
+            if target.cancelled.load(Ordering::Acquire) {
                 return Err("实时转录已取消".into());
             }
             let samples: Vec<f32> = frame
@@ -775,8 +854,11 @@ impl Decoder {
             let frame_start_ms = self.elapsed_ms;
             self.elapsed_ms += (frame.len() / PCM_BYTES_PER_MS) as i64;
             if has_audible_signal(&samples) {
-                if self.last_audible_ms.is_none()
-                    && matches!(self.engine, RecognitionEngine::R2t2(_))
+                if matches!(self.engine, RecognitionEngine::R2t2(_))
+                    && !self.r2t2_has_partial
+                    && self.last_audible_ms.is_none_or(|ms| {
+                        ms <= self.segment_start_ms || frame_start_ms - ms >= 1_200
+                    })
                 {
                     self.segment_start_ms = frame_start_ms;
                 }
@@ -788,16 +870,16 @@ impl Decoder {
             match &mut self.engine {
                 RecognitionEngine::SenseVoice(stream) => {
                     let segments = stream.feed(&samples, false)?;
-                    self.append_sensevoice(segments, session, events)?;
+                    self.append_sensevoice(segments, target)?;
                 }
                 RecognitionEngine::Sherpa { stream, .. } => {
                     stream.accept_waveform(SAMPLE_RATE, &samples);
-                    self.decode_sherpa(session, false, events)?;
+                    self.decode_sherpa(false, target)?;
                 }
                 RecognitionEngine::R2t2(stream) => {
                     let result = stream.feed_pcm(frame);
                     let delta = stream.take_delta();
-                    self.append_r2t2(&delta, false, session, events)?;
+                    self.append_r2t2(&delta, false, target)?;
                     result?;
                 }
             }
@@ -805,21 +887,21 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(&mut self, session: &Session, events: &Events) -> Result<(), String> {
+    fn finish(&mut self, target: DecodeTarget<'_>) -> Result<(), String> {
         let result = match &mut self.engine {
             RecognitionEngine::SenseVoice(stream) => stream
                 .feed(&[], true)
-                .and_then(|segments| self.append_sensevoice(segments, session, events)),
+                .and_then(|segments| self.append_sensevoice(segments, target)),
             RecognitionEngine::Sherpa { stream, .. } => {
                 // 末尾补静音满足模型向前看的窗口，时间戳仍以实际录音长度为准。
                 stream.accept_waveform(SAMPLE_RATE, &[0.0; 8_000]);
                 stream.input_finished();
-                self.decode_sherpa(session, true, events)
+                self.decode_sherpa(true, target)
             }
             RecognitionEngine::R2t2(stream) => {
                 let result = stream.finish();
                 let delta = stream.take_delta();
-                self.append_r2t2(&delta, true, session, events)?;
+                self.append_r2t2(&delta, true, target)?;
                 result
             }
         };
@@ -832,13 +914,12 @@ impl Decoder {
     fn append_sensevoice(
         &mut self,
         segments: Vec<(i64, i64, String)>,
-        session: &Session,
-        events: &Events,
+        target: DecodeTarget<'_>,
     ) -> Result<(), String> {
         if segments.is_empty() {
             return Ok(());
         }
-        let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
+        let mut current = target.result.lock().map_err(|_| "实时转录状态不可用")?;
         for (start_ms, end_ms, text) in segments {
             self.text_bytes += text.len() + 1;
             if self.text_bytes > MAX_TEXT_BYTES {
@@ -851,22 +932,17 @@ impl Decoder {
                 words: Vec::new(),
             });
         }
-        events.preview(&current);
+        target.preview(&current);
         Ok(())
     }
 
-    fn decode_sherpa(
-        &mut self,
-        session: &Session,
-        finish: bool,
-        events: &Events,
-    ) -> Result<(), String> {
+    fn decode_sherpa(&mut self, finish: bool, target: DecodeTarget<'_>) -> Result<(), String> {
         let RecognitionEngine::Sherpa { stream, recognizer } = &self.engine else {
             return Err("本机实时转录引擎不匹配".into());
         };
         let mut decoded = false;
         while recognizer.is_ready(stream) {
-            if session.cancelled.load(Ordering::Acquire) {
+            if target.cancelled.load(Ordering::Acquire) {
                 return Err("实时转录已取消".into());
             }
             recognizer.decode(stream);
@@ -885,7 +961,7 @@ impl Decoder {
         }
         let changed = self.last_partial != text;
         if changed || endpoint {
-            let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
+            let mut current = target.result.lock().map_err(|_| "实时转录状态不可用")?;
             current.partial = (!text.is_empty()).then(|| Segment {
                 start_ms: self.segment_start_ms,
                 end_ms: self.elapsed_ms,
@@ -901,7 +977,7 @@ impl Decoder {
                 }
             }
             if changed {
-                events.preview(&current);
+                target.preview(&current);
             }
         }
         if endpoint {
@@ -920,10 +996,9 @@ impl Decoder {
         &mut self,
         delta: &str,
         finish: bool,
-        session: &Session,
-        events: &Events,
+        target: DecodeTarget<'_>,
     ) -> Result<(), String> {
-        if session.cancelled.load(Ordering::Acquire) {
+        if target.cancelled.load(Ordering::Acquire) {
             return Err("实时转录已取消".into());
         }
         let audible = audible_transcript(delta, self.segment_start_ms, self.last_audible_ms);
@@ -935,7 +1010,7 @@ impl Decoder {
         if audible.is_empty() && !endpoint {
             return Ok(());
         }
-        let mut current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
+        let mut current = target.result.lock().map_err(|_| "实时转录状态不可用")?;
         if !audible.is_empty() {
             let segment = current.partial.get_or_insert_with(|| Segment {
                 start_ms: self.segment_start_ms,
@@ -951,6 +1026,25 @@ impl Decoder {
             } else {
                 delta
             };
+            let normalized: Cow<'_, str> = if delta.contains('\n') {
+                let mut buf = String::with_capacity(delta.len());
+                let mut prev = segment.text.chars().last();
+                for ch in delta.chars() {
+                    if ch == '\n' {
+                        if prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                            buf.push(' ');
+                            prev = Some(' ');
+                        }
+                    } else {
+                        buf.push(ch);
+                        prev = Some(ch);
+                    }
+                }
+                Cow::Owned(buf)
+            } else {
+                Cow::Borrowed(delta)
+            };
+            let delta = normalized.as_ref();
             let continues_word = segment.text.ends_with(|c: char| c.is_ascii_alphanumeric())
                 && delta.starts_with(|c: char| c.is_ascii_alphanumeric());
             if !segment.text.is_empty()
@@ -965,15 +1059,17 @@ impl Decoder {
             }
             segment.text.push_str(delta);
             segment.end_ms = end_ms.max(segment.start_ms + 1).min(self.elapsed_ms);
+            self.r2t2_has_partial = true;
         }
         if let Some(mut segment) = endpoint.then(|| current.partial.take()).flatten() {
             segment.text.truncate(segment.text.trim_end().len());
             self.text_bytes += segment.text.len() + 1;
             self.segment_start_ms = segment.end_ms;
+            self.r2t2_has_partial = false;
             current.segments.push(segment);
         }
         if !audible.is_empty() {
-            events.preview(&current);
+            target.preview(&current);
         }
         Ok(())
     }
@@ -1038,8 +1134,12 @@ fn run(
                 }
                 decoder.speakers = Some(Worker::start(
                     path,
-                    session.clone(),
-                    events.clone(),
+                    speakers::SpeakerTarget {
+                        profiles: session.profiles.clone(),
+                        result: session.result.clone(),
+                        cancelled: session.cancelled.clone(),
+                        events: Some(events.clone()),
+                    },
                     last_id,
                 ))
             }
@@ -1058,7 +1158,7 @@ fn run(
                         let _ = ack.send(Err("实时音频片段顺序无效，请停止录音后重新转录".into()));
                         continue;
                     }
-                    let result = decoder.feed(&pcm, &session, events);
+                    let result = decoder.feed(&pcm, DecodeTarget::desktop(&session, events));
                     if result.is_ok() {
                         expected += 1;
                         session
@@ -1070,7 +1170,7 @@ fn run(
                     let _ = ack.send(result.clone());
                     result?;
                 }
-                Command::Stop => return decoder.finish(&session, events),
+                Command::Stop => return decoder.finish(DecodeTarget::desktop(&session, events)),
             }
         }
         Ok(())
@@ -1099,6 +1199,7 @@ pub async fn meeting_realtime_push(
     if session.stopping.load(Ordering::Acquire) {
         return Err("实时转录正在收尾".into());
     }
+    session.touch();
     let (sequence, pcm) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         meetings::context(&store, &workspace_id, &session.generation)?;
@@ -1194,8 +1295,15 @@ fn commit_result(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let mut value = meetings::read(&tx, id)?;
     let revision = value["revision"].as_i64().ok_or("会议版本无效")?;
+    let duration_ms = value["durationMs"].as_i64().unwrap_or(0);
     let current = session.result.lock().map_err(|_| "实时转录状态不可用")?;
-    let entries = current.entries(&session.id, session.offset);
+    let mut entries = current.entries(&session.id, session.offset);
+    if duration_ms > 0 {
+        for entry in &mut entries {
+            entry.end_ms = entry.end_ms.min(duration_ms);
+            entry.start_ms = entry.start_ms.min(entry.end_ms);
+        }
+    }
     for entry in &entries {
         meetings::insert_segment(&tx, id, &json!(entry), Some(&entry.id))?;
     }

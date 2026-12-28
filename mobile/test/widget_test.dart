@@ -10,7 +10,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(const Perch());
     await tester.pump();
-    expect(find.text('开始离线录音'), findsOneWidget);
+    expect(find.text('新建会议'), findsOneWidget);
     await tester.tap(find.text('任务'));
     await tester.pumpAndSettle();
     expect(find.text('我的任务'), findsOneWidget);

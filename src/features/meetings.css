@@ -125,8 +125,19 @@
 }
 .meeting-list-item[data-movable] {
   cursor: grab;
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+.meeting-ungrouped-drop {
+  min-height: 24px;
+  border-radius: 10px;
+  transition: background var(--dur-fast, 150ms) var(--ease-snappy, ease);
+}
+.meeting-ungrouped-drop[data-target] {
+  outline: 2px dashed var(--command);
+  outline-offset: -2px;
+  background: var(--lg-card-hover-bg);
 }
 .meeting-list-item[data-moving] {
   position: relative;

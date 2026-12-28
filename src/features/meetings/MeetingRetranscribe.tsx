@@ -16,11 +16,12 @@ function transcript({ segments, speakerNames }: Draft) {
   }).join("\n\n") || "暂无文字";
 }
 
-export default function MeetingRetranscribe({ workspaceId, meeting, preferred, diarize, onClose, onApplied }: {
+export default function MeetingRetranscribe({ workspaceId, meeting, preferred, diarize, visible = true, onClose, onApplied }: {
   workspaceId: string;
   meeting: Meeting;
   preferred: Model;
   diarize: boolean;
+  visible?: boolean;
   onClose: () => void;
   onApplied: (meeting: Meeting) => void;
 }) {
@@ -97,6 +98,8 @@ export default function MeetingRetranscribe({ workspaceId, meeting, preferred, d
       setApplying(false);
     }
   }
+
+  if (!visible) return null;
 
   return (
     <Modal title="本机重新转写" wide={!!draft} busy={applying} onClose={onClose}>

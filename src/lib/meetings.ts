@@ -57,6 +57,8 @@ export interface Meeting {
   audioChunks: number;
   mobileUpload?: { finished: boolean };
   segments: MeetingSegment[];
+  segmentsTruncated?: boolean;
+  segmentCount?: number;
   speakerNames: Record<string, string>;
   transcriptionModelId?: string;
   context?: MeetingContext;
@@ -158,8 +160,14 @@ export function mindMapLines(label: string): string[] {
       units = 0;
       continue;
     }
-    const width = /[\u0020-\u007e]/.test(char) ? 0.6 : 1;
-    if (units + width > 12 && line) {
+    const width = /[A-Z@%MW#&]/.test(char)
+      ? 0.8
+      : /[il1.,:;!|' ]/.test(char)
+        ? 0.4
+        : /[\u0020-\u007e]/.test(char)
+          ? 0.62
+          : 1;
+    if (units + width > 10.5 && line) {
       lines.push(line);
       line = "";
       units = 0;

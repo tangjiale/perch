@@ -153,7 +153,7 @@ void main() {
       ),
     );
     await t.pumpAndSettle();
-    await t.tap(find.text(' 已连接'));
+    await t.tap(find.text('已连接'));
     await t.pumpAndSettle();
     expect(find.text('测试电脑\n设备标识  deadbeef'), findsOneWidget);
     await t.tap(find.text('取消'));
@@ -316,6 +316,30 @@ void main() {
         throwsStateError,
       );
     });
+  });
+
+  test('同会议中另一段采集的完成回执不能触发本机清理', () async {
+    await run(
+      (url) async => _Request(
+        () async => url.path == '/pair'
+            ? _Response(200)
+            : _Response(200, {
+                'id': 'a',
+                'mobileUpload': {
+                  'finished': true,
+                  'nextSeq': 2,
+                  'capture': 'other',
+                },
+              }),
+      ),
+      () async {
+        await host.pair(qr);
+        await expectLater(
+          host.post('/finish', {'id': 'a', 'count': 2, 'capture': 'current'}),
+          throwsStateError,
+        );
+      },
+    );
   });
 
   test('撤销授权不会反复尝试所有地址，保持原归属直到手动解绑', () async {

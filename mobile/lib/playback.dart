@@ -81,30 +81,105 @@ class _PlaybackState extends State<Playback> {
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      Row(
+  Widget build(BuildContext context) {
+    final tone = PerchInk.teal.resolveFrom(context);
+    return PerchPanel(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          CupertinoButton(
-            onPressed: playing
-                ? pause
-                : () => play(cursor >= total ? 0 : cursor),
-            child: Icon(
-              playing ? CupertinoIcons.pause_fill : CupertinoIcons.play_fill,
-            ),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 4,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(CupertinoIcons.waveform, color: tone, size: 20),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      '会议录音',
+                      style: TextStyle(
+                        color: PerchInk.ink.resolveFrom(context),
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Wrap(
+                children: [
+                  Text(
+                    clock(cursor ~/ 1000),
+                    style: TextStyle(
+                      color: tone,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    ' / ${clock(total ~/ 1000)}',
+                    style: TextStyle(
+                      color: PerchInk.muted.resolveFrom(context),
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
-          Expanded(
-            child: CupertinoSlider(
-              value: cursor.toDouble(),
-              max: total.toDouble(),
-              onChangeStart: (_) => pause(),
-              onChanged: (n) => setState(() => cursor = n.toInt()),
-            ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Semantics(
+                label: playing ? '暂停录音回放' : '播放录音',
+                child: PressFeedback(
+                  child: CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    minimumSize: const Size.square(44),
+                    color: tone,
+                    borderRadius: BorderRadius.circular(22),
+                    onPressed: playing
+                        ? pause
+                        : () => play(cursor >= total ? 0 : cursor),
+                    child: Icon(
+                      playing
+                          ? CupertinoIcons.pause_fill
+                          : CupertinoIcons.play_fill,
+                      size: 20,
+                      color: PerchInk.surface.resolveFrom(context),
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: CupertinoSlider(
+                  activeColor: tone,
+                  value: cursor.toDouble(),
+                  max: total.toDouble(),
+                  onChangeStart: (_) => pause(),
+                  onChanged: (n) => setState(() => cursor = n.toInt()),
+                ),
+              ),
+            ],
           ),
-          Text(clock(cursor ~/ 1000)),
+          if (error.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                error,
+                style: TextStyle(
+                  fontSize: 14,
+                  color: PerchInk.coral.resolveFrom(context),
+                ),
+              ),
+            ),
         ],
       ),
-      if (error.isNotEmpty) Text(error),
-    ],
-  );
+    );
+  }
 }

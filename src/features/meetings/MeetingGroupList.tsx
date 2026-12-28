@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { closestCenter, pointerWithin, useDraggable, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { closestCenter, pointerWithin, useDraggable, useDroppable, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { ChevronRight, FolderInput, FolderPlus, GripVertical, Pencil } from "lucide-react";
@@ -36,23 +36,35 @@ function GroupRow({ group, count, searching, busy, toggle, rename, children }: {
   );
 }
 
-function MeetingCard({ m, selected, disabled, onSelect, canDrag }: {
-  m: Meeting; selected?: string; disabled: boolean; onSelect: (meeting: Meeting) => void; canDrag: boolean;
+function MeetingCard({ m, selected, disabled, onSelect, canDrag, suppressClick }: {
+  m: Meeting; selected?: string; disabled: boolean; onSelect: (meeting: Meeting) => void; canDrag: boolean; suppressClick: () => boolean;
 }) {
-  const { setNodeRef, listeners, transform, isDragging } = useDraggable({
+  const { setNodeRef, attributes, listeners, transform, isDragging } = useDraggable({
     id: `meeting:${m.id}`, data: { meetingId: m.id }, disabled: !canDrag,
   });
   return (
         <button ref={setNodeRef} disabled={disabled}
-          onPointerDown={event => listeners?.onPointerDown(event)}
-          title={canDrag ? "拖动到分组" : undefined}
+          {...(canDrag ? attributes : {})}
+          {...(canDrag ? listeners : {})}
+          title={canDrag ? "拖动到分组或未分组区域" : undefined}
           data-movable={canDrag || undefined}
           data-moving={isDragging || undefined}
-          style={isDragging ? { transform: CSS.Translate.toString(transform) } : undefined} className={`meeting-list-item ${selected === m.id ? "selected" : ""}`} onClick={() => onSelect(m)}>
+          style={isDragging ? { transform: CSS.Translate.toString(transform) } : undefined}
+          className={`meeting-list-item ${selected === m.id ? "selected active" : ""}`}
+          onClick={() => { if (!suppressClick()) onSelect(m); }}>
           <strong>{m.title}</strong>
           <span>{new Date(m.createdAt).toLocaleDateString("zh-CN")} · {meetingTime(m.durationMs)}</span>
           <p>{m.analysis?.summary || m.segments[0]?.text || "还没有转录内容"}</p>
         </button>
+  );
+}
+
+function UngroupedDropZone({ active, children }: { active: boolean; children: ReactNode }) {
+  const { setNodeRef, isOver } = useDroppable({ id: "__ungrouped__", disabled: !active });
+  return (
+    <div ref={setNodeRef} className="meeting-ungrouped-drop" data-target={active && isOver ? "true" : undefined}>
+      {children}
+    </div>
   );
 }
 
@@ -68,6 +80,9 @@ export default function MeetingGroupList({ workspaceId, enabled, meetings, searc
   const [dialog, setDialog] = useState<Dialog>();
   const [value, setValue] = useState("");
   const [reload, setReload] = useState(0);
+  const [draggingMeetingId, setDraggingMeetingId] = useState<string>();
+  const lastDragEndRef = useRef(0);
+  const suppressClick = () => Date.now() - lastDragEndRef.current < 250;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
   useEffect(() => {
@@ -110,7 +125,7 @@ export default function MeetingGroupList({ workspaceId, enabled, meetings, searc
     return (
       <div className="meeting-entry" key={m.id}>
         <MeetingCard m={m} selected={selected} disabled={disabled} onSelect={onSelect}
-          canDrag={!busy && !disabled && groups.length > 0 && !membership.has(m.id)} />
+          canDrag={!busy && !disabled && groups.length > 0} suppressClick={suppressClick} />
         {!!groups.length && <button className="icon-button" title="移动到分组" aria-label={`移动到分组：${m.title}`}
           disabled={busy} onClick={() => open({ kind: "move", meeting: m }, membership.get(m.id))}>
           <FolderInput size={15} />
@@ -130,10 +145,21 @@ export default function MeetingGroupList({ workspaceId, enabled, meetings, searc
     <div className="meeting-list">
       <DndContext sensors={sensors} collisionDetection={args =>
         args.active.data.current?.meetingId ? pointerWithin(args) : closestCenter(args)
-      } onDragEnd={({ active, over }) => {
+      } onDragStart={({ active }) => {
+        const meeting = active.data.current?.meetingId;
+        if (meeting) setDraggingMeetingId(String(meeting));
+      }} onDragCancel={() => {
+        setDraggingMeetingId(undefined);
+        lastDragEndRef.current = Date.now();
+      }} onDragEnd={({ active, over }) => {
+        setDraggingMeetingId(undefined);
+        lastDragEndRef.current = Date.now();
         const meeting = active.data.current?.meetingId;
         if (meeting) {
-          if (over) void change({ type: "move", meeting, group: String(over.id) });
+          if (!over) return;
+          const target = String(over.id) === "__ungrouped__" ? null : String(over.id);
+          const currentGroup = membership.get(String(meeting)) ?? null;
+          if (target !== currentGroup) void change({ type: "move", meeting: String(meeting), group: target });
           return;
         }
         if (over && over.id !== active.id) void change({ type: "sort", id: String(active.id), target: String(over.id) });
@@ -149,7 +175,9 @@ export default function MeetingGroupList({ workspaceId, enabled, meetings, searc
             </GroupRow>;
           })}
         </SortableContext>
-        {buckets.get("")?.map(item)}
+        <UngroupedDropZone active={!!draggingMeetingId && membership.has(draggingMeetingId)}>
+          {buckets.get("")?.map(item)}
+        </UngroupedDropZone>
       </DndContext>
       {children}
     </div>

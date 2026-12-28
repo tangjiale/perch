@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
+import 'live_transcript.dart';
 
 typedef RecorderPost =
     Future<dynamic> Function(String path, Map<String, dynamic> body);
@@ -39,13 +40,20 @@ class _Session {
   String? owner;
   int? startedAt;
   String generation;
+  Map<String, dynamic>? meeting;
+  String? meetingOwner;
+  bool get linked => meeting?['id'] != null && meetingOwner == owner;
+  String get remoteId => linked ? meeting!['id'] as String : id;
   int count = 0, next = 0;
+  bool uploadFailed = false;
   final marks = <int>[];
   bool closed = false;
   Map<String, dynamic> get data => {
     'owner': owner,
     if (startedAt != null) 'startedAt': startedAt,
     'generation': generation,
+    if (meeting != null) 'hasMeeting': true,
+    if (meetingOwner != null) 'meetingOwner': meetingOwner,
     'count': count,
     'next': next,
     'marks': marks,
@@ -54,9 +62,25 @@ class _Session {
 }
 
 class Recorder extends ChangeNotifier {
-  Recorder();
+  Recorder()
+    : _platform = Platform.isAndroid
+          ? TargetPlatform.android
+          : Platform.isIOS
+          ? TargetPlatform.iOS
+          : null;
+  final TargetPlatform? _platform;
+  bool get _android => _platform == TargetPlatform.android;
+  bool get _ios => _platform == TargetPlatform.iOS;
+  bool? _lockControls;
+  bool? get lockControls => _lockControls;
+
   @visibleForTesting
-  Recorder.testing(Directory directory, SecretKey key, AudioRecorder mic) {
+  Recorder.testing(
+    Directory directory,
+    SecretKey key,
+    AudioRecorder mic, {
+    TargetPlatform? platform,
+  }) : _platform = platform {
     _root = directory;
     _key = key;
     _mic = mic;
@@ -81,12 +105,34 @@ class Recorder extends ChangeNotifier {
   Completer<void>? _cancelUpload;
   int _damaged = 0;
   _Session? _current;
+  final live = LiveTranscript();
+  String get meetingTitle => _current?.meeting?['title'] ?? '手机会议';
+  String? get meetingId => _current?.remoteId;
   String _generation = '';
   String? _target;
   int _epoch = 0, _bytes = 0;
   bool _disposed = false, _stopping = false, _failed = false;
   final _buffer = BytesBuilder(copy: false);
   bool get active => _current != null;
+  int get markCount => _current?.marks.length ?? 0;
+
+  // UI 只读近期音量，不保存额外的录音内容，不触发工作台整页重建。
+  final _levels = ValueNotifier<List<double>>(const []);
+  ValueListenable<List<double>> get levels => _levels;
+  int _peak = 0;
+  void _measure(Uint8List data) {
+    if (_disposed || data.length < 2) return;
+    final samples = ByteData.sublistView(data);
+    for (int i = _bytes.isEven ? 0 : 1; i + 1 < data.length; i += 16) {
+      _peak = max(_peak, samples.getInt16(i, Endian.little).abs());
+    }
+    // PCM 16 kHz 单声道，每 80 ms 最多发布一次。
+    if ((_bytes + data.length) ~/ 2560 == _bytes ~/ 2560) return;
+    final old = _levels.value;
+    _levels.value = [...old.skip(max(0, old.length - 47)), sqrt(_peak / 32768)];
+    _peak = 0;
+  }
+
   bool paused = false;
   int get seconds => _bytes ~/ 32000;
   String status = '准备录音';
@@ -183,7 +229,7 @@ class Recorder extends ChangeNotifier {
       }
     }
     if (_damaged > 0) status = '有 $_damaged 场录音无法恢复，原文件已保留';
-    if (!_disposed && (Platform.isIOS || Platform.isAndroid)) {
+    if (!_disposed && (_ios || _android)) {
       // 排队后再核对会话，避免上一场残留的锁屏按钮结束下一场。
       _channel.setMethodCallHandler(
         (call) => _control.run(() async {
@@ -208,6 +254,10 @@ class Recorder extends ChangeNotifier {
         jsonDecode(utf8.decode(await _read('$id/meta')))
             as Map<String, dynamic>;
     final s = _Session(id, m['owner'], m['generation'])
+      ..meeting = m['hasMeeting'] == true
+          ? jsonDecode(utf8.decode(await _read('$id/meeting')))
+          : null
+      ..meetingOwner = m['meetingOwner']
       ..startedAt = m['startedAt'] as int?
       ..next = m['next']
       ..count = m['count']
@@ -264,29 +314,28 @@ class Recorder extends ChangeNotifier {
   }
 
   Future<void> _show(String action) async {
-    if (!(Platform.isAndroid || Platform.isIOS)) return;
+    if (!_android && !_ios) return;
+    final id = _current?.id;
+    final control = action == 'start' || action == 'update';
     try {
-      await _channel
-          .invokeMethod<void>(action, {
-            'id': _current?.id,
+      final result = await _channel
+          .invokeMethod<Object?>(action, {
+            'id': id,
             'seconds': seconds,
             'paused': paused,
           })
           .timeout(Duration(seconds: action == 'prepare' ? 60 : 4));
-    } on TimeoutException {
-      if (action == 'prepare' || (action == 'start' && Platform.isAndroid)) {
-        rethrow;
+      if (control && result is bool && id == _current?.id) {
+        _lockControls = result;
       }
-      if (active) status = '系统快捷控制超时，请在应用内操作';
-    } on PlatformException {
-      if (action == 'start' && Platform.isAndroid) rethrow;
-      if (active) status = '系统快捷控制不可用，请在应用内操作';
-    } on MissingPluginException {
-      if (action == 'start') rethrow;
+    } on Exception {
+      // Android 前台服务必须已启动，iOS 实时活动与后台采集相互独立。
+      if (_android && (action == 'start' || action == 'prepare')) rethrow;
+      if (control && id == _current?.id) _lockControls = false;
     }
   }
 
-  Future<void> start(String? owner) {
+  Future<void> start(String? owner, {Map<String, dynamic>? meeting}) {
     final epoch = _epoch;
     return _control.run(() async {
       await init();
@@ -297,23 +346,47 @@ class Recorder extends ChangeNotifier {
         _notify();
         throw StateError(status);
       }
-      final s = _Session(
-        _id(),
-        epoch == _epoch && owner != '' ? owner : null,
-        _generation,
-      );
+      final s =
+          _Session(
+              _id(),
+              epoch == _epoch && owner != '' ? owner : null,
+              _generation,
+            )
+            ..meetingOwner = owner
+            ..meeting = meeting == null
+                ? null
+                : {
+                    if (meeting['id'] != null) 'id': meeting['id'],
+                    if (meeting['revision'] != null)
+                      'revision': meeting['revision'],
+                    'title': meeting['title'],
+                    if (meeting['context'] != null)
+                      'context': meeting['context'],
+                  };
       await _disk.run(() async {
         await Directory('${_root!.path}/${s.id}').create();
+        // 会议资料可能有长笔记，只加密写入一次，不跟随每秒的进度反复重写。
+        if (s.meeting != null) {
+          await _save('${s.id}/meeting', utf8.encode(jsonEncode(s.meeting)));
+        }
         await _saveMeta(s);
         _sessions.add(s);
       });
       _current = s;
+      live.reset();
       _bytes = 0;
+      _peak = 0;
+      if (!_disposed) _levels.value = const [];
       _buffer.clear();
       _failed = _stopping = paused = false;
       status = '录音中';
       try {
-        await _show('prepare');
+        _lockControls = null;
+        if (_android) {
+          await _show('prepare');
+          // 先确认系统已接管麦克风前台服务，用户此后可直接锁屏。
+          await _show('start');
+        }
         // 权限弹窗可能停留很久。只在开始实际采集时取时间，补传时不再重算。
         s.startedAt = DateTime.now().millisecondsSinceEpoch;
         await _disk.run(() => _saveMeta(s));
@@ -347,7 +420,7 @@ class Recorder extends ChangeNotifier {
             _interrupt(s);
           }
         }, onError: (Object _) => _interrupt(s));
-        await _show('start');
+        if (_ios) await _show('start');
         _notify();
       } catch (_) {
         await _end();
@@ -373,6 +446,7 @@ class Recorder extends ChangeNotifier {
 
   void _receive(_Session s, Uint8List data) {
     if (_current != s || _failed || paused) return;
+    _measure(data);
     final before = seconds;
     _bytes += data.length;
     var offset = 0;
@@ -381,6 +455,9 @@ class Recorder extends ChangeNotifier {
       _buffer.add(Uint8List.sublistView(data, offset, end));
       offset = end;
       if (_buffer.length == 32000) _flush(s);
+    }
+    if (_android && !_stopping && before ~/ 120 != seconds ~/ 120) {
+      unawaited(_show('heartbeat'));
     }
     if (before != seconds) _notify();
   }
@@ -460,6 +537,9 @@ class Recorder extends ChangeNotifier {
     final s = _current;
     if (s == null) return;
     _stopping = true;
+    live.interrupt();
+    // 锁屏点结束时，在释放音频会话之前向系统申请完成尾片写入的时间。
+    if (_ios) await _show('finalizing');
     // 麦克风异常不代表磁盘写入失败。无论原生停止是否成功，都要保存已收到的 PCM。
     var inputError = false;
     try {
@@ -498,6 +578,7 @@ class Recorder extends ChangeNotifier {
       }
     });
     await _show('stop');
+    _lockControls = null;
     _current = null;
     paused = false;
     status = _failed
@@ -511,6 +592,7 @@ class Recorder extends ChangeNotifier {
   }
 
   void _invalidateUploads() {
+    live.reset();
     _epoch++;
     _cancelUpload?.complete();
     _cancelUpload = null;
@@ -526,6 +608,24 @@ class Recorder extends ChangeNotifier {
       await _save('binding', utf8.encode(_generation));
       _notify();
     });
+  }
+
+  // 只读取当前绑定、当前会议已确认上传的音频。预览超时不阻塞下一次上传。
+  Future<void> preview(String owner, RecorderPost post) async {
+    final s = _current;
+    if (s == null || _disposed || _stopping || s.closed || _target != owner) {
+      return;
+    }
+    if (s.owner != owner || s.generation != _generation) {
+      live.interrupt('仅在本机录音 · 请先确认转交');
+      return;
+    }
+    if (s.uploadFailed) {
+      live.interrupt('电脑未接收音频 · 录音保存在手机');
+      return;
+    }
+    if (s.next == 0) return;
+    await live.poll(s.remoteId, (body) => post('/live-transcript', body));
   }
 
   Future<void> sync(String owner, RecorderPost post, {bool confirm = false}) {
@@ -556,10 +656,14 @@ class Recorder extends ChangeNotifier {
       try {
         Object? firstError;
         StackTrace? firstStack;
-        for (final s in _sessions.toList()) {
+        final current = _current;
+        final queue = _sessions.toList();
+        if (current != null && queue.remove(current)) queue.insert(0, current);
+        for (final s in queue) {
           if (epoch != _epoch || !_sessions.contains(s)) return;
           try {
             await _sendSession(s, owner, post, epoch, consent.contains(s));
+            if (epoch == _epoch) s.uploadFailed = false;
           } on SocketException {
             rethrow;
           } on TimeoutException {
@@ -567,6 +671,7 @@ class Recorder extends ChangeNotifier {
           } on HttpException {
             rethrow;
           } catch (e, stack) {
+            if (epoch == _epoch) s.uploadFailed = true;
             // 单场密文损坏或桌面拒绝该场时，仍尝试发送其他会议。
             firstError ??= e;
             firstStack ??= stack;
@@ -633,11 +738,23 @@ class Recorder extends ChangeNotifier {
     // 只发送本轮已持久化的快照，下一次调用继续追赶新增分片。
     final limit = s.count;
     while (s.next < limit && epoch == _epoch) {
+      // 历史补传让出队列，防止上一场长会积压时本次会议一直收不到字幕。
+      if (_current != null &&
+          _current != s &&
+          _current!.next < _current!.count) {
+        return;
+      }
       final seq = s.next;
       final pcm = await _read('${s.id}/$seq');
       if (epoch != _epoch) return;
       await post('/chunk', {
-        'id': s.id,
+        'id': s.remoteId,
+        if (s.linked) 'capture': s.id,
+        if (seq == 0 && s.linked) 'meetingRevision': s.meeting!['revision'],
+        if (seq == 0 && !s.linked && s.meeting != null) ...{
+          'title': s.meeting!['title'],
+          if (s.meeting!['context'] != null) 'context': s.meeting!['context'],
+        },
         'seq': seq,
         if (seq == 0 && s.startedAt != null) 'startedAt': s.startedAt,
         'wav': base64Encode(_wav(pcm)),
@@ -651,7 +768,8 @@ class Recorder extends ChangeNotifier {
     if (epoch != _epoch) return;
     if (!s.closed || s.count == 0 || s.next != s.count) return;
     await post('/finish', {
-      'id': s.id,
+      'id': s.remoteId,
+      if (s.linked) 'capture': s.id,
       'count': s.count,
       'marks': s.marks.toList(),
     });
@@ -689,8 +807,10 @@ class Recorder extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    live.dispose();
+    _levels.dispose();
     _invalidateUploads();
-    if (Platform.isAndroid || Platform.isIOS) {
+    if (_android || _ios) {
       _channel.setMethodCallHandler(null);
     }
     unawaited(stop().whenComplete(() => _mic?.dispose()));

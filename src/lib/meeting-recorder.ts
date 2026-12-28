@@ -51,6 +51,8 @@ export function meetingAudioConstraints(deviceId?: string): MediaStreamConstrain
 export class MeetingRecorder {
   private stream?: MediaStream;
   private context?: AudioContext;
+  private worklet?: AudioWorkletNode;
+  private muteGain?: GainNode;
   private processor?: ScriptProcessorNode;
   private source?: MediaStreamAudioSourceNode;
   private chunks: Float32Array[] = [];
@@ -107,21 +109,59 @@ export class MeetingRecorder {
       await this.context.resume();
       if (this.stopped) return;
       this.source = this.context.createMediaStreamSource(this.stream);
-      this.processor = this.context.createScriptProcessor(this.chunkSeconds < 1 ? 1024 : 4096, 1, 1);
-      this.processor.onaudioprocess = (event) => {
-        if (this.stopped) return;
-        const data = event.inputBuffer.getChannelData(0).slice();
-        this.chunks.push(data);
-        this.samples += data.length;
-        const size = Math.round(this.context!.sampleRate * this.chunkSeconds);
-        while (!this.stopped && this.samples >= size) this.flush(size);
-      };
-      this.source.connect(this.processor);
-      this.processor.connect(this.context.destination);
+      const batchSamples = this.chunkSeconds < 1 ? 1024 : 4096;
+      let attachedWorklet = false;
+      if (
+        typeof AudioWorkletNode !== "undefined" &&
+        typeof this.context.audioWorklet?.addModule === "function"
+      ) {
+        try {
+          await this.context.audioWorklet.addModule("/meeting-recorder-worklet.js");
+          if (this.stopped) return;
+          const worklet = new AudioWorkletNode(
+            this.context,
+            "meeting-recorder-processor",
+            {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              channelCount: 1,
+              processorOptions: { batchSamples },
+            },
+          );
+          worklet.port.onmessage = (event: MessageEvent<Float32Array>) => {
+            if (event.data instanceof Float32Array) this.pushSamples(event.data);
+          };
+          const mute = this.context.createGain();
+          mute.gain.value = 0;
+          this.source.connect(worklet);
+          worklet.connect(mute);
+          mute.connect(this.context.destination);
+          this.worklet = worklet;
+          this.muteGain = mute;
+          attachedWorklet = true;
+        } catch {
+          // 兼容不支持或无法加载 AudioWorklet 的环境，自动回退到 ScriptProcessorNode。
+        }
+      }
+      if (!attachedWorklet) {
+        this.processor = this.context.createScriptProcessor(batchSamples, 1, 1);
+        this.processor.onaudioprocess = (event) => {
+          this.pushSamples(event.inputBuffer.getChannelData(0).slice());
+        };
+        this.source.connect(this.processor);
+        this.processor.connect(this.context.destination);
+      }
     } catch (error) {
       await this.stop();
       throw error;
     }
+  }
+  private pushSamples(data: Float32Array) {
+    if (this.stopped || !this.context || !data.length) return;
+    this.chunks.push(data);
+    this.samples += data.length;
+    const size = Math.round(this.context.sampleRate * this.chunkSeconds);
+    while (!this.stopped && this.samples >= size) this.flush(size);
   }
   // 只排队已落盘的分片 ID，模型或声纹处理变慢时仍能继续保存音频。
   private enqueueRecognition(id: string) {
@@ -150,6 +190,13 @@ export class MeetingRecorder {
   private flush(limit = this.samples) {
     if (!this.samples || !this.context) return;
     const count = Math.min(limit, this.samples);
+    if (Math.floor((count * 16000) / this.context.sampleRate) === 0) {
+      if (count >= this.samples) {
+        this.chunks = [];
+        this.samples = 0;
+      }
+      return;
+    }
     const combined = new Float32Array(this.samples);
     let offset = 0;
     this.chunks.forEach((c) => {
@@ -186,7 +233,14 @@ export class MeetingRecorder {
   async stop() {
     if (!this.stopped) {
       this.stopped = true;
+      try {
+        this.worklet?.port.postMessage("stop");
+      } catch {
+        /* 端口已关闭时忽略 */
+      }
       this.flush();
+      this.worklet?.disconnect();
+      this.muteGain?.disconnect();
       this.processor?.disconnect();
       this.source?.disconnect();
       this.stream?.getTracks().forEach((t) => {

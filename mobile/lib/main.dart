@@ -1,38 +1,35 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:audioplayers/audioplayers.dart';
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FontFeature, ImageFilter;
+import 'perch_ui.dart';
+import 'landscape.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:flutter_timezone/flutter_timezone.dart';
 import 'desktop.dart';
+import 'task_notes.dart';
+import 'task_plan.dart';
 import 'updates.dart';
 import 'recorder.dart';
+import 'live_transcript.dart';
+import 'meeting_setup.dart';
 part 'editor.dart';
+part 'work_items.dart';
+part 'profile.dart';
+part 'recording_ui.dart';
+part 'task_fields.dart';
 part 'playback.dart';
 
 void main() => runApp(const Perch());
 const kinds = ['today', 'meeting', 'bug', 'task', 'requirement'];
-const names = ['今天', '会议助手', 'BUG 修复', '我的任务', '需求池'];
-const labels = ['今日', '会议', 'BUG', '任务', '需求'];
-const icons = [
-  CupertinoIcons.house_fill,
-  CupertinoIcons.mic_fill,
-  CupertinoIcons.exclamationmark_circle_fill,
-  CupertinoIcons.checkmark_square_fill,
-  CupertinoIcons.lightbulb_fill,
-];
-const tones = [
-  CupertinoColors.systemBlue,
-  CupertinoColors.systemTeal,
-  CupertinoColors.systemRed,
-  CupertinoColors.systemBlue,
-  CupertinoColors.systemPurple,
-];
+const names = ['首页', '会议助手', 'BUG 修复', '我的任务', '需求池', '我的'];
+const labels = ['首页', '会议', 'BUG', '任务', '需求', '我的'];
 const status = {
-  'todo': '待办',
-  'doing': '进行中',
+  'todo': '待做',
+  'doing': '正在做',
   'done': '已完成',
-  'suspended': '已暂停',
+  'suspended': '已挂起',
   'active': '待解决',
   'resolved': '已解决',
   'closed': '已关闭',
@@ -91,8 +88,10 @@ class _PerchState extends State<Perch> {
     title: '栖点',
     theme: CupertinoThemeData(
       brightness: mode,
-      primaryColor: CupertinoColors.activeBlue,
-      scaffoldBackgroundColor: CupertinoColors.systemGroupedBackground,
+      primaryColor: PerchInk.accent,
+      primaryContrastingColor: PerchInk.surface,
+      barBackgroundColor: PerchInk.surface,
+      scaffoldBackgroundColor: PerchInk.canvas,
     ),
     home: Workbench(mode: mode, change: setMode),
   );
@@ -118,32 +117,6 @@ Future<bool> confirm(BuildContext context, String title, String detail) async =>
       ),
     ) ??
     false;
-Widget glass(BuildContext context, Widget child) => DecoratedBox(
-  decoration: BoxDecoration(
-    borderRadius: BorderRadius.circular(40),
-    boxShadow: const [
-      BoxShadow(color: Color(0x15000022), blurRadius: 15, offset: Offset(0, 4)),
-    ],
-  ),
-  child: ClipRRect(
-    borderRadius: BorderRadius.circular(40),
-    child: BackdropFilter(
-      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-      child: Container(
-        decoration: BoxDecoration(
-          color: CupertinoDynamicColor.resolve(
-            CupertinoColors.secondarySystemGroupedBackground,
-            context,
-          ).withValues(alpha: MediaQuery.highContrastOf(context) ? 1 : .87),
-          borderRadius: BorderRadius.circular(40),
-          border: Border.all(color: const Color(0x55ffffff)),
-        ),
-        padding: const EdgeInsets.all(5),
-        child: child,
-      ),
-    ),
-  ),
-);
 
 class Workbench extends StatefulWidget {
   const Workbench({
@@ -182,7 +155,23 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   }
 
   final data = <int, List<RowData>>{};
+  static const profile = 5;
+  static const navigation = [0, 3, 4, profile];
   int tab = 0;
+  String taskFilter = 'all';
+
+  void selectPage(int page) {
+    if (tab == page) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      detailRequest++;
+      tab = page;
+      syncNotice = query = notice = '';
+      taskFilter = 'all';
+    });
+    unawaited(poll(refresh: true));
+  }
+
   String query = '', notice = '';
   bool running = false, polling = false, expanded = false;
   Timer? timer;
@@ -214,6 +203,10 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     } finally {
       if (!confirm) sending = false;
       if (mounted) {
+        // 其他会议的历史分片即使补传失败，也不能中断当前会议的字幕。
+        if (pc.connected && pc.owner == owner && rec.active) {
+          unawaited(rec.preview(owner, pc.post));
+        }
         if (confirm) setState(() => transferring = false);
         if (!pc.connected) setState(data.clear);
       }
@@ -236,8 +229,20 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     rec = widget.recorder ?? Recorder();
     unawaited(updates.check(automatic: true));
     unawaited(init());
-    timer = Timer.periodic(const Duration(seconds: 6), (_) => poll());
+    timer = Timer.periodic(const Duration(seconds: 1), (tick) {
+      if (tick.tick % 6 == 0) unawaited(poll());
+      if (!rec.active) return;
+      final owner = pc.owner;
+      if (owner != null && pc.connected) {
+        unawaited(sendAudio(owner));
+      } else if (wasOnline) {
+        rec.live.interrupt();
+      }
+      wasOnline = pc.connected;
+    });
   }
+
+  bool wasOnline = false;
 
   Future<void> init() async {
     try {
@@ -271,7 +276,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       if (!mounted || !pc.connected) return;
       final owner = pc.owner!;
       unawaited(sendAudio(owner));
-      if (background) return;
+      if (background || tab == profile) return;
       final page = tab;
       final failed = <String>[];
       for (final k in page == 0 ? [3, 2, 4, 1] : [page]) {
@@ -361,31 +366,6 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
               onPressed: () => Navigator.pop(ctx, 'forget'),
               child: const Text('解除绑定'),
             ),
-          CupertinoActionSheetAction(
-            onPressed: () => Navigator.pop(ctx, 'updates'),
-            child: ListenableBuilder(
-              listenable: updates,
-              builder: (_, child) => Text(
-                updates.version.isEmpty
-                    ? '版本与更新'
-                    : '版本与更新 · ${updates.version}',
-              ),
-            ),
-          ),
-          for (final b in [Brightness.light, Brightness.dark, null])
-            CupertinoActionSheetAction(
-              onPressed: () {
-                widget.change(b);
-                Navigator.pop(ctx);
-              },
-              child: Text(
-                '${b == widget.mode ? "✓ " : ""}${b == null
-                    ? "跟随系统"
-                    : b == Brightness.dark
-                    ? "深色"
-                    : "浅色"}',
-              ),
-            ),
         ],
         cancelButton: CupertinoActionSheetAction(
           onPressed: () => Navigator.pop(ctx),
@@ -394,9 +374,13 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       ),
     );
     if (!mounted || result == null) return;
-    if (result == 'updates') {
-      await openUpdates();
-    } else if (result == 'scan') {
+    await deviceAction(result);
+  }
+
+  Future<void> deviceAction(String result) async {
+    if (running) return;
+    detailRequest++;
+    if (result == 'scan') {
       final raw = await Navigator.push<String>(
         context,
         CupertinoPageRoute(builder: (_) => const Scan()),
@@ -424,107 +408,57 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> record() async {
+  Future<void> record([RowData? meeting]) async {
     detailRequest++;
-    if (!rec.active) await act(() => rec.start(pc.owner));
+    if (!rec.active) {
+      final owner = pc.owner;
+      meeting ??= await Navigator.push<RowData>(
+        context,
+        CupertinoPageRoute(builder: (_) => MeetingSetup(pc: pc)),
+      );
+      if (!mounted || owner != pc.owner) return;
+      if (meeting == null) {
+        unawaited(poll(refresh: true));
+        return;
+      }
+      await act(() => rec.start(owner, meeting: meeting));
+    }
     if (!mounted || !rec.active) return;
-    await Navigator.push(
+    await Navigator.push<void>(
       context,
       CupertinoPageRoute(
-        builder: (ctx) => CupertinoPageScaffold(
-          navigationBar: const CupertinoNavigationBar(middle: Text('会议录音')),
-          child: SafeArea(
-            child: AnimatedBuilder(
-              animation: rec,
-              builder: (_, _) => ListView(
-                padding: const EdgeInsets.all(24),
-                children: [
-                  const SizedBox(height: 60),
-                  Icon(
-                    CupertinoIcons.waveform,
-                    size: 78,
-                    color: rec.paused
-                        ? CupertinoColors.systemGrey
-                        : CupertinoColors.systemRed,
-                  ),
-                  Text(
-                    clock(rec.seconds),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 46,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  Text(rec.status, textAlign: TextAlign.center),
-                  const SizedBox(height: 35),
-                  if (!rec.active)
-                    CupertinoButton.filled(
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text('返回'),
-                    )
-                  else
-                    glass(
-                      ctx,
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceAround,
-                        children: [
-                          pause(),
-                          CupertinoButton(
-                            padding: EdgeInsets.zero,
-                            onPressed: rec.paused ? null : () => act(rec.mark),
-                            child: const Text('重点'),
-                          ),
-                          CupertinoButton(
-                            padding: EdgeInsets.zero,
-                            onPressed: () async {
-                              if (await confirm(
-                                ctx,
-                                '结束录音？',
-                                '保存到手机，电脑连接后自动同步。',
-                              )) {
-                                await act(rec.stop);
-                                if (ctx.mounted && !rec.active) {
-                                  Navigator.pop(ctx);
-                                }
-                              }
-                            },
-                            child: const Text(
-                              '结束',
-                              style: TextStyle(
-                                color: CupertinoColors.systemRed,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  if (rec.active && !pc.connected)
-                    const Padding(
-                      padding: EdgeInsets.all(18),
-                      child: Text(
-                        '离线录音 · 恢复连接后自动补传',
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
+        builder: (ctx) => _RecordingPage(
+          rec: rec,
+          desktop: pc,
+          toggle: _toggleRecording,
+          mark: () => act(rec.mark),
+          finish: () async {
+            if (await confirm(ctx, '结束会议？', '录音保存在手机，同步后可在会议详情查看最终转录。')) {
+              await act(rec.stop);
+            }
+          },
         ),
       ),
     );
   }
 
-  Widget pause() => CupertinoButton(
-    padding: EdgeInsets.zero,
-    onPressed: () => act(rec.paused ? rec.resume : rec.pause),
-    child: Icon(
-      rec.paused ? CupertinoIcons.play_fill : CupertinoIcons.pause_fill,
-    ),
+  void _toggleRecording() => act(rec.paused ? rec.resume : rec.pause);
+
+  Widget _recordBar() => _RecordingBar(
+    rec: rec,
+    connected: pc.connected,
+    open: running ? null : record,
+    toggle: _toggleRecording,
   );
+
   bool editing = false;
   int detailRequest = 0;
   Future<void> edit(int k, [RowData? item]) async {
+    if (k == 1 &&
+        (item == null || (rec.active && item['id'] == rec.meetingId))) {
+      if (!editing && !running) await record();
+      return;
+    }
     if (!pc.connected || editing || running) return;
     final request = ++detailRequest;
     final owner = pc.owner;
@@ -551,13 +485,27 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       }
     }
     editing = true;
+    bool startMeeting = false;
     final changed = await Navigator.push<bool>(
       context,
       CupertinoPageRoute(
-        builder: (_) => Editor(pc: pc, k: k, item: item, recording: rec.active),
+        builder: (_) => Editor(
+          pc: pc,
+          k: k,
+          item: item,
+          recording: rec.active,
+          onStartMeeting: k == 1 && !rec.active
+              ? () => startMeeting = true
+              : null,
+        ),
       ),
     );
     editing = false;
+    if (!mounted) return;
+    if (startMeeting && owner == pc.owner && item != null) {
+      await record(item);
+      return;
+    }
     if (changed == true || !pc.connected) await poll(refresh: true);
   }
 
@@ -565,385 +513,725 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       row['convertedAt'] != null ||
       (row['taskId'] as String?)?.isNotEmpty == true;
 
-  Widget tile(int k, RowData row) {
-    final info = k == 1
-        ? clock((row['durationMs'] ?? 0) ~/ 1000)
-        : k == 4
-        ? (converted(row) ? '已转任务' : '待评估')
-        : status[row['status']] ?? '';
-    return CupertinoListTile(
-      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
-      leadingSize: 35,
-      leading: Container(
-        decoration: BoxDecoration(
-          color: tones[k],
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Center(
-          child: Icon(icons[k], color: CupertinoColors.white, size: 22),
-        ),
-      ),
-      title: Text(row['title'] ?? '未命名'),
-      subtitle: Text(row['source'] == 'zentao' ? '禅道' : names[k]),
-      additionalInfo: Text(info),
-      trailing: const CupertinoListTileChevron(),
-      onTap: () => edit(k, row),
-    );
-  }
-
-  Widget group(List<Widget> rows) => CupertinoListSection.insetGrouped(
-    margin: const EdgeInsets.symmetric(vertical: 8),
-    children: rows,
+  Widget tile(int k, RowData row) => _WorkItem(
+    kind: k,
+    row: row,
+    onTap: () => edit(k, row),
+    converted: k == 4 && converted(row),
   );
-  Widget heading(String text) => Padding(
-    padding: const EdgeInsets.only(top: 17, left: 4),
-    child: Text(
-      text,
-      style: const TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
+
+  Widget group(List<Widget> rows) => PerchPanel(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (i, child) in rows.indexed) ...[
+          if (i > 0)
+            Container(
+              height: .6,
+              margin: const EdgeInsets.only(left: 62, right: 14),
+              color: PerchInk.rule.resolveFrom(context),
+            ),
+          child,
+        ],
+      ],
     ),
   );
-  @override
-  Widget build(BuildContext context) => CupertinoPageScaffold(
-    child: SafeArea(
-      child: AnimatedBuilder(
-        animation: rec,
-        builder: (context, _) {
-          final now = DateTime.now();
-          final todo = [
-            for (final k in [3, 2, 4])
-              for (final row in data[k] ?? <RowData>[])
-                if (!['done', 'resolved', 'closed'].contains(row['status']) &&
-                    (k != 4 || !converted(row)))
-                  (k, row),
-          ];
-          final rows = (data[tab] ?? [])
-              .where(
-                (r) => ['title', 'notes', 'steps', 'description'].any(
-                  (key) => (r[key] ?? '').toString().toLowerCase().contains(
-                    query.toLowerCase(),
+
+  Widget heading(String text, {int? count, Widget? action}) => Padding(
+    padding: const EdgeInsets.fromLTRB(2, 16, 0, 6),
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 36),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    text,
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                      color: PerchInk.ink.resolveFrom(context),
+                    ),
                   ),
                 ),
-              )
-              .toList();
-          final show = tab <= 1 || rec.active;
-          return Stack(
-            children: [
-              Positioned.fill(
-                child: CustomScrollView(
-                  key: ValueKey(tab),
-                  slivers: [
-                    CupertinoSliverRefreshControl(
-                      onRefresh: () => poll(refresh: true),
+                if (count != null) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    '$count',
+                    style: TextStyle(
+                      color: PerchInk.muted.resolveFrom(context),
+                      fontSize: 17,
+                      fontWeight: FontWeight.w500,
                     ),
-                    SliverPadding(
-                      padding: EdgeInsets.fromLTRB(
-                        18,
-                        16,
-                        18,
-                        show ? 172 : 100,
-                      ),
-                      sliver: SliverList.list(
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    if (tab == 0)
-                                      Text(
-                                        '${now.month}月${now.day}日 星期${"一二三四五六日"[now.weekday - 1]}',
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          color: CupertinoColors.secondaryLabel,
-                                        ),
-                                      ),
-                                    Text(
-                                      names[tab],
-                                      style: const TextStyle(
-                                        fontSize: 32,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              glass(
-                                context,
-                                CupertinoButton(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                  ),
-                                  onPressed: device,
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        CupertinoIcons.desktopcomputer,
-                                        color: pc.connected
-                                            ? CupertinoColors.systemGreen
-                                            : CupertinoColors.systemGrey,
-                                      ),
-                                      Text(
-                                        pc.connected
-                                            ? ' 已连接'
-                                            : pc.owner == null
-                                            ? ' 扫码'
-                                            : ' 离线',
-                                        style: const TextStyle(fontSize: 14),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              if (tab > 0 && pc.connected)
-                                CupertinoButton(
-                                  padding: EdgeInsets.zero,
-                                  onPressed: () => edit(tab),
-                                  child: const Icon(
-                                    CupertinoIcons.add_circled_solid,
-                                  ),
-                                ),
-                            ],
-                          ),
-                          if (tab == 0 && !rec.active)
-                            ListenableBuilder(
-                              listenable: updates,
-                              builder: (_, child) => !updates.showNotice
-                                  ? const SizedBox.shrink()
-                                  : Row(
-                                      children: [
-                                        Expanded(
-                                          child: CupertinoButton(
-                                            alignment: Alignment.centerLeft,
-                                            padding: EdgeInsets.zero,
-                                            onPressed: openUpdates,
-                                            child: Text(
-                                              '发现新版 ${updates.release!.version} · 查看更新',
-                                            ),
-                                          ),
-                                        ),
-                                        CupertinoButton(
-                                          padding: EdgeInsets.zero,
-                                          onPressed: updates.dismiss,
-                                          child: const Text('稍后'),
-                                        ),
-                                      ],
-                                    ),
-                            ),
-                          if (running) const CupertinoActivityIndicator(),
-                          if (notice.isNotEmpty) Text(notice),
-                          if (pc.revoked)
-                            const Text('电脑已撤销授权，请解除绑定后重新扫码。')
-                          else if (syncNotice.isNotEmpty)
-                            Text(syncNotice),
-                          if (uploadNotice.isNotEmpty && rec.pending > 0)
-                            Text(uploadNotice),
-                          if (rec.pending > 0)
-                            CupertinoButton(
-                              onPressed:
-                                  transferring ||
-                                      !pc.connected ||
-                                      !rec.needsConsent
-                                  ? null
-                                  : () async {
-                                      final owner = pc.owner;
-                                      if (owner != null &&
-                                          await confirm(
-                                            context,
-                                            '转交录音？',
-                                            '将所有未同步录音上传至以下电脑？\n\n${pc.deviceLabel}',
-                                          )) {
-                                        if (mounted) {
-                                          await sendAudio(owner, confirm: true);
-                                        }
-                                      }
-                                    },
-                              child: Text(
-                                '待同步 ${rec.pending} 场 · ${rec.needsConsent ? "确认转交" : rec.status}',
-                              ),
-                            ),
-                          if (!pc.connected) ...[
-                            const SizedBox(height: 90),
-                            const Icon(
-                              CupertinoIcons.desktopcomputer,
-                              size: 62,
-                              color: CupertinoColors.systemGrey,
-                            ),
-                            const SizedBox(height: 16),
-                            const Text(
-                              '连接电脑后查看工作数据',
-                              textAlign: TextAlign.center,
-                            ),
-                            CupertinoButton(
-                              onPressed: device,
-                              child: Text(pc.owner == null ? '扫码绑定电脑' : '检查连接'),
-                            ),
-                            const Text(
-                              '离线时仍可录音',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: CupertinoColors.secondaryLabel,
-                              ),
-                            ),
-                          ] else if (tab == 0) ...[
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                heading('待处理  ${todo.length}'),
-                                if (todo.length > 3)
-                                  CupertinoButton(
-                                    onPressed: () =>
-                                        setState(() => expanded = !expanded),
-                                    child: Text(expanded ? '收起' : '显示全部'),
-                                  ),
-                              ],
-                            ),
-                            if (todo.isNotEmpty)
-                              group([
-                                for (final (k, r) in todo.take(
-                                  expanded ? todo.length : 3,
-                                ))
-                                  tile(k, r),
-                              ])
-                            else
-                              const Text('暂无待处理事项'),
-                            heading('最近会议'),
-                            if (data[1]?.isNotEmpty == true)
-                              group([
-                                for (final r in data[1]!.take(2)) tile(1, r),
-                              ])
-                            else
-                              const Text('暂无会议'),
-                          ] else ...[
-                            const SizedBox(height: 16),
-                            CupertinoSearchTextField(
-                              placeholder: '搜索${labels[tab]}',
-                              onChanged: (v) => setState(() => query = v),
-                            ),
-                            if (rows.isNotEmpty)
-                              group([for (final r in rows) tile(tab, r)])
-                            else
-                              heading('暂无记录'),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          ?action,
+        ],
+      ),
+    ),
+  );
+
+  Widget profileView() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      const SizedBox(height: 12),
+      group([
+        _DeviceInfo(pc),
+        CupertinoListTile(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
+          leadingSize: 32,
+          leading: ColorGlyph(
+            pc.owner == null
+                ? CupertinoIcons.qrcode_viewfinder
+                : CupertinoIcons.refresh,
+            PerchInk.blue,
+          ),
+          title: Text(
+            pc.owner == null ? '扫码绑定电脑' : '重新连接',
+            style: TextStyle(
+              fontSize: 16,
+              color: PerchInk.ink.resolveFrom(context),
+            ),
+          ),
+          trailing: const CupertinoListTileChevron(),
+          onTap: running
+              ? null
+              : () => deviceAction(pc.owner == null ? 'scan' : 'retry'),
+        ),
+        if (pc.owner != null && !rec.active)
+          CupertinoListTile(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
+            leadingSize: 32,
+            leading: const ColorGlyph(CupertinoIcons.link, PerchInk.coral),
+            title: Text(
+              '解除绑定',
+              style: TextStyle(
+                color: PerchInk.coral.resolveFrom(context),
+                fontSize: 16,
               ),
-              Positioned(
-                bottom: 8,
-                left: 12,
-                right: 12,
-                child: Column(
-                  children: [
-                    if (show)
-                      glass(
-                        context,
-                        Row(
-                          children: [
-                            Expanded(
-                              child: CupertinoButton(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                ),
-                                onPressed: running ? null : record,
-                                child: Row(
-                                  children: [
-                                    const Icon(
-                                      CupertinoIcons.smallcircle_fill_circle,
-                                      color: CupertinoColors.systemRed,
-                                      size: 29,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        rec.active
-                                            ? '${rec.paused ? "已暂停" : "录音中"}  ${clock(rec.seconds)}'
-                                            : pc.connected
-                                            ? '开始会议录音'
-                                            : '开始离线录音',
-                                        style: const TextStyle(
-                                          color: CupertinoColors.label,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                    const Icon(
-                                      CupertinoIcons.waveform,
-                                      color: CupertinoColors.systemRed,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            if (rec.active) pause(),
-                          ],
-                        ),
-                      ),
-                    const SizedBox(height: 8),
-                    glass(
-                      context,
-                      Row(
-                        children: [
-                          for (var i = 0; i < 5; i++)
-                            Expanded(
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 180),
-                                decoration: BoxDecoration(
-                                  color: i == tab
-                                      ? CupertinoDynamicColor.resolve(
-                                          CupertinoColors.systemGrey5,
-                                          context,
-                                        )
-                                      : null,
-                                  borderRadius: BorderRadius.circular(30),
-                                ),
-                                child: CupertinoButton(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 5,
-                                  ),
-                                  onPressed: () {
-                                    if (tab == i) return;
-                                    setState(() {
-                                      detailRequest++;
-                                      tab = i;
-                                      syncNotice = '';
-                                      query = '';
-                                    });
-                                    unawaited(poll(refresh: true));
-                                  },
-                                  child: Column(
-                                    children: [
-                                      Icon(
-                                        icons[i],
-                                        color: i == tab
-                                            ? CupertinoColors.activeBlue
-                                            : CupertinoColors.label,
-                                      ),
-                                      Text(
-                                        labels[i],
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: i == tab
-                                              ? CupertinoColors.activeBlue
-                                              : CupertinoColors.label,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
+            ),
+            onTap: running ? null : () => deviceAction('forget'),
+          ),
+      ]),
+      heading('系统主题'),
+      _Appearance(widget.mode, widget.change),
+      heading('关于栖点'),
+      ListenableBuilder(
+        listenable: updates,
+        builder: (_, _) => group([
+          CupertinoListTile(
+            padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 16),
+            leadingSize: 32,
+            leading: const ColorGlyph(
+              CupertinoIcons.arrow_down_circle_fill,
+              PerchInk.violet,
+            ),
+            title: Text(
+              '版本与更新',
+              style: TextStyle(
+                color: PerchInk.ink.resolveFrom(context),
+                fontSize: 16,
+              ),
+            ),
+            subtitle: Text(
+              updates.version.isEmpty
+                  ? '查看版本信息'
+                  : '当前版本 ${updates.version} · 构建 ${updates.build}',
+              maxLines: 2,
+              style: TextStyle(
+                color: PerchInk.muted.resolveFrom(context),
+                fontSize: 12,
+              ),
+            ),
+            additionalInfo: Text(
+              updates.release != null
+                  ? '有更新'
+                  : updates.busy
+                  ? '检查中'
+                  : '检查更新',
+              style: TextStyle(
+                color:
+                    (updates.release != null ? PerchInk.coral : PerchInk.accent)
+                        .resolveFrom(context),
+                fontSize: 14,
+              ),
+            ),
+            trailing: const CupertinoListTileChevron(),
+            onTap: openUpdates,
+          ),
+        ]),
+      ),
+    ],
+  );
+
+  Widget _header(DateTime now) => Padding(
+    padding: const EdgeInsets.only(top: 6, bottom: 6),
+    child: Row(
+      children: [
+        if (tab == 1 || tab == 2)
+          CupertinoButton(
+            padding: EdgeInsets.zero,
+            onPressed: () => selectPage(0),
+            alignment: Alignment.centerLeft,
+            child: const Icon(CupertinoIcons.back, semanticLabel: '返回首页'),
+          ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (tab == 0)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    '${now.month}月${now.day}日  星期${"一二三四五六日"[now.weekday - 1]}',
+                    style: TextStyle(
+                      color: PerchInk.accent.resolveFrom(context),
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
                     ),
-                  ],
+                  ),
+                ),
+              Text(
+                names[tab],
+                style: TextStyle(
+                  fontSize: 32,
+                  fontWeight: FontWeight.bold,
+                  color: PerchInk.ink.resolveFrom(context),
+                  height: 1.2,
                 ),
               ),
             ],
-          );
-        },
+          ),
+        ),
+        if (tab != profile)
+          PressFeedback(
+            child: CupertinoButton(
+              onPressed: device,
+              padding: EdgeInsets.zero,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  vertical: 6,
+                  horizontal: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: PerchInk.surface
+                      .resolveFrom(context)
+                      .withValues(alpha: PerchInk.solid(context) ? 1 : .90),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      pc.owner == null
+                          ? CupertinoIcons.qrcode_viewfinder
+                          : CupertinoIcons.desktopcomputer,
+                      size: 15,
+                      color: (pc.connected ? PerchInk.teal : PerchInk.accent)
+                          .resolveFrom(context),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      pc.connected
+                          ? '已连接'
+                          : pc.owner == null
+                          ? '扫码'
+                          : '离线',
+                      style: TextStyle(
+                        color: (pc.connected ? PerchInk.teal : PerchInk.accent)
+                            .resolveFrom(context),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        if (tab > 0 &&
+            tab != profile &&
+            pc.connected &&
+            !(tab == 1 && rec.active))
+          PressFeedback(
+            child: CupertinoButton(
+              padding: EdgeInsets.zero,
+              alignment: Alignment.centerRight,
+              onPressed: () => edit(tab),
+              child: Icon(
+                CupertinoIcons.add_circled_solid,
+                size: 32,
+                semanticLabel: '新建${labels[tab]}',
+                color: PerchInk.module(tab),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+
+  Widget _offline() => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 34, 4, 16),
+    child: Column(
+      children: [
+        const DeviceArt(connected: false, width: 168),
+        const SizedBox(height: 21),
+        Text(
+          '连接电脑后查看工作数据',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: PerchInk.ink.resolveFrom(context),
+            fontSize: 19,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '离线时仍可录音',
+          style: TextStyle(
+            color: PerchInk.muted.resolveFrom(context),
+            fontSize: 15,
+          ),
+        ),
+        const SizedBox(height: 22),
+        PressFeedback(
+          child: CupertinoButton.filled(
+            borderRadius: BorderRadius.circular(24),
+            padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 24),
+            onPressed: running
+                ? null
+                : pc.owner == null
+                ? () => deviceAction('scan')
+                : device,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  pc.owner == null
+                      ? CupertinoIcons.qrcode_viewfinder
+                      : CupertinoIcons.wifi,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  pc.owner == null ? '扫码绑定电脑' : '检查连接',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _action(
+    String title,
+    VoidCallback onTap,
+    IconData icon, {
+    bool flipped = false,
+  }) => CupertinoButton(
+    padding: const EdgeInsets.symmetric(horizontal: 2),
+    onPressed: onTap,
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          title,
+          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+        ),
+        const SizedBox(width: 3),
+        AnimatedRotation(
+          turns: flipped ? -.5 : 0,
+          duration: PerchMotion.duration(context),
+          curve: PerchMotion.settle,
+          child: Icon(icon, size: 14),
+        ),
+      ],
+    ),
+  );
+
+  List<Widget> _home() {
+    final todo = [
+      for (final k in [3, 2, 4])
+        for (final row in data[k] ?? <RowData>[])
+          if (!['done', 'resolved', 'closed'].contains(row['status']) &&
+              (k != 4 || !converted(row)))
+            (k, row),
+    ];
+    return [
+      heading(
+        '待处理',
+        count: todo.length,
+        action: todo.length <= 3
+            ? null
+            : _action(
+                expanded ? '收起' : '显示全部',
+                () => setState(() => expanded = !expanded),
+                CupertinoIcons.chevron_down,
+                flipped: expanded,
+              ),
+      ),
+      if (todo.isEmpty)
+        const _Empty(
+          CupertinoIcons.checkmark_circle,
+          '暂无待处理事项',
+          tone: PerchInk.teal,
+        )
+      else
+        AnimatedSize(
+          duration: PerchMotion.duration(context),
+          alignment: Alignment.topCenter,
+          curve: PerchMotion.settle,
+          child: group([
+            for (final (k, r) in todo.take(expanded ? todo.length : 3))
+              tile(k, r),
+          ]),
+        ),
+      heading(
+        '最近会议',
+        action: _action(
+          '全部会议',
+          () => selectPage(1),
+          CupertinoIcons.chevron_forward,
+        ),
+      ),
+      if (data[1]?.isNotEmpty == true)
+        group([for (final r in data[1]!.take(2)) tile(1, r)])
+      else
+        const _Empty(CupertinoIcons.mic, '暂无会议', tone: PerchInk.teal),
+    ];
+  }
+
+  Widget taskTabs() => Padding(
+    padding: const EdgeInsets.only(top: 14),
+    child: CupertinoSlidingSegmentedControl<String>(
+      groupValue: taskFilter,
+      backgroundColor: PerchInk.rule.resolveFrom(context),
+      thumbColor: PerchInk.surface.resolveFrom(context),
+      padding: const EdgeInsets.all(3),
+      children: {
+        for (final k in ['all', 'todo', 'doing', 'suspended', 'done'])
+          k: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              status[k] ?? '全部',
+              style: TextStyle(
+                fontSize: 14,
+                color: (k == taskFilter ? PerchInk.blue : PerchInk.muted)
+                    .resolveFrom(context),
+                fontWeight: k == taskFilter ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          ),
+      },
+      onValueChanged: (k) {
+        if (k != null) setState(() => taskFilter = k);
+      },
+    ),
+  );
+
+  List<Widget> _messages() => [
+    if (tab == 0 && !rec.active)
+      ListenableBuilder(
+        listenable: updates,
+        builder: (_, child) => !updates.showNotice
+            ? const SizedBox.shrink()
+            : Row(
+                children: [
+                  Expanded(
+                    child: CupertinoButton(
+                      alignment: Alignment.centerLeft,
+                      padding: EdgeInsets.zero,
+                      onPressed: openUpdates,
+                      child: Text('发现新版 ${updates.release!.version} · 查看更新'),
+                    ),
+                  ),
+                  CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    onPressed: updates.dismiss,
+                    child: const Text('稍后'),
+                  ),
+                ],
+              ),
+      ),
+    if (running) const CupertinoActivityIndicator(),
+    if (notice.isNotEmpty) _message(notice),
+    if (pc.revoked)
+      _message('电脑已撤销授权，请解除绑定后重新扫码。')
+    else if (syncNotice.isNotEmpty)
+      _message(syncNotice),
+    if (uploadNotice.isNotEmpty && rec.pending > 0) _message(uploadNotice),
+    if (rec.pending > 0)
+      CupertinoButton(
+        onPressed: transferring || !pc.connected || !rec.needsConsent
+            ? null
+            : () async {
+                final owner = pc.owner;
+                if (owner != null &&
+                    await confirm(
+                      context,
+                      '转交录音？',
+                      '将所有未同步录音上传至以下电脑？\n\n${pc.deviceLabel}',
+                    )) {
+                  if (mounted) {
+                    await sendAudio(owner, confirm: true);
+                  }
+                }
+              },
+        child: Text(
+          '待同步 ${rec.pending} 场 · ${rec.needsConsent ? "确认转交" : rec.status}',
+        ),
+      ),
+  ];
+  List<RowData> _filtered() {
+    final search = query.trim().toLowerCase();
+    return (data[tab] ?? <RowData>[])
+        .where(
+          (row) =>
+              (tab != 3 ||
+                  taskFilter == 'all' ||
+                  row['status'] == taskFilter) &&
+              (search.isEmpty ||
+                  ['title', 'notes', 'steps', 'description', 'summary'].any(
+                    (key) => (row[key] ?? '').toString().toLowerCase().contains(
+                      search,
+                    ),
+                  )),
+        )
+        .toList();
+  }
+
+  Widget _message(String message) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 8),
+    child: Row(
+      children: [
+        const ColorGlyph(
+          CupertinoIcons.exclamationmark_triangle_fill,
+          PerchInk.orange,
+          size: 28,
+        ),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Text(
+            message,
+            style: TextStyle(
+              color: PerchInk.ink.resolveFrom(context),
+              fontSize: 14,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _page(BuildContext context) {
+    final showBar = tab <= 1 || rec.active;
+    final listPage = pc.connected && tab > 0 && tab < profile;
+    final rows = listPage ? _filtered() : <RowData>[];
+    final bottom = showBar ? 106.0 : 28.0;
+    const gutter = 18.0;
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: Reveal(
+            key: ValueKey(tab),
+            child: CustomScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              slivers: [
+                CupertinoSliverRefreshControl(
+                  onRefresh: () => poll(refresh: true),
+                ),
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    gutter,
+                    10,
+                    gutter,
+                    listPage ? 0 : bottom,
+                  ),
+                  sliver: SliverList.list(
+                    children: [
+                      _header(DateTime.now()),
+                      ..._messages(),
+                      if (tab == 0)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: _Shortcut(1, () => selectPage(1)),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: _Shortcut(2, () => selectPage(2)),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (tab == profile)
+                        profileView()
+                      else if (!pc.connected)
+                        _offline()
+                      else if (tab == 0)
+                        ..._home()
+                      else ...[
+                        if (tab == 3) taskTabs(),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 14, bottom: 16),
+                          child: CupertinoSearchTextField(
+                            placeholder: '搜索${labels[tab]}',
+                            backgroundColor: PerchInk.surface.resolveFrom(
+                              context,
+                            ),
+                            borderRadius: BorderRadius.circular(13),
+                            padding: const EdgeInsets.symmetric(
+                              vertical: 11,
+                              horizontal: 6,
+                            ),
+                            prefixInsets: const EdgeInsets.only(left: 12),
+                            onChanged: (v) => setState(() => query = v),
+                          ),
+                        ),
+                        if (rows.isEmpty)
+                          _Empty(
+                            _moduleIcons[tab],
+                            query.isNotEmpty || taskFilter != 'all'
+                                ? '没有匹配的记录'
+                                : '暂无记录',
+                            tone: PerchInk.module(tab),
+                          ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (listPage)
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(gutter, 0, gutter, bottom),
+                    sliver: SliverList.builder(
+                      itemCount: rows.length,
+                      itemBuilder: (_, i) {
+                        const r = Radius.circular(18);
+                        return DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: PerchInk.surface.resolveFrom(context),
+                            borderRadius: BorderRadius.vertical(
+                              top: i == 0 ? r : Radius.zero,
+                              bottom: i == rows.length - 1 ? r : Radius.zero,
+                            ),
+                          ),
+                          child: Column(
+                            children: [
+                              if (i > 0)
+                                Container(
+                                  height: .6,
+                                  margin: const EdgeInsets.only(
+                                    left: 62,
+                                    right: 14,
+                                  ),
+                                  color: PerchInk.rule.resolveFrom(context),
+                                ),
+                              tile(tab, rows[i]),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (showBar)
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 12,
+            child: Reveal(child: _recordBar()),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: tab != 1 && tab != 2,
+    onPopInvokedWithResult: (didPop, result) {
+      if (!didPop && (tab == 1 || tab == 2)) selectPage(0);
+    },
+    child: CupertinoPageScaffold(
+      backgroundColor: PerchInk.canvas,
+      child: Column(
+        children: [
+          Expanded(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: Stack(
+                  children: [
+                    if (tab == 0)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: MediaQuery.paddingOf(context).top + 140,
+                        child: const PerchSky(),
+                      ),
+                    SafeArea(
+                      bottom: false,
+                      child: AnimatedBuilder(
+                        animation: rec,
+                        builder: (c, _) => _page(c),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          CupertinoTabBar(
+            height: 57,
+            currentIndex: navigation.contains(tab)
+                ? navigation.indexOf(tab)
+                : 0,
+            backgroundColor: PerchInk.surface,
+            activeColor: PerchInk.accent,
+            inactiveColor: PerchInk.muted,
+            border: const Border(
+              top: BorderSide(color: PerchInk.rule, width: .6),
+            ),
+            onTap: (index) => selectPage(navigation[index]),
+            items: [
+              for (final k in navigation)
+                BottomNavigationBarItem(
+                  icon: Icon(switch (k) {
+                    0 => CupertinoIcons.house,
+                    3 => CupertinoIcons.checkmark_square,
+                    4 => CupertinoIcons.lightbulb,
+                    _ => CupertinoIcons.person,
+                  }, size: 24),
+                  activeIcon: TweenAnimationBuilder<double>(
+                    tween: Tween(
+                      begin: MediaQuery.disableAnimationsOf(context)
+                          ? 1.0
+                          : .78,
+                      end: 1,
+                    ),
+                    duration: PerchMotion.duration(context),
+                    curve: PerchMotion.spring,
+                    builder: (_, scale, child) =>
+                        Transform.scale(scale: scale, child: child),
+                    child: Icon(_moduleIcons[k], size: 25),
+                  ),
+                  label: labels[k],
+                ),
+            ],
+          ),
+        ],
       ),
     ),
   );
@@ -961,19 +1249,84 @@ class _ScanState extends State<Scan> {
   Widget build(BuildContext context) => CupertinoPageScaffold(
     navigationBar: const CupertinoNavigationBar(middle: Text('扫描电脑二维码')),
     child: SafeArea(
-      child: MobileScanner(
-        onDetect: (capture) {
-          for (final b in capture.barcodes) {
-            if (done || b.rawValue == null) continue;
-            try {
-              parseQr(b.rawValue!);
-            } catch (_) {
-              continue;
-            }
-            done = true;
-            Navigator.pop(context, b.rawValue);
-          }
-        },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          MobileScanner(
+            onDetect: (capture) {
+              for (final b in capture.barcodes) {
+                if (done || b.rawValue == null) continue;
+                try {
+                  parseQr(b.rawValue!);
+                } catch (_) {
+                  continue;
+                }
+                done = true;
+                Navigator.pop(context, b.rawValue);
+              }
+            },
+          ),
+          IgnorePointer(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final size = box.biggest.shortestSide * .68;
+                return Center(
+                  child: Reveal(
+                    child: Container(
+                      width: size,
+                      height: size,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(25),
+                        border: Border.all(
+                          width: 2.5,
+                          color: const Color(0xffa8eee4),
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0x66051015),
+                            spreadRadius: box.biggest.longestSide,
+                            blurStyle: BlurStyle.outer,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: PerchPanel(
+                padding: const EdgeInsets.symmetric(
+                  vertical: 12,
+                  horizontal: 16,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const ColorGlyph(
+                      CupertinoIcons.qrcode_viewfinder,
+                      PerchInk.teal,
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text(
+                        '扫描电脑「移动端连接」中的配对码',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: PerchInk.ink.resolveFrom(context),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     ),
   );

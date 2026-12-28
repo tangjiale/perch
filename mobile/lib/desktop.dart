@@ -213,6 +213,7 @@ class Desktop {
               result['id'] != body['id'] ||
               result['mobileUpload'] is! RowData ||
               result['mobileUpload']['finished'] != true ||
+              result['mobileUpload']['capture'] != body['capture'] ||
               result['mobileUpload']['nextSeq'] != body['count'])) {
         throw StateError('录音完成回执无效');
       }

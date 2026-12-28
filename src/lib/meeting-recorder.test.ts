@@ -199,6 +199,82 @@ it("实时识别阻塞时继续落盘，停止后按保存顺序排空识别队�
   expect(fail).not.toHaveBeenCalled();
 });
 
+it("停止时不足 1/16 毫秒的极短尾采样不会生成 0 字节无效 WAV", async () => {
+  const mic = mockMicrophone(48000),
+    saved = vi.fn(async () => {});
+  const recorder = new MeetingRecorder(saved, vi.fn());
+  await recorder.start();
+  mic.emit(2);
+  await recorder.stop();
+  expect(saved).not.toHaveBeenCalled();
+});
+
+it("优先使用 AudioWorkletNode 采集并在停止时发送 stop 和断开节点", async () => {
+  const trackStop = vi.fn(),
+    disconnect = vi.fn(),
+    postMessage = vi.fn(),
+    addModule = vi.fn(async () => {}),
+    createScriptProcessor = vi.fn();
+  const track = new EventTarget();
+  Object.assign(track, { stop: trackStop });
+  let workletPort: { onmessage?: (event: MessageEvent<Float32Array>) => void; postMessage: typeof postMessage } | undefined;
+  vi.stubGlobal("navigator", {
+    mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [track] })) },
+  });
+  vi.stubGlobal(
+    "AudioWorkletNode",
+    class {
+      port = { onmessage: undefined as undefined | ((event: MessageEvent<Float32Array>) => void), postMessage };
+      connect = vi.fn();
+      disconnect = disconnect;
+      constructor() {
+        workletPort = this.port;
+      }
+    },
+  );
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      sampleRate = 16000;
+      destination = {};
+      audioWorklet = { addModule };
+      resume = async () => {};
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect });
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect });
+      createScriptProcessor = createScriptProcessor;
+    },
+  );
+  const saved = vi.fn(async () => {});
+  const recorder = new MeetingRecorder(saved, vi.fn(), 1);
+  await recorder.start();
+  expect(addModule).toHaveBeenCalledWith("/meeting-recorder-worklet.js");
+  expect(createScriptProcessor).not.toHaveBeenCalled();
+  workletPort?.onmessage?.({ data: new Float32Array(16000).fill(0.2) } as MessageEvent<Float32Array>);
+  await recorder.stop();
+  expect(postMessage).toHaveBeenCalledWith("stop");
+  expect(saved).toHaveBeenCalledOnce();
+  expect(trackStop).toHaveBeenCalledOnce();
+});
+
+it("AudioWorklet 加载失败时自动降级到 ScriptProcessorNode 继续录音", async () => {
+  const mic = mockMicrophone(16000);
+  const BaseContext = globalThis.AudioContext;
+  vi.stubGlobal("AudioWorkletNode", class {});
+  vi.stubGlobal(
+    "AudioContext",
+    class extends BaseContext {
+      audioWorklet = { addModule: vi.fn(async () => { throw new Error("CSP blocked"); }) } as unknown as AudioWorklet;
+    },
+  );
+  const saved = vi.fn(async () => {});
+  const recorder = new MeetingRecorder(saved, vi.fn(), 1);
+  await recorder.start();
+  mic.emit(16000);
+  await recorder.stop();
+  expect(saved).toHaveBeenCalledOnce();
+});
+
 it("实时识别失败只报告一次，继续保存后续录音且不重放", async () => {
   const mic = mockMicrophone(), failed = vi.fn(), stop = vi.fn();
   const saved = vi.fn(async () => {});

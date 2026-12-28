@@ -14,6 +14,7 @@ const GROUP_PCM: usize = 20 * 1024 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const CONFLICT: &str = "会议已被修改，请刷新后重试";
 pub(crate) const MAX_SPEAKER_NAMES: usize = 500;
+pub(crate) mod audio_stream;
 pub(crate) mod groups;
 pub(crate) mod speaker_profiles;
 pub(crate) mod speakers;
@@ -312,13 +313,35 @@ pub(crate) fn list_meetings(store: &Store, workspace_id: &str) -> Result<Vec<Val
             .map(|segs| segs.iter().map(|s| text(s, "text").len() + 64).sum())
             .unwrap_or(0);
         raw_bytes = raw_bytes.saturating_add(meta_len).saturating_add(seg_bytes);
-        // 超出异常体积阈值时仅裁剪旧会议片段，保证列表始终可打开并清理历史会议。
+        // 超出异常体积阈值时仅裁剪旧会议片段，保留标记供前端按需读取完整会议，避免误以为空白。
         if index > 0 && raw_bytes > 24 * 1024 * 1024 {
+            let count = value["segments"].as_array().map_or(0, Vec::len);
             value["segments"] = json!([]);
+            if count > 0 {
+                value["segmentsTruncated"] = json!(true);
+                value["segmentCount"] = json!(count);
+            }
         }
         values.push(value);
     }
     Ok(values)
+}
+#[tauri::command]
+pub async fn meeting_get(
+    app: tauri::AppHandle,
+    workspace_id: String,
+    id: String,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        workspace(&store, &workspace_id)?;
+        let conn = store.conn.lock().map_err(|e| e.to_string())?;
+        read(&conn, &id)
+    })
+    .await
+    .map_err(|_| "读取会议详情任务异常中断".to_string())?
 }
 #[tauri::command]
 pub fn meeting_save(
@@ -510,7 +533,8 @@ fn append(
     .map_err(db)?;
     let rev = value["revision"].as_i64().ok_or("会议版本无效")?;
     stale_analysis(&mut value);
-    write_metadata(&tx, &mut value, rev)?;
+    // 录音分片只更新定长元数据，避免实时每 160ms 全表扫描文本容量，也不因文本限额回滚音频。
+    update_metadata(&tx, &mut value, rev)?;
     let count = value["audioChunks"].as_i64().ok_or("录音片段计数无效")?;
     value["audioChunks"] = json!(count + 1);
     value["durationMs"] = json!(duration + added);
@@ -518,20 +542,21 @@ fn append(
     Ok(value)
 }
 #[tauri::command]
-pub fn meeting_append_audio(
-    state: State<AppState>,
+pub async fn meeting_append_audio(
+    app: tauri::AppHandle,
     workspace_id: String,
     id: String,
     chunk_id: String,
     audio_base64: String,
 ) -> Result<Value, String> {
-    append(
-        &*state.store.lock().map_err(|e| e.to_string())?,
-        &workspace_id,
-        &id,
-        &chunk_id,
-        &audio_base64,
-    )
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        append(&store, &workspace_id, &id, &chunk_id, &audio_base64)
+    })
+    .await
+    .map_err(|_| "保存录音分片任务异常中断".to_string())?
 }
 #[cfg(test)]
 fn audio_chunks(conn: &Connection, id: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -548,52 +573,58 @@ fn audio_chunks(conn: &Connection, id: &str) -> Result<Vec<(String, Vec<u8>)>, S
     Ok(chunks)
 }
 #[tauri::command]
-pub fn meeting_audio(
-    state: State<AppState>,
+pub async fn meeting_audio(
+    app: tauri::AppHandle,
     workspace_id: String,
     id: String,
     sample_range: Option<speaker_profiles::SampleRange>,
     segment_id: Option<String>,
     playback_start_ms: Option<i64>,
 ) -> Result<Value, String> {
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    workspace(&store, &workspace_id)?;
-    let conn = store.conn.lock().map_err(|e| e.to_string())?;
-    let meeting = read(&conn, &id)?;
-    if let Some(segment_id) = segment_id {
-        let segment = meeting["segments"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|row| text(row, "id") == segment_id))
-            .ok_or("找不到该转录片段")?;
-        let start = segment["startMs"].as_i64().ok_or("片段开始时间无效")?;
-        let end = segment["endMs"].as_i64().ok_or("片段结束时间无效")?;
-        if start < 0 || end <= start || end - start > (MAX_PLAYBACK / 32) as i64 {
-            return Err("片段录音范围无效或超过播放容量限制".into());
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        workspace(&store, &workspace_id)?;
+        let conn = store.conn.lock().map_err(|e| e.to_string())?;
+        let meeting = read(&conn, &id)?;
+        if let Some(segment_id) = segment_id {
+            let segment = meeting["segments"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| text(row, "id") == segment_id))
+                .ok_or("找不到该转录片段")?;
+            let start = segment["startMs"].as_i64().ok_or("片段开始时间无效")?;
+            let end = segment["endMs"].as_i64().ok_or("片段结束时间无效")?;
+            if start < 0 || end <= start || end - start > (MAX_PLAYBACK / 32) as i64 {
+                return Err("片段录音范围无效或超过播放容量限制".into());
+            }
+            let pcm = speakers::read_interval(&conn, &id, start..end)?;
+            return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
         }
-        let pcm = speakers::read_interval(&conn, &id, start..end)?;
-        return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
-    }
-    if let Some(range) = sample_range {
-        let pcm = speaker_profiles::sample_pcm(&conn, &id, range)?;
-        return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
-    }
-    let end = meeting["durationMs"].as_i64().ok_or("录音时长无效")?;
-    if end <= 0 {
-        return Err("会议尚无录音".into());
-    }
-    if let Some(start) = playback_start_ms {
-        if !(0..end).contains(&start) {
-            return Err("回听位置超出录音范围".into());
+        if let Some(range) = sample_range {
+            let pcm = speaker_profiles::sample_pcm(&conn, &id, range)?;
+            return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
         }
-        let pcm =
-            speakers::read_interval(&conn, &id, start..end.min(start.saturating_add(300_000)))?;
-        return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
-    }
-    if end > (MAX_PLAYBACK / 32) as i64 {
-        return Err("长会议请按时间段读取录音".into());
-    }
-    let pcm = speakers::read_interval(&conn, &id, 0..end)?;
-    Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}))
+        let end = meeting["durationMs"].as_i64().ok_or("录音时长无效")?;
+        if end <= 0 {
+            return Err("会议尚无录音".into());
+        }
+        if let Some(start) = playback_start_ms {
+            if !(0..end).contains(&start) {
+                return Err("回听位置超出录音范围".into());
+            }
+            let pcm =
+                speakers::read_interval(&conn, &id, start..end.min(start.saturating_add(300_000)))?;
+            return Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}));
+        }
+        if end > (MAX_PLAYBACK / 32) as i64 {
+            return Err("长会议请按时间段读取录音".into());
+        }
+        let pcm = speakers::read_interval(&conn, &id, 0..end)?;
+        Ok(json!({"audioBase64":STANDARD.encode(wav(&pcm)),"mimeType":"audio/wav"}))
+    })
+    .await
+    .map_err(|_| "读取会议录音任务异常中断".to_string())?
 }
 
 pub(crate) struct Job {

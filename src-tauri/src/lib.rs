@@ -208,6 +208,10 @@ async fn data_restore(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol(
+            "perch-audio",
+            meetings::audio_stream::handle_protocol,
+        )
         .manage(mobile::Mobile::default())
         .manage(meeting_realtime::replay::Replays::default())
         .manage(natapp::NatappManager::default())
@@ -415,6 +419,7 @@ pub fn run() {
             meeting_speech::meeting_speaker_model_status,
             meeting_speech::install_meeting_speaker_model,
             meetings::meeting_list,
+            meetings::meeting_get,
             meetings::groups::meeting_groups,
             meetings::meeting_save,
             meetings::meeting_delete,
@@ -429,6 +434,8 @@ pub fn run() {
             meetings::speaker_profiles::meeting_speaker_profile_delete,
             meetings::meeting_generate,
             meetings::meeting_audio,
+            meetings::audio_stream::meeting_audio_stream,
+            meetings::audio_stream::meeting_audio_export,
             meetings::meeting_action_complete,
             meetings::meeting_action_task,
             meetings::meeting_add_marker,
@@ -500,6 +507,7 @@ pub fn run() {
         .expect("无法启动栖点")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                meeting_realtime::shutdown_all();
                 app.state::<natapp::NatappManager>().shutdown();
                 app.state::<mcp_server::McpServerManager>().shutdown();
             }

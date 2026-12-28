@@ -217,6 +217,7 @@ export const api = {
   meetingGroups: (workspaceId: string, revision?: number, change?: MeetingGroupChange) =>
     command<MeetingGroups>("meeting_groups", { workspaceId, revision, change }),
   meetingList: (workspaceId: string) => command<Meeting[]>("meeting_list", { workspaceId }),
+  meetingGet: (workspaceId: string, id: string) => command<Meeting>("meeting_get", { workspaceId, id }),
   meetingSave: (workspaceId: string, value: Meeting) => command<Meeting>("meeting_save", { workspaceId, value }),
   meetingDelete: (workspaceId: string, id: string, revision: number, discardUpload?: boolean) => command<void>("meeting_delete", { workspaceId, id, revision, discardUpload }),
   meetingAppendAudio: (workspaceId: string, id: string, chunkId: string, audioBase64: string) => command<Meeting>("meeting_append_audio", { workspaceId, id, chunkId, audioBase64 }),
@@ -226,6 +227,8 @@ export const api = {
   meetingActionTask: (workspaceId: string, id: string, actionId: string, revision: number) => command<{ meeting: Meeting; task: import("./types").Task }>("meeting_action_task", { workspaceId, id, actionId, revision }),
   meetingAddMarker: (workspaceId: string, id: string, markerId: string, atMs: number, text: string) => command<Meeting>("meeting_add_marker", { workspaceId, id, markerId, atMs, text }),
   meetingAudio: (workspaceId: string, id: string, sampleRange?: MeetingSpeakerMark["sampleRange"], playbackSegment?: string, playbackStartMs?: number) => command<{ audioBase64: string; mimeType: "audio/wav" }>("meeting_audio", { workspaceId, id, sampleRange, segmentId: playbackSegment, playbackStartMs }),
+  meetingAudioStream: (workspaceId: string, id: string, segmentId?: string) => command<{ url: string; durationMs: number }>("meeting_audio_stream", { workspaceId, id, segmentId }),
+  meetingAudioExport: (workspaceId: string, id: string, segmentId?: string, filename?: string) => command<boolean>("meeting_audio_export", { workspaceId, id, segmentId, filename }),
   promptList: () => command<PromptEntry[]>("prompt_list"),
   promptSave: (value: PromptEntry) => command<PromptEntry>("prompt_save", { value }),
   promptDelete: (id: string, revision?: number) => command<void>("prompt_delete", { id, revision }),

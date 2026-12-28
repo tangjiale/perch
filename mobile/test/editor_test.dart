@@ -3,15 +3,30 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:perch_mobile/desktop.dart';
 import 'package:perch_mobile/main.dart';
 
+const sampleImage =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
 class FakeDesktop extends Desktop {
   @override
   String? owner = 'original';
   @override
   bool get connected => true;
   final writes = <RowData>[];
+  final images = <String>[];
+
   bool emptyReply = false;
   @override
   Future<dynamic> post(String path, RowData body) async {
+    if (path == '/task-image' || path == '/bug-image') {
+      images.add('$path/${body['source']}');
+      return {'dataUrl': sampleImage};
+    }
+    if (path == '/list' && body['kind'] == 'project') {
+      return <RowData>[
+        {'id': 'remote', 'name': '研发', 'source': 'zentao', 'connectionId': 'c'},
+        {'id': 'other', 'name': '外部', 'source': 'zentao', 'connectionId': 'b'},
+      ];
+    }
     if (path == '/bug-assignees') {
       return [
         {'account': 'a', 'realname': '小林'},
@@ -23,7 +38,12 @@ class FakeDesktop extends Desktop {
   }
 }
 
-Future<FakeDesktop> open(WidgetTester t, int kind, RowData item) async {
+Future<FakeDesktop> open(
+  WidgetTester t,
+  int kind,
+  RowData item, {
+  bool create = false,
+}) async {
   final pc = FakeDesktop();
   await t.pumpWidget(
     CupertinoApp(
@@ -34,7 +54,9 @@ Future<FakeDesktop> open(WidgetTester t, int kind, RowData item) async {
               builder: (_) => Editor(
                 pc: pc,
                 k: kind,
-                item: {...blank(kind), 'title': '原始标题', 'revision': 1, ...item},
+                item: create
+                    ? null
+                    : {...blank(kind), 'title': '原始标题', 'revision': 1, ...item},
               ),
             ),
           ),
@@ -53,6 +75,114 @@ Future<void> tap(WidgetTester t, String text) async {
 }
 
 void main() {
+  for (final (kind, field, label) in [
+    (2, 'steps', '复现步骤'),
+    (3, 'notes', '备注'),
+    (4, 'description', '需求描述'),
+  ]) {
+    testWidgets('$label 详情直接显示段落、链接和图片，改标题不写回正文', (t) async {
+      await t.binding.setSurfaceSize(const Size(375, 850));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      final src = kind == 4 ? sampleImage : '%7B946.png%7D';
+      final text =
+          '<p><strong>开发说明</strong><br/><a target="_blank" href="https://example.test/doc">原型</a>&nbsp;链接</p><img src="$src"><p>迁移依赖</p>';
+      final pc = await open(t, kind, {
+        field: text,
+        if (kind != 4) 'source': 'zentao',
+      });
+      expect(find.text(label), findsOneWidget);
+      expect(find.text('开发说明'), findsOneWidget);
+      expect(find.text('原型'), findsOneWidget);
+      expect(find.text('迁移依赖'), findsOneWidget);
+      expect(find.textContaining('<p>'), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+      expect(pc.images, [
+        if (kind != 4) '/${kind == 3 ? "task" : "bug"}-image/$src',
+      ]);
+      await t.enterText(find.byType(CupertinoTextField).first, '改名');
+      await tap(t, '保存');
+      if (kind != 4) await tap(t, '确认');
+      expect(pc.writes.single['item'].containsKey(field), isFalse);
+    });
+  }
+
+  testWidgets('本地 BUG 编辑富文本后保留格式标记和图片', (t) async {
+    final pc = await open(t, 2, {
+      'steps': '<p>原步骤</p><img src="$sampleImage">',
+      'stepsFormat': 'html',
+    });
+    await tap(t, '编辑正文');
+    await t.enterText(find.byType(CupertinoTextField).last, '修改步骤');
+    await tap(t, '保存');
+    final item = pc.writes.single['item'];
+    expect(item['steps'], contains('<p>修改步骤</p>'));
+    expect(item['steps'], contains(sampleImage));
+    expect(item['stepsFormat'], 'html');
+  });
+
+  testWidgets('新建禅道执行必须填起止日期，确认后才提交排期和提醒', (t) async {
+    await t.binding.setSurfaceSize(const Size(360, 850));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final pc = await open(t, 3, {}, create: true);
+    expect(find.text('新建任务'), findsOneWidget);
+    await t.enterText(find.byType(CupertinoTextField).first, '测试执行');
+    await tap(t, '所属项目');
+    await tap(t, '研发 · 禅道项目');
+    await tap(t, '保存');
+    expect(find.text('禅道执行需要填写开始和结束日期'), findsOneWidget);
+    expect(pc.writes, isEmpty);
+    await tap(t, '结束日期');
+    await tap(t, '确定');
+    await t.tap(find.byType(CupertinoSwitch).last);
+    await t.pumpAndSettle();
+    await tap(t, '提醒时间');
+    await tap(t, '提前 1 小时');
+    await tap(t, '保存');
+    expect(pc.writes, isEmpty);
+    await tap(t, '确认');
+    final request = pc.writes.single;
+    expect(request['action'], 'createExecution');
+    final item = request['item'];
+    expect(item['revision'], 0);
+    expect(item['projectId'], 'remote');
+    expect(item['status'], 'todo');
+    expect(item['reminder'], {'enabled': true, 'advanceMinutes': 60});
+    final schedule = item['schedule'];
+    expect(schedule['kind'], 'all_day');
+    expect(
+      DateTime.parse(
+        schedule['end'],
+      ).difference(DateTime.parse(schedule['start'])),
+      const Duration(days: 1),
+    );
+  });
+
+  testWidgets('禅道任务仅可切换同连接项目，改名保留跨日排期和图文原文', (t) async {
+    final pc = await open(t, 3, {
+      'projectId': 'remote',
+      'connectionId': 'c',
+      'source': 'zentao',
+      'notes': '<p>说明</p><img src="%7B946.png%7D">',
+      'schedule': {
+        'start': '2026-12-01',
+        'end': '2026-12-05',
+        'kind': 'all_day',
+        'timezone': 'Asia/Shanghai',
+      },
+    });
+    expect(find.text('禅道'), findsNothing);
+    expect(find.text('2026-12-04'), findsOneWidget);
+    await tap(t, '所属项目');
+    expect(find.text('外部 · 禅道项目'), findsNothing);
+    await tap(t, '研发 · 禅道项目');
+    await t.enterText(find.byType(CupertinoTextField).first, '新标题');
+    await tap(t, '保存');
+    await tap(t, '确认');
+    expect(
+      pc.writes.single['item'].keys,
+      unorderedEquals(['id', 'revision', 'title']),
+    );
+  });
   testWidgets('编辑后切换电脑不能把旧记录写入新电脑', (t) async {
     final pc = await open(t, 3, {});
     await t.enterText(find.byType(CupertinoTextField).first, '新标题');
@@ -94,7 +224,7 @@ void main() {
         'timezone': 'Asia/Shanghai',
       },
     });
-    await t.tap(find.textContaining('排期').first);
+    await t.tap(find.text('开始日期'));
     await t.pumpAndSettle();
     t
         .widget<CupertinoDatePicker>(find.byType(CupertinoDatePicker))
@@ -145,12 +275,12 @@ void main() {
         'timezone': 'Asia/Shanghai',
       },
     });
-    await t.tap(find.textContaining('排期').first);
+    await t.tap(find.text('开始日期'));
     await t.pumpAndSettle();
     t
         .widget<CupertinoDatePicker>(find.byType(CupertinoDatePicker))
         .onDateTimeChanged(DateTime(2026, 2, 5));
-    await tap(t, '确定全天日期');
+    await tap(t, '确定');
     await tap(t, '保存');
     final schedule = pc.writes.single['item']['schedule'] as Map;
     expect(schedule['start'], '2026-02-05');

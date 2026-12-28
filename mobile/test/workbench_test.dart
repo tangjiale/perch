@@ -13,15 +13,20 @@ class _PC extends Desktop {
   final calls = <String>[];
   Completer<void>? slow;
   String? fail;
+  List<RowData>? tasks;
   @override
   Future<void> init() async {}
   @override
   Future<dynamic> post(String path, RowData body) async {
     final kind = body['kind'] as String;
     calls.add(kind);
+    if (path == '/save') {
+      return {...body['item'] as RowData, 'id': 'demo', 'revision': 1};
+    }
     if (kind == fail) throw StateError('列表异常');
     if (slow != null) await slow!.future;
     if (path == '/get') return {'id': kind, 'title': '示例$kind', 'revision': 1};
+    if (kind == 'task' && tasks != null) return tasks;
     return [
       {
         'id': kind,
@@ -39,8 +44,10 @@ class _Recorder extends Recorder {
   Future<void> init() async {}
   @override
   bool active = false;
+  RowData? started;
   @override
-  Future<void> start(String? owner) async {
+  Future<void> start(String? owner, {RowData? meeting}) async {
+    started = meeting;
     active = true;
     notifyListeners();
   }
@@ -75,11 +82,77 @@ void main() {
     });
   }
 
+  testWidgets('首页标题操作在窄屏下与内容右边缘对齐，展开收起保持一致', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 780));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await open(t);
+    pc.tasks = [
+      for (int i = 0; i < 4; i++) {'title': '任务$i', 'status': 'todo'},
+    ];
+    await t.pump(const Duration(seconds: 6));
+    await t.pumpAndSettle();
+    final right = t
+        .getTopRight(find.widgetWithText(CupertinoButton, 'BUG 修复'))
+        .dx;
+    void rightAligned(String text) {
+      final button = find.widgetWithText(CupertinoButton, text);
+      expect(t.getTopRight(button).dx, closeTo(right, .5));
+      expect(t.getTopRight(find.text(text)).dx, greaterThan(right - 26));
+    }
+
+    rightAligned('显示全部');
+    rightAligned('全部会议');
+    await t.tap(find.text('显示全部'));
+    await t.pumpAndSettle();
+    rightAligned('收起');
+    rightAligned('全部会议');
+    await t.tap(find.text('收起'));
+    await t.pumpAndSettle();
+    rightAligned('显示全部');
+    await t.tap(find.text('全部会议'));
+    await t.pumpAndSettle();
+    expect(find.text('会议助手'), findsOneWidget);
+  });
+  testWidgets('窄屏固定导航，任务状态和关键词共同筛选，我的页不查询业务列表', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 700));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await open(t);
+    pc.tasks = [
+      {'title': '整理合同', 'status': 'doing'},
+      {'title': '整理发票', 'status': 'done'},
+      {'title': '确认合同', 'status': 'done'},
+    ];
+    await t.tap(find.text('任务'));
+    await t.pumpAndSettle();
+    final bar = find.byType(CupertinoTabBar);
+    expect(t.getBottomRight(bar).dy, 700);
+    await t.tap(
+      find.descendant(
+        of: find.byType(CupertinoSlidingSegmentedControl<String>),
+        matching: find.text('已完成'),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('整理合同'), findsNothing);
+    expect(find.text('整理发票'), findsOneWidget);
+    await t.enterText(find.byType(CupertinoSearchTextField), '合同');
+    await t.pumpAndSettle();
+    expect(find.text('整理发票'), findsNothing);
+    expect(find.text('确认合同'), findsOneWidget);
+    pc.calls.clear();
+    await t.tap(find.text('我的'));
+    await t.pumpAndSettle();
+    expect(find.text('重新连接'), findsOneWidget);
+    expect(find.text('跟随系统'), findsOneWidget);
+    expect(find.text('版本与更新'), findsOneWidget);
+    expect(t.getBottomRight(bar).dy, 700);
+    expect(pc.calls, isEmpty);
+  });
   testWidgets('快速切换时前一次轮询完成后立即加载当前页', (t) async {
     await open(t);
     pc.calls.clear();
     pc.slow = Completer();
-    await t.tap(find.text('BUG'));
+    await t.tap(find.widgetWithText(CupertinoButton, 'BUG 修复'));
     await t.pump();
     await t.tap(find.text('任务'));
     await t.pump();
@@ -94,9 +167,30 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('已转任务'), findsOneWidget);
   });
+  testWidgets('从未录音的会议详情开始转录时沿用旧会议，不再次创建', (t) async {
+    await open(t);
+    await t.tap(find.text('全部会议'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('示例meeting'));
+    await t.pumpAndSettle();
+    expect(find.text('开始实时转录'), findsOneWidget);
+    await t.tap(find.text('开始实时转录'));
+    await t.pumpAndSettle();
+    expect(rec.active, isTrue);
+    expect(rec.started?['id'], 'meeting');
+    expect(rec.started?['revision'], 1);
+  });
   testWidgets('系统快捷结束录音后不保留失效的录音控件', (t) async {
     await open(t);
-    await t.tap(find.text('开始会议录音'));
+    await t.tap(find.text('新建会议'));
+    await t.pumpAndSettle();
+    expect(rec.active, isFalse);
+    await t.tap(find.text('创建会议'));
+    await t.pumpAndSettle();
+    expect(rec.active, isFalse);
+    await t.tap(find.text('开始实时转录'));
+    await t.pumpAndSettle();
+    expect(rec.started?['id'], 'demo');
     await t.pumpAndSettle();
     expect(find.text('重点'), findsOneWidget);
     await rec.stop();
@@ -120,7 +214,7 @@ void main() {
 
   testWidgets('详情在切页后才返回时不能突然打开旧页面', (t) async {
     await open(t);
-    await t.tap(find.text('会议'));
+    await t.tap(find.widgetWithText(CupertinoButton, '会议助手'));
     await t.pumpAndSettle();
     pc.slow = Completer();
     await t.tap(find.text('示例meeting'));

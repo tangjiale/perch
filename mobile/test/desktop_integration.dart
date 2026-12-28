@@ -25,6 +25,10 @@ void main() {
     for (int k = 1; k <= 4; k++) {
       final kind = kinds[k];
       final draft = blank(k)..['title'] = '联调';
+      const rich = '<p><strong>联调内容</strong><br>换行</p>';
+      final field = [null, null, 'steps', 'notes', 'description'][k];
+      if (field != null) draft[field] = rich;
+      if (k == 2) draft['stepsFormat'] = 'html';
       final created = await pc.post('/save', {'kind': kind, 'item': draft});
       final id = created['id'];
       expect(id, k == 2 ? 'local-bug-${draft["id"]}' : draft['id']);
@@ -36,6 +40,10 @@ void main() {
       });
       final detail = await pc.post('/get', {'kind': kind, 'id': id});
       expect(detail['title'], '更新');
+      if (field != null) {
+        expect(detail[field], contains('<strong>联调内容</strong>'));
+        expect(detail[field], created[field]);
+      }
       await expectLater(
         pc.post('/delete', {'kind': kind, 'item': created}),
         throwsStateError,
@@ -55,11 +63,111 @@ void main() {
       recorder.dispose();
       await dir.delete(recursive: true);
     });
-    await recorder.start(pc.owner);
+    final meeting =
+        await pc.post('/save', {
+              'kind': 'meeting',
+              'item': {
+                'revision': 0,
+                'title': '联调会议',
+                'context': {
+                  'participants': ['小周'],
+                  'background': '联调测试',
+                },
+              },
+            })
+            as RowData;
+    await recorder.start(pc.owner, meeting: meeting);
+    final sample = Platform.environment['PERCH_TEST_LIVE_PCM'];
+    if (sample != null) {
+      final pcm = File(sample).readAsBytesSync();
+      final expectedSpeakers = int.tryParse(
+        Platform.environment['PERCH_TEST_LIVE_SPEAKERS'] ?? '',
+      );
+      int speakerCount() => recorder.live.lines
+          .map((l) => l.speaker)
+          .whereType<String>()
+          .toSet()
+          .length;
+      for (int i = 0; i + 32000 <= pcm.length; i += 32000) {
+        mic.stream.add(pcm.sublist(i, i + 32000));
+        if (i == 4 * 32000) {
+          // 中途失联，连续两片只在手机持久化，重连后按原序号发送。
+          recorder.live.interrupt();
+          await expectLater(
+            recorder.sync(
+              pc.owner!,
+              (_, _) async => throw const SocketException('offline'),
+            ),
+            throwsA(isA<SocketException>()),
+          );
+          expect(recorder.active, isTrue);
+          continue;
+        }
+        if (i == 5 * 32000) continue;
+        await recorder.sync(pc.owner!, pc.post);
+        await recorder.preview(pc.owner!, pc.post);
+        await Future<void>.delayed(
+          Duration(milliseconds: expectedSpeakers == null ? 130 : 450),
+        );
+      }
+      // 模型会先回几个字的临时稿。等到恢复连接后的词组出现再检查，仍在录音中。
+      final phrase = Platform.environment['PERCH_TEST_LIVE_TEXT'];
+      String captions() => recorder.live.lines.map((l) => l.text).join();
+      bool recognized() =>
+          (phrase == null
+              ? captions().length > 2
+              : captions().contains(phrase)) &&
+          (expectedSpeakers == null || speakerCount() >= expectedSpeakers);
+      for (var i = 0; i < 100 && !recognized(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await recorder.preview(pc.owner!, pc.post);
+      }
+      expect(recorder.active, isTrue);
+      expect(recorder.live.lines, isNotEmpty, reason: recorder.live.message);
+      if (expectedSpeakers != null) {
+        expect(speakerCount(), expectedSpeakers, reason: '录音结束前应收到已识别的说话人');
+      }
+      if (expectedSpeakers == null || expectedSpeakers == 0) {
+        expect(
+          recorder.live.lines.first.speakerStatus,
+          expectedSpeakers == 0 ? 'unavailable' : 'disabled',
+        );
+      }
+      expect(recognized(), isTrue, reason: recorder.live.message);
+      final before = await pc.post('/get', {
+        'kind': 'meeting',
+        'id': meeting['id'],
+      });
+      expect(before['mobileUpload']['finished'], isFalse);
+      expect(before['segments'], isEmpty);
+      expect(before['audioChunks'], pcm.length ~/ 32000);
+      await recorder.stop();
+      await recorder.sync(pc.owner!, pc.post);
+      for (var i = 0; i < 100; i++) {
+        final saved = await pc.post('/get', {
+          'kind': 'meeting',
+          'id': meeting['id'],
+        });
+        if (saved['segments'].isNotEmpty) {
+          expect(saved['mobileUpload']['finished'], isTrue);
+          expect(saved['title'], '联调会议');
+          if (expectedSpeakers != null) {
+            final segments = (saved['segments'] as List).cast<RowData>();
+            expect(
+              segments.map((s) => s['speaker']).whereType<String>().toSet(),
+              hasLength(expectedSpeakers),
+            );
+          }
+          expect(saved['durationMs'], pcm.length ~/ 32000 * 1000);
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      fail('未获取最终稿');
+    }
     mic.feed(32000);
     await recorder.mark();
     mic.feed(16000);
-    await recorder.stop();
     await expectLater(
       recorder.sync(pc.owner!, (path, body) async {
         await pc.post(path, body);
@@ -69,10 +177,16 @@ void main() {
     );
     expect(recorder.pending, 1);
     await recorder.sync(pc.owner!, pc.post);
+    await recorder.preview(pc.owner!, pc.post);
+    expect(recorder.live.message, contains('未启用'));
+    await recorder.stop();
+    await recorder.sync(pc.owner!, pc.post);
     expect(recorder.pending, 0);
     final meetings = await pc.post('/list', {'kind': 'meeting'}) as List;
     final id = meetings.single['id'];
     final detail = await pc.post('/get', {'kind': 'meeting', 'id': id});
+    expect(id, meeting['id']);
+    expect(detail['context']['participants'], ['小周']);
     expect(detail['durationMs'], 1500);
     expect(detail['audioChunks'], 2);
     expect(detail['markers'].single['atMs'], 1000);

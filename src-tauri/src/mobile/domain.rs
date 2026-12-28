@@ -70,7 +70,10 @@ fn list(store: &Store, kind: &str) -> Result<Value, String> {
         }
         let mut item: Value = serde_json::from_str(&raw).map_err(|_| "记录损坏")?;
         if kind == "project" {
-            item = json!({"id":item["id"],"name":item["name"],"remoteId":item["remoteId"],"source":item["source"]})
+            item = json!({
+                "id":item["id"], "name":item["name"], "source":item["source"],
+                "connectionId":item["connectionId"], "remoteId":item["remoteId"]
+            });
         }
         items.push(item);
     }
@@ -293,6 +296,14 @@ fn save_local(store: &Store, kind: &str, mut item: Value) -> Result<Value, Strin
     }
 }
 
+// 只在响应中关联原草稿。远端创建成功后若同步先导入，保存会返回已导入的本地 ID。
+fn task_response(mut saved: Value, draft_id: &str) -> Value {
+    if !draft_id.is_empty() && saved["id"] != draft_id {
+        saved["draftId"] = json!(draft_id);
+    }
+    saved
+}
+
 pub(super) async fn dispatch(
     state: State<'_, AppState>,
     path: &str,
@@ -307,7 +318,13 @@ pub(super) async fn dispatch(
             .filter(|n| *n > 0)
             .ok_or("请携带记录版本")
     };
-    if path == "/save"
+    // 旧桌面会拒绝未知 action，旧手机也不能仅靠 projectId 触发远端创建。
+    let create_execution = kind == "task" && body["action"] == "createExecution";
+    if path == "/save" && create_execution {
+        if patch["revision"].as_i64() != Some(0) || body.get("payload").is_some() {
+            return Err("新建禅道执行需明确提交版本为 0 的任务草稿".into());
+        }
+    } else if path == "/save"
         && body.get("action").is_some()
         && (kind != "bug"
             || !matches!(
@@ -316,7 +333,7 @@ pub(super) async fn dispatch(
             )
             || body.get("payload").is_some_and(|v| !v.is_object()))
     {
-        return Err("无效的 BUG 操作或参数".into());
+        return Err("无效的操作或参数".into());
     }
     let workspace = {
         let store = state.store.lock().map_err(|_| UNAVAILABLE)?;
@@ -330,6 +347,19 @@ pub(super) async fn dispatch(
         }
     };
     match path {
+        "/task-image" | "/bug-image" => {
+            let record_id = text(&body, "id");
+            let source = text(&body, "source");
+            if record_id.trim().is_empty() || source.trim().is_empty() {
+                return Err("缺少记录标识或图片引用".into());
+            }
+            // 分别核验所属记录及原文引用，不能借用另一类记录的附件权限。
+            if path == "/bug-image" {
+                zentao::media::zentao_bug_image_read(state, record_id.into(), source.into()).await
+            } else {
+                zentao::media::zentao_task_image_read(state, record_id.into(), source.into()).await
+            }
+        }
         "/delete" => {
             let revision = rev()?;
             match kind {
@@ -405,13 +435,30 @@ pub(super) async fn dispatch(
             let item = {
                 let store = state.store.lock().map_err(|_| UNAVAILABLE)?;
                 let item = draft(&store, kind, patch)?;
+                if kind == "task" && patch["revision"].as_i64().unwrap_or(0) == 0 {
+                    let remote = match &item["projectId"] {
+                        Value::Null => false,
+                        Value::String(project) => {
+                            store.entity("project", project)?["source"] == "zentao"
+                        }
+                        _ => return Err("项目标识无效".into()),
+                    };
+                    if remote != create_execution {
+                        return Err("请核对项目并明确确认是否新建禅道执行".into());
+                    }
+                }
                 if kind != "task" && !(kind == "bug" && item["source"] == "zentao") {
                     return save_local(&store, kind, item);
                 }
                 item
             };
             if kind == "task" {
-                zentao::save_task(state, item).await
+                let saved = zentao::save_task(state, item).await?;
+                Ok(if create_execution {
+                    task_response(saved, id)
+                } else {
+                    saved
+                })
             } else {
                 zentao::bugs::zentao_bug_save(state, item).await
             }
@@ -438,6 +485,65 @@ mod tests {
         for key in ["participants", "background", "glossary", "summaryStyle"] {
             assert_eq!(edited["context"][key], saved["context"][key], "{key}");
         }
+    }
+
+    #[test]
+    fn task_response_links_only_a_different_imported_id() {
+        let saved = json!({"id":"imported","remoteId":"99","revision":1});
+        assert_eq!(task_response(saved.clone(), "imported"), saved);
+        let linked = task_response(saved.clone(), "draft");
+        assert_eq!(linked["id"], saved["id"]);
+        assert_eq!(linked["draftId"], "draft");
+    }
+
+    #[tokio::test]
+    async fn task_local_schedule_and_reminder_survive_edits_and_reject_invalid_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let store = Store::open_at(dir.path().to_owned()).unwrap();
+        store
+            .save(
+                "project",
+                json!({"id":"p","name":"本地项目","source":"local"}),
+            )
+            .unwrap();
+        app.manage(AppState {
+            store: Mutex::new(store),
+        });
+        let id = uuid::Uuid::now_v7().to_string();
+        let save = |item: Value| dispatch(app.state(), "/save", json!({"kind":"task","item":item}));
+        let draft = json!({"id":id,"title":"提醒","projectId":"p","revision":0,
+            "schedule":{"kind":"all_day","timezone":"America/New_York","start":"2026-11-01","end":"2026-11-02"},
+            "reminder":{"enabled":true,"advanceMinutes":15}});
+        assert!(dispatch(
+            app.state(),
+            "/save",
+            json!({"kind":"task","action":"createExecution","item":draft})
+        )
+        .await
+        .is_err());
+        let mut invalid = draft.clone();
+        invalid["schedule"]["timezone"] = json!("not/a-zone");
+        assert!(save(invalid).await.is_err());
+        let mut invalid = draft.clone();
+        invalid["reminder"]["advanceMinutes"] = json!(30);
+        assert!(save(invalid).await.is_err());
+        let saved = save(draft.clone()).await.unwrap();
+        assert_eq!(saved["source"], "local");
+        let patch = json!({"id":id,"revision":1,"title":"改名"});
+        assert!(dispatch(
+            app.state(),
+            "/save",
+            json!({"kind":"task","action":"createExecution","item":patch})
+        )
+        .await
+        .is_err());
+        let edited = save(patch).await.unwrap();
+        assert_eq!(edited["reminder"], draft["reminder"]);
+        assert_eq!(edited["schedule"], draft["schedule"]);
+        assert!(save(json!({"id":id,"revision":2,"schedule":null}))
+            .await
+            .is_err());
     }
 
     #[test]

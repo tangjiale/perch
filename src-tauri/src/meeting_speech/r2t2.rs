@@ -184,6 +184,33 @@ struct Output {
     error: Option<&'static str>,
 }
 
+fn extract_final_tail<'a>(committed: &str, final_text: &'a str) -> Option<&'a str> {
+    if let Some(tail) = final_text.strip_prefix(committed) {
+        return (!tail.is_empty()).then_some(tail);
+    }
+    let trimmed_committed = committed.trim_end();
+    if let Some(tail) = final_text.strip_prefix(trimmed_committed) {
+        return (!tail.is_empty()).then_some(tail);
+    }
+    let common_bytes = committed
+        .char_indices()
+        .zip(final_text.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
+    let revised_chars = committed[common_bytes..].trim_end().chars().count();
+    if revised_chars > 6 {
+        return None;
+    }
+    let rest = &final_text[common_bytes..];
+    let tail = rest
+        .char_indices()
+        .nth(revised_chars)
+        .map(|(idx, _)| &rest[idx..])
+        .unwrap_or("");
+    (!tail.is_empty()).then_some(tail)
+}
+
 impl Output {
     fn accept(&mut self, line: &str) {
         if self.error.is_some() {
@@ -192,9 +219,9 @@ impl Output {
         let delta = if let Some(delta) = line.strip_prefix("partial_text=") {
             Some(delta)
         } else {
-            // EOF 的最终结果可能重复全部已提交文字。只补提交前缀之后的尾段。
+            // EOF 的最终结果可能重复全部已提交文字，也可能修订末尾未固定 token 或标点。
             line.strip_prefix("text_output=")
-                .and_then(|text| text.strip_prefix(&self.text))
+                .and_then(|text| extract_final_tail(&self.text, text))
         };
         if let Some(delta) = delta {
             if self.text.len() + delta.len() <= MAX_TEXT_BYTES {
@@ -553,7 +580,7 @@ impl Process {
                 .spawn(move || read_output(stdout, output, ready))
                 .map_err(|_| "无法启动转录输出线程")?,
         );
-        let (input, rx) = mpsc::sync_channel::<Vec<u8>>(WINDOW_PACKETS);
+        let (input, rx) = mpsc::sync_channel::<Vec<u8>>(WINDOW_PACKETS + 8);
         stream.input = Some(input);
         stream.writer = Some(
             thread::Builder::new()
@@ -779,6 +806,19 @@ mod tests {
         output.accept("partial_text= world");
         output.accept("text_output=你好 world。");
         assert_eq!(output.text, "你好 world。");
+    }
+
+    #[test]
+    fn output_accept_recovers_tail_when_final_output_revises_unfixed_token() {
+        let mut revised = Output::default();
+        revised.accept("partial_text=你好事");
+        revised.accept("text_output=你好世界。");
+        assert_eq!(revised.text, "你好事件。".replace('件', "界"));
+
+        let mut trimmed = Output::default();
+        trimmed.accept("partial_text=测试12 ");
+        trimmed.accept("text_output=测试12。");
+        assert_eq!(trimmed.text, "测试12 。");
     }
 
     #[cfg(unix)]

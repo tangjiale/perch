@@ -61,7 +61,7 @@ fn audio_windows(meeting: &Value, sync_names: bool) -> Result<Vec<Window>, Strin
         if start < 0 || start >= end {
             continue;
         }
-        if speaker.is_empty() || sync_names {
+        if speaker.is_empty() || (sync_names && !named(meeting, speaker)) {
             ranges.push(start..end);
         } else if speaker.starts_with(LOCAL_PREFIX) || named(meeting, speaker) {
             // 每个本地身份取最长的一段作锚点，避免续录时重跑全部历史。
@@ -221,6 +221,8 @@ pub async fn meeting_diarize(
         let pcm = read_pcm(&conn, &id, &windows)?;
         (store.generation.clone(), meeting, slot, windows, pcm)
     };
+    let orig_duration = meeting["durationMs"].as_i64().unwrap_or(0);
+    let orig_chunks = meeting["audioChunks"].as_i64().unwrap_or(0);
     let model_path = meeting_speech::speaker_model_path(&app)?;
     let timeout = Duration::from_secs((30 + pcm.len() as u64 / 64_000).clamp(60, 600));
     let (_slot, updates) = infer(slot, timeout, move || {
@@ -270,31 +272,65 @@ pub async fn meeting_diarize(
     let mut conn = store.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(db)?;
     let mut meeting = read(&tx, &id)?;
-    if meeting["revision"].as_i64() != Some(revision) {
+    let latest_revision = meeting["revision"].as_i64().ok_or("会议版本无效")?;
+    if latest_revision != revision
+        && (meeting["durationMs"].as_i64().unwrap_or(0) != orig_duration
+            || meeting["audioChunks"].as_i64().unwrap_or(0) != orig_chunks)
+    {
         return Err(CONFLICT.into());
     }
     if updates.is_empty() {
         return Ok(json!({ "meeting": meeting, "assigned": 0 }));
     }
+    let current_segments: HashMap<String, Value> = meeting["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| (text(s, "id").to_owned(), s.clone()))
+        .collect();
+    let mut applied = Vec::new();
     for segment in &updates {
+        let seg_id = text(segment, "id");
+        let Some(latest_seg) = current_segments.get(seg_id) else {
+            continue;
+        };
+        if latest_seg["startMs"] != segment["startMs"] || latest_seg["endMs"] != segment["endMs"] {
+            continue;
+        }
+        if latest_revision != revision && !text(latest_seg, "speaker").is_empty() {
+            continue;
+        }
+        let mut merged = latest_seg.clone();
+        if let Some(obj) = merged.as_object_mut() {
+            if let Some(speaker) = segment.get("speaker") {
+                obj.insert("speaker".into(), speaker.clone());
+                obj.remove("speakerCandidate");
+            } else if let Some(candidate) = segment.get("speakerCandidate") {
+                obj.insert("speakerCandidate".into(), candidate.clone());
+            }
+        }
         tx.execute(
             "UPDATE meeting_segments SET data=?1 WHERE meeting_id=?2 AND id=?3",
-            params![segment.to_string(), id, text(segment, "id")],
+            params![merged.to_string(), id, seg_id],
         )
         .map_err(db)?;
+        applied.push(merged);
     }
-    let assigned = updates
+    if applied.is_empty() {
+        return Ok(json!({ "meeting": meeting, "assigned": 0 }));
+    }
+    let assigned = applied
         .iter()
         .filter(|s| !text(s, "speaker").is_empty())
         .count();
-    let pending = updates
+    let pending = applied
         .iter()
         .filter(|s| !text(s, "speakerCandidate").is_empty())
         .count();
     if assigned > 0 {
         stale_analysis(&mut meeting);
     }
-    write_metadata(&tx, &mut meeting, revision)?;
+    write_metadata(&tx, &mut meeting, latest_revision)?;
     let saved = read(&tx, &id)?;
     tx.commit().map_err(db)?;
     Ok(json!({ "meeting": saved, "assigned": assigned, "pending":pending }))

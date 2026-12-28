@@ -1,5 +1,44 @@
 part of 'main.dart';
 
+Widget _detailGroup(BuildContext context, List<Widget> rows) => PerchPanel(
+  child: Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (var i = 0; i < rows.length; i++) ...[
+        if (i > 0)
+          Container(
+            margin: const EdgeInsets.only(left: 52),
+            height: 1 / MediaQuery.devicePixelRatioOf(context),
+            color: PerchInk.rule.resolveFrom(context),
+          ),
+        rows[i],
+      ],
+    ],
+  ),
+);
+
+Widget _detailLabel(
+  BuildContext context,
+  String label,
+  IconData icon,
+  CupertinoDynamicColor tone,
+) => Row(
+  children: [
+    ColorGlyph(icon, tone, size: 28),
+    const SizedBox(width: 10),
+    Expanded(
+      child: Text(
+        label,
+        style: TextStyle(
+          color: PerchInk.ink.resolveFrom(context),
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    ),
+  ],
+);
+
 RowData blank(int k) {
   final now = DateTime.now().millisecondsSinceEpoch;
   return {
@@ -36,7 +75,7 @@ RowData blank(int k) {
         'notes': '',
         'priority': 'normal',
         'status': 'todo',
-        'sortOrder': 0,
+        'sortOrder': now,
       },
       _ => {
         'revision': 0,
@@ -55,7 +94,9 @@ class Editor extends StatefulWidget {
     required this.k,
     this.item,
     this.recording = false,
+    this.onStartMeeting,
   });
+  final VoidCallback? onStartMeeting;
   final bool recording;
   final Desktop pc;
   final int k;
@@ -68,6 +109,14 @@ class _EditorState extends State<Editor> {
   late final RowData row = {...widget.item ?? blank(widget.k)};
   late final String? owner;
   late final String originalPeople;
+  late final TaskPlan plan;
+  List<RowData> projects = [];
+  bool projectError = false, loadingProjects = true;
+  final scroll = ScrollController();
+  void updateTask(VoidCallback change) => setState(() {
+    if (!uncertain) error = '';
+    change();
+  });
   bool uncertain = false;
   bool busy = false;
   String error = '';
@@ -83,6 +132,11 @@ class _EditorState extends State<Editor> {
   void initState() {
     super.initState();
     owner = widget.pc.owner;
+    if (k == 3) {
+      plan = TaskPlan(row['schedule'], remote: remote);
+      if (row['schedule'] == null) unawaited(localZone());
+      unawaited(loadProjects());
+    }
     title.text = row['title'] ?? '';
     final source = k == 1 ? (row['context'] ?? {}) : row;
     body.text = source[field] ?? '';
@@ -93,6 +147,7 @@ class _EditorState extends State<Editor> {
 
   @override
   void dispose() {
+    scroll.dispose();
     title.dispose();
     body.dispose();
     people.dispose();
@@ -124,15 +179,24 @@ class _EditorState extends State<Editor> {
       if (contextPatch.isNotEmpty) result['context'] = contextPatch;
     } else if (body.text != (old?[field] ?? '')) {
       result[field] = body.text;
+      if (k == 2 && !remote && containsRichText(body.text)) {
+        result['stepsFormat'] = 'html';
+      }
     }
     for (final key in [
       'priority',
       'severity',
       'status',
-      'schedule',
+      if (k == 3) ...['projectId', 'reminder', 'closedWithoutCompletion'],
       'speakerNames',
     ]) {
       if (row[key] != old?[key]) result[key] = row[key];
+    }
+    if (k == 3 && plan.edited) {
+      result['schedule'] = plan.serialize(
+        requireBoth: requireExecutionDates,
+        remind: remind,
+      );
     }
     return result;
   }
@@ -170,7 +234,12 @@ class _EditorState extends State<Editor> {
           result is Map &&
           (path == '/delete'
               ? result['ok'] == true
-              : result['id'] == (localBug ? 'local-bug-$expected' : expected) &&
+              : (result['id'] ==
+                            (localBug ? 'local-bug-$expected' : expected) ||
+                        (creatingExecution &&
+                            result['draftId'] == expected &&
+                            result['id'] is String &&
+                            result['id'].isNotEmpty)) &&
                     result['revision'] is int &&
                     result['revision'] > 0);
       if (!sameDesktop || !valid) throw const FormatException();
@@ -181,7 +250,7 @@ class _EditorState extends State<Editor> {
       if (mounted) {
         setState(() {
           busy = false;
-          uncertain = remote;
+          uncertain = remote || creatingExecution;
           error = '未能确认提交结果，请返回刷新并核对，避免重复操作。';
         });
       }
@@ -191,14 +260,41 @@ class _EditorState extends State<Editor> {
   Future<void> commit(bool remove) async {
     if (!canWrite() || (remove ? !canDelete : locked)) return;
     if (!remove && title.text.trim().isEmpty) {
-      setState(() => error = '请输入标题');
+      setState(() => error = k == 3 ? '请填写任务名称' : '请输入标题');
+      if (scroll.hasClients) scroll.jumpTo(0);
       return;
     }
-    if ((remove || remote) &&
+    if (k == 3 && !remove) {
+      try {
+        if (title.text.trim().length > 160) {
+          throw const FormatException('任务名称不能超过 160 个字符');
+        }
+        if (creatingExecution &&
+            body.text.toLowerCase().contains('data:image/')) {
+          throw const FormatException('创建禅道执行前请先移除本地图片');
+        }
+        if (plan.edited ||
+            creatingExecution ||
+            (remind && row['reminder'] != widget.item?['reminder'])) {
+          plan.serialize(requireBoth: requireExecutionDates, remind: remind);
+        }
+      } on FormatException catch (e) {
+        setState(() => error = e.message);
+        if (scroll.hasClients) scroll.jumpTo(0);
+        return;
+      }
+    }
+    if ((remove || remote || creatingExecution) &&
         !await confirm(
           context,
-          remove ? '确认删除？' : '提交到禅道？',
-          '${remove ? widget.item!["title"] : title.text} · ${remote ? "将同步远端" : "删除后无法恢复"}',
+          remove
+              ? '确认删除？'
+              : creatingExecution
+              ? '在禅道创建执行？'
+              : '提交到禅道？',
+          creatingExecution
+              ? '将在「${project?["name"]}」中创建待做执行「${title.text.trim()}」'
+              : '${remove ? widget.item!["title"] : title.text} · ${remote ? "将同步远端" : "删除后无法恢复"}',
         )) {
       return;
     }
@@ -209,7 +305,11 @@ class _EditorState extends State<Editor> {
             if (widget.item == null) ...row else ...identity,
             ...changes(),
           };
-    await write(remove ? '/delete' : '/save', {'kind': kinds[k], 'item': item});
+    await write(remove ? '/delete' : '/save', {
+      'kind': kinds[k],
+      if (creatingExecution) 'action': 'createExecution',
+      'item': {...item, if (creatingExecution) 'revision': 0},
+    });
   }
 
   bool get uploading => k == 1 && row['mobileUpload']?['finished'] == false;
@@ -219,41 +319,144 @@ class _EditorState extends State<Editor> {
       !uploading &&
       (k == 2 && remote ? row['canDelete'] == true : !locked);
 
-  Widget input(String name, TextEditingController c, {int lines = 1}) =>
-      Padding(
-        padding: const EdgeInsets.only(top: 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              name,
-              style: const TextStyle(
-                color: CupertinoColors.secondaryLabel,
-                fontSize: 14,
-              ),
+  Widget input(String name, TextEditingController c, {int lines = 1}) {
+    final isTitle = c == title;
+    final tone = PerchInk.module(k);
+    final field = CupertinoTextField(
+      controller: c,
+      readOnly: locked || unavailable,
+      decoration: null,
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      minLines: lines,
+      maxLines: lines == 1 ? 1 : null,
+      placeholder: name,
+      placeholderStyle: TextStyle(
+        color: PerchInk.muted.resolveFrom(context),
+        fontSize: isTitle ? 18 : 16,
+      ),
+      style: TextStyle(
+        color: PerchInk.ink.resolveFrom(context),
+        fontSize: isTitle ? 19 : 16,
+        fontWeight: isTitle ? FontWeight.w600 : FontWeight.w400,
+        height: isTitle ? 1.25 : 1.45,
+      ),
+    );
+    return PerchPanel(
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: isTitle ? 9 : 12),
+      child: isTitle
+          ? Row(
+              children: [
+                ColorGlyph(
+                  switch (k) {
+                    1 => CupertinoIcons.mic_fill,
+                    2 => CupertinoIcons.exclamationmark_circle_fill,
+                    3 => CupertinoIcons.checkmark_square_fill,
+                    _ => CupertinoIcons.lightbulb_fill,
+                  },
+                  tone,
+                  size: 36,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Semantics(label: name, child: field),
+                ),
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _detailLabel(
+                  context,
+                  name,
+                  c == people
+                      ? CupertinoIcons.person_2_fill
+                      : CupertinoIcons.doc_text_fill,
+                  tone,
+                ),
+                field,
+              ],
             ),
-            const SizedBox(height: 6),
-            CupertinoTextField(
-              controller: c,
-              readOnly: locked || unavailable,
-              padding: const EdgeInsets.all(13),
-              minLines: lines,
-              maxLines: lines == 1 ? 1 : null,
-              placeholder: name,
-            ),
-          ],
-        ),
-      );
-  Widget choice(String key, Map<Object, String> options) => Padding(
-    padding: const EdgeInsets.only(top: 16),
-    child: CupertinoSlidingSegmentedControl<Object>(
+    );
+  }
+
+  Widget choice(String key, Map<Object, String> options) {
+    final (name, icon, tone) = switch (key) {
+      'priority' => ('优先级', CupertinoIcons.flag_fill, PerchInk.orange),
+      'severity' => (
+        '严重程度',
+        CupertinoIcons.exclamationmark_triangle_fill,
+        PerchInk.coral,
+      ),
+      _ => ('状态', CupertinoIcons.circle_lefthalf_fill, PerchInk.module(k)),
+    };
+    final heading = _detailLabel(context, name, icon, tone);
+    final control = CupertinoSlidingSegmentedControl<Object>(
       groupValue: options.containsKey(row[key]) ? row[key] : null,
-      children: options.map((k, v) => MapEntry(k, Text(v))),
+      backgroundColor: PerchInk.canvas.resolveFrom(context),
+      thumbColor: PerchInk.surface.resolveFrom(context),
+      children: options.map(
+        (id, text) => MapEntry(
+          id,
+          Text(
+            text,
+            style: TextStyle(
+              color: (row[key] == id ? tone : PerchInk.muted).resolveFrom(
+                context,
+              ),
+              fontWeight: row[key] == id ? FontWeight.w600 : FontWeight.w400,
+              fontSize: 14,
+            ),
+          ),
+        ),
+      ),
       onValueChanged: (v) {
         if (!locked && !unavailable && v != null) setState(() => row[key] = v);
       },
-    ),
-  );
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          if (constraints.maxWidth < (key == 'status' ? 315 : 272) * scale) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [heading, const SizedBox(height: 8), control],
+            );
+          }
+          return Row(
+            children: [
+              SizedBox(width: 112.0 * scale.clamp(1.0, 2.0), child: heading),
+              Expanded(child: control),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _notice(String message, {bool warning = false}) {
+    final tone = (warning ? PerchInk.coral : PerchInk.accent).resolveFrom(
+      context,
+    );
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          warning
+              ? CupertinoIcons.exclamationmark_circle_fill
+              : CupertinoIcons.cloud_upload_fill,
+          color: tone,
+          size: 18,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(message, style: TextStyle(fontSize: 14, color: tone)),
+        ),
+      ],
+    );
+  }
+
   Future<void> submit(String label, RowData request) async {
     if (!readyForAction() ||
         !await confirm(context, label, title.text) ||
@@ -321,213 +524,403 @@ class _EditorState extends State<Editor> {
     }
   }
 
-  Future<void> schedule() async {
-    final start = DateTime.tryParse(row['schedule']?['start'] ?? '');
-    var candidate = start == null
-        ? DateTime.now()
-        : DateTime(start.year, start.month, start.day);
-    final selected = await showCupertinoModalPopup<DateTime>(
-      context: context,
-      builder: (c) => CupertinoPopupSurface(
-        child: SizedBox(
-          height: 340,
-          child: SafeArea(
-            child: Column(
-              children: [
-                CupertinoButton(
-                  onPressed: () {
-                    Navigator.pop(c, candidate);
-                  },
-                  child: const Text('确定全天日期'),
-                ),
-                Expanded(
-                  child: CupertinoDatePicker(
-                    mode: CupertinoDatePickerMode.date,
-                    initialDateTime: candidate,
-                    onDateTimeChanged: (v) => candidate = v,
+  // 只允许为已标注的说话人指定姓名，不把候选或未识别段落改成已确认。
+  late final _segments = (row['segments'] as List? ?? const [])
+      .whereType<Map>()
+      .toList();
+  late final _speakerIds = _segments
+      .map((s) => _speakerKey(s['speaker']))
+      .whereType<String>()
+      .toSet();
+  late final _speakerBook = _SpeakerBook(
+    _segments.map(
+      (s) => _speakerKey(s['speaker']) ?? _speakerKey(s['speakerCandidate']),
+    ),
+  );
+  String? _expandedSpeaker;
+
+  Widget _speakerPicker(String id) {
+    final selected = _speakerBook.displayName(row['speakerNames']?[id]);
+    final person = _speakerBook.describe(speaker: id, name: selected);
+    final canEdit = !locked && !unavailable;
+    final expanded = canEdit && _expandedSpeaker == id;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        CupertinoButton(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          onPressed: !canEdit
+              ? null
+              : () => setState(() => _expandedSpeaker = expanded ? null : id),
+          child: Row(
+            children: [
+              Expanded(
+                child: _SpeakerHeading(_speakerBook.describe(speaker: id)),
+              ),
+              if (canEdit || selected != null) ...[
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    selected ?? '选择参会人',
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: (selected == null ? PerchInk.accent : PerchInk.ink)
+                          .resolveFrom(context),
+                    ),
                   ),
                 ),
               ],
-            ),
+              if (canEdit) ...[
+                const SizedBox(width: 6),
+                Icon(
+                  expanded
+                      ? CupertinoIcons.chevron_up
+                      : CupertinoIcons.chevron_down,
+                  size: 14,
+                  color: PerchInk.muted.resolveFrom(context),
+                ),
+              ],
+            ],
           ),
         ),
+        if (expanded)
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: people,
+            builder: (context, value, _) {
+              final names = value.text == originalPeople
+                  ? (row['context']?['participants'] as List? ?? const [])
+                  : value.text.split(RegExp('[、,，]'));
+              final choices = names
+                  .map(_speakerBook.displayName)
+                  .whereType<String>()
+                  .toSet();
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                child: choices.isEmpty
+                    ? Text(
+                        '请先填写参会人',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: PerchInk.muted.resolveFrom(context),
+                        ),
+                      )
+                    : Wrap(
+                        spacing: 8,
+                        runSpacing: 5,
+                        children: [
+                          for (final name in choices)
+                            CupertinoButton(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              minimumSize: const Size(44, 40),
+                              borderRadius: BorderRadius.circular(12),
+                              color:
+                                  (name == selected
+                                          ? person.tone
+                                          : PerchInk.canvas)
+                                      .resolveFrom(context),
+                              onPressed: () {
+                                if (unavailable || locked) return;
+                                setState(() {
+                                  if (name != selected) {
+                                    row['speakerNames'] = {
+                                      ...row['speakerNames'] ?? {},
+                                      id: name,
+                                    };
+                                  }
+                                  _expandedSpeaker = null;
+                                });
+                              },
+                              child: Text(
+                                name,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  color:
+                                      (name == selected
+                                              ? PerchInk.surface
+                                              : PerchInk.ink)
+                                          .resolveFrom(context),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Widget _transcriptSegment(Map segment) {
+    final id = _speakerKey(segment['speaker']);
+    final candidate = _speakerKey(segment['speakerCandidate']);
+    final key = id ?? candidate;
+    final person = _speakerBook.describe(
+      speaker: id,
+      candidate: candidate,
+      name: key == null ? null : row['speakerNames']?[key],
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _SpeakerHeading(person, startMs: segment['startMs'] ?? 0),
+          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.only(left: 35),
+            child: Text(
+              segment['text'] ?? '',
+              style: TextStyle(
+                color: PerchInk.ink.resolveFrom(context),
+                fontSize: 16,
+                height: 1.45,
+              ),
+            ),
+          ),
+        ],
       ),
     );
-    if (selected != null && mounted) {
-      final d = DateTime.utc(selected.year, selected.month, selected.day);
-      final existing = row['schedule'];
-      final end = DateTime.tryParse(existing?['end'] ?? '');
-      final days =
-          existing?['kind'] == 'all_day' && start != null && end != null
-          ? DateTime.utc(end.year, end.month, end.day)
-                .difference(DateTime.utc(start.year, start.month, start.day))
-                .inDays
-          : 1;
-      if (existing?['kind'] == 'all_day' && start == selected) return;
-      setState(
-        () => row['schedule'] = {
-          'kind': 'all_day',
-          'timezone': row['schedule']?['timezone'] ?? 'Asia/Shanghai',
-          'start': d.toIso8601String().substring(0, 10),
-          if (existing == null || end != null || remote)
-            'end': d
-                .add(Duration(days: days > 0 ? days : 1))
-                .toIso8601String()
-                .substring(0, 10),
-        },
-      );
-    }
   }
 
   @override
   Widget build(BuildContext context) => CupertinoPageScaffold(
+    backgroundColor: PerchInk.canvas,
     navigationBar: CupertinoNavigationBar(
-      middle: Text('${widget.item == null ? "新建" : ""}${labels[k]}'),
+      backgroundColor: PerchInk.solid(context) ? PerchInk.surface : null,
+      middle: Text(
+        k == 3 && widget.item != null
+            ? '任务详情'
+            : '${widget.item == null ? "新建" : ""}${labels[k]}',
+      ),
       trailing: locked
           ? null
           : CupertinoButton(
               padding: EdgeInsets.zero,
               onPressed: unavailable ? null : () => commit(false),
-              child: const Text('保存'),
+              child: const Text(
+                '保存',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
     ),
     child: SafeArea(
       child: ListView(
-        padding: const EdgeInsets.all(18),
+        controller: scroll,
+        padding: EdgeInsets.fromLTRB(
+          MediaQuery.sizeOf(context).width < 360 ? 12 : 16,
+          12,
+          MediaQuery.sizeOf(context).width < 360 ? 12 : 16,
+          20,
+        ),
         children: [
-          if (remote) const Text('禅道'),
-          if (uploading) const Text('录音上传中，完成后可删除会议。'),
-          if (busy) const CupertinoActivityIndicator(),
-          if (error.isNotEmpty)
-            Text(
-              error,
-              style: const TextStyle(color: CupertinoColors.systemRed),
-            ),
-          input('标题', title),
-          if (k == 1 && !widget.recording && (row['durationMs'] ?? 0) > 0)
-            Playback(widget.pc, row),
-          if (k == 3 && !locked)
-            CupertinoButton(
-              onPressed: unavailable ? null : schedule,
-              child: Text('全天排期 · ${row['schedule']?['start'] ?? '选择日期'}'),
-            ),
-          if (k == 4 &&
-              widget.item != null &&
-              !locked &&
-              row['taskId'] == null &&
-              row['convertedAt'] == null)
-            CupertinoButton(
-              onPressed: unavailable
-                  ? null
-                  : () => submit('按已保存内容转为本地任务？', {
-                      'kind': 'task',
-                      'item': {
-                        ...blank(3),
-                        'id': row['id'],
-                        'title': widget.item!['title'],
-                        'notes': widget.item!['description'],
-                        'priority': widget.item!['priority'],
-                        'requirementOrigin': {'revision': row['revision']},
-                      },
-                    }),
-              child: const Text('转为我的任务'),
-            ),
-          if (k == 2 && remote && !locked)
-            Wrap(
-              children: [
-                for (final entry in <String, String>{
-                  if (row['status'] == 'active' && row['confirmed'] == false)
-                    'confirm': '确认 BUG',
-                  if (row['status'] != 'closed') 'assign': '指派',
-                  if (row['status'] == 'active') 'resolve': '已修复 · trunk',
-                  if (row['status'] == 'resolved') 'close': '关闭',
-                  if (row['status'] != 'active') 'activate': '激活',
-                }.entries)
-                  CupertinoButton(
-                    onPressed: unavailable
-                        ? null
-                        : () => transition(entry.key, entry.value),
-                    child: Text(entry.value),
-                  ),
-              ],
-            ),
-          if (k == 1)
-            for (final speaker in <String>{
-              for (final seg in row['segments'] ?? [])
-                if (seg['speaker'] is String) seg['speaker'],
-            })
-              CupertinoButton(
-                onPressed: unavailable || locked
+          for (final section in <Widget>[
+            if (uploading) _notice('录音上传中，完成后可删除会议。'),
+            if (busy) const CupertinoActivityIndicator(),
+            if (error.isNotEmpty) _notice(error, warning: true),
+            input(k == 3 ? '任务名称' : '标题', title),
+            if (k == 1 &&
+                widget.onStartMeeting != null &&
+                !uploading &&
+                !locked &&
+                row['mobileUpload'] == null &&
+                (row['audioChunks'] ?? 0) == 0 &&
+                (row['segments'] as List?)?.isNotEmpty != true)
+              CupertinoButton.filled(
+                onPressed: unavailable
                     ? null
-                    : () async {
-                        final name = await pick('对应参会人', {
-                          for (final person in people.text.split(
-                            RegExp('[、,，]'),
-                          ))
-                            if (person.trim().isNotEmpty)
-                              person.trim(): person.trim(),
-                        });
-                        if (name != null && mounted) {
-                          setState(
-                            () => row['speakerNames'] = {
-                              ...row['speakerNames'] ?? {},
-                              speaker: name,
-                            },
-                          );
-                        }
+                    : () {
+                        if (!readyForAction()) return;
+                        widget.onStartMeeting!();
+                        Navigator.pop(context, false);
                       },
-                child: Text(
-                  '$speaker · ${row['speakerNames']?[speaker] ?? "选择参会人"}',
+                child: const Text('开始实时转录'),
+              ),
+            if (k == 1 && !widget.recording && (row['durationMs'] ?? 0) > 0)
+              Playback(widget.pc, row),
+            if (k == 3) taskFields(),
+            if (k == 4 &&
+                widget.item != null &&
+                !locked &&
+                row['taskId'] == null &&
+                row['convertedAt'] == null)
+              CupertinoButton(
+                onPressed: unavailable
+                    ? null
+                    : () => submit('按已保存内容转为本地任务？', {
+                        'kind': 'task',
+                        'item': {
+                          ...blank(3),
+                          'id': row['id'],
+                          'title': widget.item!['title'],
+                          'notes': widget.item!['description'],
+                          'priority': widget.item!['priority'],
+                          'requirementOrigin': {'revision': row['revision']},
+                        },
+                      }),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 11,
+                  horizontal: 14,
+                ),
+                color: PerchInk.blue
+                    .resolveFrom(context)
+                    .withValues(alpha: .10),
+                borderRadius: BorderRadius.circular(14),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      CupertinoIcons.checkmark_square_fill,
+                      color: PerchInk.blue.resolveFrom(context),
+                      size: 19,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        '转为我的任务',
+                        style: TextStyle(
+                          color: PerchInk.blue.resolveFrom(context),
+                          fontWeight: FontWeight.w600,
+                          fontSize: 15,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-
-          if (k == 1) input('参会人（用顿号分隔）', people),
-          if (k == 3)
-            choice('status', const {
-              'todo': '待办',
-              'doing': '进行中',
-              'suspended': '暂停',
-              'done': '完成',
-            }),
-          if (k >= 3)
-            choice('priority', const {'low': '低', 'normal': '普通', 'high': '高'}),
-          if (k == 2) ...[
-            if (!remote && widget.item != null)
-              choice('status', const {
-                'active': '待解决',
-                'resolved': '已解决',
-                'closed': '已关闭',
-              }),
-            for (final key in ['priority', 'severity']) ...[
-              const SizedBox(height: 12),
-              Text(key == 'priority' ? '优先级' : '严重程度'),
-              choice(key, const {1: '1', 2: '2', 3: '3', 4: '4'}),
+            if (k == 2 && remote && !locked)
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final entry in <String, String>{
+                    if (row['status'] == 'active' && row['confirmed'] == false)
+                      'confirm': '确认 BUG',
+                    if (row['status'] != 'closed') 'assign': '指派',
+                    if (row['status'] == 'active') 'resolve': '已修复 · trunk',
+                    if (row['status'] == 'resolved') 'close': '关闭',
+                    if (row['status'] != 'active') 'activate': '激活',
+                  }.entries)
+                    CupertinoButton(
+                      onPressed: unavailable
+                          ? null
+                          : () => transition(entry.key, entry.value),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 10,
+                        horizontal: 14,
+                      ),
+                      borderRadius: BorderRadius.circular(14),
+                      color: PerchInk.surface.resolveFrom(context),
+                      child: Text(
+                        entry.value,
+                        style: TextStyle(
+                          color: PerchInk.accent.resolveFrom(context),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            if (k == 1) input('参会人（用顿号分隔）', people),
+            if (k == 1 && _speakerIds.isNotEmpty)
+              _detailGroup(context, [
+                for (final id in _speakerIds) _speakerPicker(id),
+              ]),
+            if (k == 4)
+              _detailGroup(context, [choice('priority', _priorities)]),
+            if (k == 2)
+              _detailGroup(context, [
+                if (!remote && widget.item != null)
+                  choice('status', const {
+                    'active': '待解决',
+                    'resolved': '已解决',
+                    'closed': '已关闭',
+                  }),
+                for (final key in ['priority', 'severity'])
+                  choice(key, const {1: '1', 2: '2', 3: '3', 4: '4'}),
+              ]),
+            if (k == 1)
+              input('会议笔记', body, lines: 5)
+            else
+              RichBodyField(
+                kind: switch (k) {
+                  2 => BodyKind.bug,
+                  3 => BodyKind.task,
+                  _ => BodyKind.requirement,
+                },
+                pc: widget.pc,
+                row: row,
+                controller: body,
+                readOnly: locked || unavailable,
+              ),
+            if (row['analysis'] != null)
+              PerchPanel(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _detailLabel(
+                      context,
+                      '会议纪要',
+                      CupertinoIcons.text_badge_checkmark,
+                      PerchInk.teal,
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      row['analysis']['summary'] ?? '',
+                      style: TextStyle(
+                        color: PerchInk.ink.resolveFrom(context),
+                        fontSize: 16,
+                        height: 1.45,
+                      ),
+                    ),
+                    for (final a in row['analysis']['actionItems'] ?? [])
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          '• ${a["task"]}',
+                          style: TextStyle(
+                            fontSize: 15,
+                            height: 1.4,
+                            color: PerchInk.ink.resolveFrom(context),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            if (k == 1 && _segments.isNotEmpty) ...[
+              _detailLabel(
+                context,
+                '逐字稿',
+                CupertinoIcons.captions_bubble_fill,
+                PerchInk.teal,
+              ),
+              for (final segment in _segments) _transcriptSegment(segment),
             ],
-          ],
-          input(['', '会议笔记', '复现步骤', '任务备注', '需求描述'][k], body, lines: 5),
-          if (row['analysis'] != null) ...[
-            const SizedBox(height: 18),
-            const Text('会议纪要'),
-            Text(row['analysis']['summary'] ?? ''),
-            for (final a in row['analysis']['actionItems'] ?? [])
-              Text('• ${a["task"]}'),
-          ],
-          if (k == 1)
-            for (final s in row['segments'] ?? [])
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
+            if (canDelete)
+              CupertinoButton(
+                onPressed: unavailable ? null : () => commit(true),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                color: PerchInk.surface.resolveFrom(context),
+                borderRadius: BorderRadius.circular(14),
                 child: Text(
-                  '${clock((s["startMs"] ?? 0) ~/ 1000)}  ${s["speaker"] ?? ""}\n${s["text"]}',
+                  '删除${labels[k]}',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w500,
+                    color: CupertinoColors.systemRed.resolveFrom(context),
+                  ),
                 ),
               ),
-          if (canDelete)
-            CupertinoButton(
-              onPressed: unavailable ? null : () => commit(true),
-              child: Text(
-                '删除${labels[k]}',
-                style: const TextStyle(color: CupertinoColors.systemRed),
-              ),
-            ),
+          ])
+            Padding(padding: const EdgeInsets.only(bottom: 12), child: section),
         ],
       ),
     ),

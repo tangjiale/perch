@@ -303,6 +303,7 @@ function App() {
               key={path}
               aria-label={label}
               title={sidebarCollapsed ? label : undefined}
+              data-recording={path === "/meetings" && meetingRecording ? "true" : undefined}
               onClick={() => setSearch("")}
             >
               <Icon size={18} />
@@ -437,7 +438,6 @@ function App() {
                     : ""
             }
           >
-            <ErrorBoundary resetKey={`${info.workspaceId}:${location.pathname}`}>
             <Suspense
               fallback={
                 <div className="empty" role="status">
@@ -446,22 +446,25 @@ function App() {
               }
             >
               {meetingsVisited && (
-                <div className="meeting-route-view" hidden={location.pathname !== "/meetings"}>
-                  <Meetings
-                    key={instanceKey}
-                    data={data}
-                    workspaceId={info.workspaceId}
-                    notify={notify}
-                    mobileVersion={mobileMeetingsVersion}
-                    onRecordingChange={setMeetingRecording}
-                    onTasksChanged={refetch}
-                    onOpenTask={(id) => navigate(`/tasks?taskId=${encodeURIComponent(id)}`)}
-                  />
-                </div>
+                <ErrorBoundary resetKey={info.workspaceId}>
+                  <div className="meeting-route-view" hidden={location.pathname !== "/meetings"}>
+                    <Meetings
+                      key={instanceKey}
+                      data={data}
+                      workspaceId={info.workspaceId}
+                      notify={notify}
+                      mobileVersion={mobileMeetingsVersion}
+                      onRecordingChange={setMeetingRecording}
+                      onTasksChanged={refetch}
+                      onOpenTask={(id) => navigate(`/tasks?taskId=${encodeURIComponent(id)}`)}
+                    />
+                  </div>
+                </ErrorBoundary>
               )}
               {location.pathname !== "/meetings" && (
-                <div className="route-stage" key={location.pathname}>
-                  <Routes>
+                <ErrorBoundary resetKey={`${info.workspaceId}:${location.pathname}`}>
+                  <div className="route-stage" key={location.pathname}>
+                    <Routes>
                 <Route path="/meetings" element={null} />
                 <Route
                   path="/"
@@ -570,10 +573,10 @@ function App() {
                   }
                 />
                   </Routes>
-                </div>
+                  </div>
+                </ErrorBoundary>
               )}
             </Suspense>
-            </ErrorBoundary>
           </main>
         )}
         <footer className="statusbar">

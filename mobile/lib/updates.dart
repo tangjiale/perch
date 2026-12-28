@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'perch_ui.dart';
 
 const _repo = 'tangjiale/perch';
 const _limit = 200 * 1024 * 1024;
@@ -271,10 +272,12 @@ class UpdatePage extends StatelessWidget {
             padding: const EdgeInsets.all(24),
             children: [
               const SizedBox(height: 24),
-              const Icon(
-                CupertinoIcons.arrow_down_circle_fill,
-                size: 60,
-                color: CupertinoColors.systemBlue,
+              const Center(
+                child: ColorGlyph(
+                  CupertinoIcons.arrow_down_circle_fill,
+                  PerchInk.accent,
+                  size: 76,
+                ),
               ),
               const SizedBox(height: 14),
               Text(
@@ -286,29 +289,73 @@ class UpdatePage extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 12),
-              Text(u.message, textAlign: TextAlign.center),
-              if (u.busy)
+              Text(
+                u.message,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: PerchInk.muted.resolveFrom(context),
+                  fontSize: 15,
+                ),
+              ),
+              if (u.progress != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 12,
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: PerchInk.rule.resolveFrom(context),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(begin: 0, end: u.progress!),
+                      duration: PerchMotion.duration(context, 150),
+                      builder: (context, fraction, child) =>
+                          FractionallySizedBox(
+                            widthFactor: fraction,
+                            alignment: Alignment.centerLeft,
+                            child: Container(
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: PerchInk.teal.resolveFrom(context),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                            ),
+                          ),
+                    ),
+                  ),
+                )
+              else if (u.busy)
                 const Padding(
                   padding: EdgeInsets.all(12),
                   child: CupertinoActivityIndicator(),
                 ),
               if (item != null) ...[
                 const SizedBox(height: 22),
-                Text(
-                  'GitHub 正式版 ${item.version} · ${(item.bytes / 1048576).toStringAsFixed(1)} MB',
+                PerchPanel(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'GitHub 正式版 ${item.version} · ${(item.bytes / 1048576).toStringAsFixed(1)} MB',
+                      ),
+                      if (item.notes.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          child: Text(
+                            item.notes,
+                            style: const TextStyle(fontSize: 15),
+                          ),
+                        ),
+                      if (Platform.isIOS)
+                        const Text(
+                          '此 IPA 未签名。下载后可通过隔空投送发送到 Mac，使用原 Apple 账号重新签名并覆盖安装。请勿卸载栖点。',
+                        ),
+                    ],
+                  ),
                 ),
-                if (item.notes.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    child: Text(
-                      item.notes,
-                      style: const TextStyle(fontSize: 15),
-                    ),
-                  ),
-                if (Platform.isIOS)
-                  const Text(
-                    '此 IPA 未签名。下载后可通过隔空投送发送到 Mac，使用原 Apple 账号重新签名并覆盖安装。请勿卸载栖点。',
-                  ),
                 const SizedBox(height: 18),
                 CupertinoButton.filled(
                   onPressed: u.busy

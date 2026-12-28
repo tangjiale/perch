@@ -5,7 +5,12 @@ import android.app.*
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.ResultReceiver
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -34,8 +39,29 @@ class MainActivity : FlutterActivity() {
                     requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7021)
                     return@setMethodCallHandler
                 }
-                "start" -> if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-                "update" -> startService(intent)
+                "start" -> {
+                    // 系统受理启动和麦克风前台服务真正就绪是两个时刻。
+                    val ready = object : ResultReceiver(Handler(Looper.getMainLooper())) {
+                        override fun onReceiveResult(code: Int, data: Bundle?) {
+                            if (code == RESULT_OK) {
+                                result.success(data?.getBoolean("controls") == true)
+                            } else {
+                                result.error("foreground", "无法启动后台录音服务", null)
+                            }
+                        }
+                    }
+                    intent.putExtra("ready", ready)
+                    try {
+                        val service = if (Build.VERSION.SDK_INT >= 26) {
+                            startForegroundService(intent)
+                        } else startService(intent)
+                        if (service == null) ready.send(RESULT_CANCELED, null)
+                    } catch (_: RuntimeException) {
+                        ready.send(RESULT_CANCELED, null)
+                    }
+                    return@setMethodCallHandler
+                }
+                "update", "heartbeat" -> startService(intent)
                 "reset", "stop" -> stopService(intent)
                 else -> return@setMethodCallHandler result.notImplemented()
             }
@@ -53,7 +79,10 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         updates?.close()
         updates = null
-        if (RecordingService.bridge === channel) RecordingService.bridge = null
+        if (RecordingService.bridge === channel) {
+            RecordingService.bridge = null
+            stopService(Intent(this, RecordingService::class.java))
+        }
         channel?.setMethodCallHandler(null)
         super.cleanUpFlutterEngine(flutterEngine)
     }
@@ -66,49 +95,98 @@ class RecordingService : Service() {
         private const val FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     }
     private var session: String? = null
+    private var recording = false
+    private val cpu by lazy {
+        getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Perch:MeetingCapture")
+            .apply { setReferenceCounted(false) }
+    }
+
+    // 仅维持 CPU 处理音频，不点亮屏幕。以真实采样进度续期，采集卡住也会到期。
+    private fun capture(active: Boolean) {
+        recording = active
+        if (active) cpu.acquire(5 * 60_000L)
+        else if (cpu.isHeld) cpu.release()
+    }
+
+    override fun onDestroy() {
+        capture(false)
+        session = null
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val id = intent?.getStringExtra("id") ?: return START_NOT_STICKY
-        if (intent.action == "start") session = id
-        if (session == null || bridge == null) {
-            stopSelf()
+        @Suppress("DEPRECATION")
+        val ready = intent?.getParcelableExtra<ResultReceiver>("ready")
+        val id = intent?.getStringExtra("id")
+        if (id.isNullOrEmpty() || bridge == null || intent == null) {
+            ready?.send(Activity.RESULT_CANCELED, null)
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (session != id) return START_NOT_STICKY
+        if (intent.action == "start") session = id
+        if (session != id) {
+            if (session == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         when (val action = intent.action) {
             "pause", "resume", "stop" -> bridge?.invokeMethod(action, id)
+            "heartbeat" -> if (recording) capture(true)
             "start", "update" -> {
                 val paused = intent.getBooleanExtra("paused", false)
                 val seconds = intent.getIntExtra("seconds", 0)
-                val builder = if (Build.VERSION.SDK_INT >= 26) {
-                    getSystemService(NotificationManager::class.java).createNotificationChannel(
-                        NotificationChannel(CHANNEL, "会议录音", NotificationManager.IMPORTANCE_LOW))
-                    Notification.Builder(this, CHANNEL)
-                } else {
-                    @Suppress("DEPRECATION")
-                    Notification.Builder(this)
+                try {
+                    showControls(id, paused, seconds)
+                    capture(!paused)
+                    val manager = getSystemService(NotificationManager::class.java)
+                    val visible = (Build.VERSION.SDK_INT < 24 || manager.areNotificationsEnabled()) &&
+                        (Build.VERSION.SDK_INT < 26 ||
+                            manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE)
+                    ready?.send(Activity.RESULT_OK, Bundle().apply { putBoolean("controls", visible) })
+                } catch (_: RuntimeException) {
+                    ready?.send(Activity.RESULT_CANCELED, null)
+                    if (action == "start") {
+                        capture(false)
+                        stopSelf(startId)
+                    }
                 }
-                fun button(action: String, title: String): Notification.Action {
-                    val command = Intent(this, RecordingService::class.java)
-                        .setAction(action).putExtra("id", id)
-                        .setData(android.net.Uri.parse("perch-record://action/$id"))
-                    return Notification.Action.Builder(null as android.graphics.drawable.Icon?, title,
-                        PendingIntent.getService(this, 0, command, FLAGS)).build()
-                }
-                val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                val elapsed = "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
-                val notification = builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                    .setContentTitle(if (paused) "录音已暂停 · $elapsed" else "会议录音中")
-                    .setContentIntent(PendingIntent.getActivity(this, 0, open, FLAGS))
-                    .setOngoing(true).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PUBLIC)
-                    .setWhen(System.currentTimeMillis() - seconds * 1000L)
-                    .setShowWhen(!paused).setUsesChronometer(!paused)
-                    .addAction(if (paused) button("resume", "继续") else button("pause", "暂停"))
-                    .addAction(button("stop", "结束")).build()
-                startForeground(7022, notification)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun showControls(id: String, paused: Boolean, seconds: Int) {
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL, "会议录音", NotificationManager.IMPORTANCE_LOW))
+            Notification.Builder(this, CHANNEL)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        fun button(action: String, title: String): Notification.Action {
+            val command = Intent(this, RecordingService::class.java)
+                .setAction(action).putExtra("id", id)
+                .setData(android.net.Uri.parse("perch-record://action/$id"))
+            return Notification.Action.Builder(null as android.graphics.drawable.Icon?, title,
+                PendingIntent.getService(this, 0, command, FLAGS)).build()
+        }
+        val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val elapsed = "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
+        builder.setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setContentTitle(if (paused) "录音已暂停 · $elapsed" else "会议录音中")
+            .setContentIntent(PendingIntent.getActivity(this, 0, open, FLAGS))
+            .setOngoing(true).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setWhen(System.currentTimeMillis() - seconds * 1000L)
+            .setShowWhen(!paused).setUsesChronometer(!paused)
+            .addAction(if (paused) button("resume", "继续") else button("pause", "暂停"))
+            .addAction(button("stop", "结束"))
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        startForeground(7022, builder.build())
     }
 }

@@ -16,7 +16,7 @@ struct RecordingAttributes: ActivityAttributes {
 struct RecordingCommand: LiveActivityIntent {
     static var title: LocalizedStringResource = "控制会议录音"
     static var isDiscoverable: Bool { false }
-    @MainActor static var send: ((String, String) async -> Void)?
+    @MainActor static var send: (@MainActor (String, String) async -> Void)?
 
     @Parameter(title: "本次录音") var session: String
     @Parameter(title: "操作") var command: String

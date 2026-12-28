@@ -1,5 +1,5 @@
 //! 用有限长度的滚动音频判断发言区间，整个录音会话内复用说话人编号。
-use super::{Events, Session, SAMPLE_RATE};
+use super::{Events, Transcript, SAMPLE_RATE};
 use crate::{
     meeting_speech,
     meetings::speaker_profiles::{embedding, matching_name, normalize, VoiceProfile},
@@ -8,7 +8,10 @@ use sherpa_onnx::{OfflineSpeakerDiarization, RecognizerResult, SpeakerEmbeddingE
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::Ordering, mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -58,13 +61,16 @@ pub(super) fn word_times(text: &str, result: &RecognizerResult, elapsed_ms: i64)
             // 模型的文字与 token 无法可靠对应时保留原文。
             return Vec::new();
         };
-        let ms = ((start + time) * 1000.0).round() as i64;
+        let raw_ms = ((start + time) * 1000.0).round() as i64;
         if remaining[..relative].chars().any(char::is_alphanumeric)
             || !time.is_finite()
-            || ms < 0
-            || ms > elapsed_ms
-            || words.last().is_some_and(|word| word.ms > ms)
+            || raw_ms < 0
+            || raw_ms > elapsed_ms + 500
         {
+            return Vec::new();
+        }
+        let ms = raw_ms.min(elapsed_ms);
+        if words.last().is_some_and(|word| word.ms > ms) {
             return Vec::new();
         }
         let byte = cursor + relative;
@@ -97,6 +103,14 @@ struct Window {
     end_ms: i64,
     samples: Vec<f32>,
     final_window: bool,
+}
+
+// 语音窗口与声纹比对共用一套实现。桌面主动推事件，手机通过游标拉取。
+pub(super) struct SpeakerTarget {
+    pub profiles: Arc<Mutex<Arc<[VoiceProfile]>>>,
+    pub result: Arc<Mutex<Transcript>>,
+    pub cancelled: Arc<AtomicBool>,
+    pub events: Option<Events>,
 }
 
 pub(super) struct Worker {
@@ -142,16 +156,19 @@ impl ReplaySpeakers {
 }
 
 impl Worker {
-    pub fn start(path: PathBuf, session: Arc<Session>, events: Events, last_id: u32) -> Self {
+    pub fn start(path: PathBuf, session: SpeakerTarget, last_id: u32) -> Self {
         let (tx, rx) = watch::channel(None);
         let (done, finished) = mpsc::channel();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            if let Err(error) = run(path, &session, &events, last_id, rx, runtime) {
+            if let Err(error) = run(path, &session, last_id, rx, runtime) {
                 if let Ok(mut current) = session.result.lock() {
                     current.speaker_settled_ms = None;
+                    current.speaker_failed = true;
                 }
-                events.send("speakerError", &error);
+                if let Some(events) = &session.events {
+                    events.send("speakerError", &error);
+                }
             }
             let _ = done.send(());
         });
@@ -199,8 +216,7 @@ impl Worker {
 
 fn run(
     path: PathBuf,
-    session: &Session,
-    events: &Events,
+    session: &SpeakerTarget,
     last_id: u32,
     mut rx: watch::Receiver<Option<Arc<Window>>>,
     runtime: tokio::runtime::Handle,
@@ -229,12 +245,19 @@ fn run(
         let settled = (!window.final_window).then_some(confirmed_ms);
         let advanced = current.speaker_settled_ms != settled;
         current.speaker_settled_ms = settled;
-        let names_changed = current.recognized_names != names;
-        current.recognized_names = names;
+        let mut names_changed = false;
+        for (speaker, name) in names {
+            if current.recognized_names.get(&speaker) != Some(&name) {
+                current.recognized_names.insert(speaker, name);
+                names_changed = true;
+            }
+        }
         if (changed || advanced || names_changed)
             && (!current.segments.is_empty() || current.partial.is_some())
         {
-            events.preview(&current);
+            if let Some(events) = &session.events {
+                events.preview(&current);
+            }
         }
         if window.final_window {
             break;
@@ -415,7 +438,7 @@ impl Roster {
             return Some(profile.id);
         }
         // 短声纹可复用已知编号，创建新编号则需要更长的稳定发言。
-        if duration_ms < MIN_NEW_SPEAKER_MS || best.1 > 0.40 || self.voices.len() >= MAX_SPEAKERS {
+        if duration_ms < MIN_NEW_SPEAKER_MS || best.1 > 0.48 || self.voices.len() >= MAX_SPEAKERS {
             return None;
         }
         self.last_id = self.last_id.checked_add(1)?;

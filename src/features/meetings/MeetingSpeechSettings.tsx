@@ -132,13 +132,13 @@ function ModelUninstall({ model, name, status, disabled, busy, onBusyChange, onU
         <Modal title={`卸载 ${name}？`} busy={busy} onClose={close}>
           <p>将删除此模型的本地文件。再次使用时可重新下载。</p>
           {error && <p className="error" role="alert">{error}</p>}
-          <footer>
+          <div className="modal-actions">
             <button type="button" disabled={busy} onClick={close}>取消</button>
             <button type="button" className="danger" disabled={busy || disabled || !status?.canUninstall}
               onClick={() => void confirm()}>
               {busy ? "正在卸载…" : "确认卸载"}
             </button>
-          </footer>
+          </div>
         </Modal>
       )}
     </>

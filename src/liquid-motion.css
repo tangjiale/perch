@@ -380,6 +380,18 @@ html[data-theme="dark"] .sidebar-bottom > a.active {
   right: 11px;
 }
 
+.sidebar.collapsed nav a[data-recording="true"]::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: 11px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #d94646;
+  box-shadow: 0 0 0 2px var(--lg-sidebar-bg, transparent);
+}
+
 .sidebar-bottom {
   padding-top: 8px;
 }
@@ -945,6 +957,7 @@ html[data-theme="dark"] .mail-draft-row:hover {
 }
 
 .meeting-list-item.active,
+.meeting-list-item.selected,
 .mail-message-item.active {
   background: var(--lg-pill-active-bg);
   box-shadow:
@@ -953,6 +966,7 @@ html[data-theme="dark"] .mail-draft-row:hover {
 }
 
 html[data-theme="dark"] .meeting-list-item.active,
+html[data-theme="dark"] .meeting-list-item.selected,
 html[data-theme="dark"] .mail-message-item.active {
   box-shadow:
     0 4px 12px rgba(0, 0, 0, 0.28),

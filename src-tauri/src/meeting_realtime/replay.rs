@@ -131,7 +131,10 @@ pub(crate) async fn meeting_local_preview(
             &worker,
             &state.store,
             &path,
-            speakers.as_deref(),
+            speakers
+                .as_deref()
+                .map(speakers::ReplaySpeakers::load)
+                .transpose()?,
             |percent| {
                 let _ = on_progress.send(percent);
             },
@@ -213,7 +216,7 @@ fn transcribe(
     job: &Replay,
     store: &Mutex<Store>,
     path: &Path,
-    speaker_path: Option<&Path>,
+    mut speaker: Option<speakers::ReplaySpeakers>,
     progress: impl Fn(u8),
 ) -> Result<Preview, String> {
     let (duration, profiles) = {
@@ -225,7 +228,7 @@ fn transcribe(
             .as_i64()
             .filter(|d| *d > 0)
             .ok_or("会议尚无录音")?;
-        let profiles = if speaker_path.is_some() {
+        let profiles = if speaker.is_some() {
             speaker_profiles::recognition_profiles(&conn, &job.workspace)?
         } else {
             Arc::from([])
@@ -234,9 +237,6 @@ fn transcribe(
     };
     let _guard = meeting_speech::model_read_lock(path)?;
     let mut decode = batch_decoder(job.model, path)?;
-    let mut speaker = speaker_path
-        .map(speakers::ReplaySpeakers::load)
-        .transpose()?;
     let mut offset = 0;
     let mut segments = Vec::new();
     let mut bytes = 0;
@@ -293,13 +293,7 @@ fn transcribe(
                 }
                 let start = start + from;
                 let end = end + from;
-                let speaker = turns
-                    .iter()
-                    .find(|t| {
-                        let overlap = t.end_ms.min(end) - t.start_ms.max(start);
-                        overlap >= 300 && overlap * 2 > end - start
-                    })
-                    .map(|t| speaker_key(t.speaker));
+                let speaker = dominant_speaker(&turns, start, end).map(speaker_key);
                 segments.push(TranscriptEntry {
                     id: format!("replay:{}:{}", job.request, segments.len()),
                     start_ms: start + offset,
@@ -370,13 +364,40 @@ pub(crate) fn transcribe_upload(
     };
     job.model.check_supported()?;
     let path = meeting_speech::model_path(app, job.model)?;
-    let speakers = diarize
-        .then(|| meeting_speech::speaker_model_path(app))
-        .transpose()?;
-    let preview = transcribe(&job, &state.store, &path, speakers.as_deref(), |_| {})?;
+    // 自动收尾时说话人模型不可用仍须保留文字，手动重转保持原有的严格校验。
+    let speaker = if diarize {
+        meeting_speech::speaker_model_path(app)
+            .and_then(|p| speakers::ReplaySpeakers::load(&p))
+            .ok()
+    } else {
+        None
+    };
+    let preview = transcribe(&job, &state.store, &path, speaker, |_| {})?;
     let store = state.store.lock().map_err(|_| CHANGED)?;
     job.commit(&store, &preview)?;
     Ok(true)
+}
+
+fn dominant_speaker(turns: &[Turn], start: i64, end: i64) -> Option<u32> {
+    if end <= start {
+        return None;
+    }
+    let mut totals = HashMap::<u32, i64>::new();
+    for turn in turns {
+        let overlap = turn.end_ms.min(end) - turn.start_ms.max(start);
+        if overlap > 0 {
+            *totals.entry(turn.speaker).or_insert(0) += overlap;
+        }
+    }
+    let (&best_id, &best_time) = totals.iter().max_by_key(|(_, time)| *time)?;
+    let other_max = totals
+        .iter()
+        .filter(|(&id, _)| id != best_id)
+        .map(|(_, &time)| time)
+        .max()
+        .unwrap_or(0);
+    (best_time >= 300 && best_time * 2 > end - start && other_max * 3 < best_time)
+        .then_some(best_id)
 }
 
 type BatchDecoder =
@@ -472,6 +493,21 @@ mod tests {
         (temp, Mutex::new(store), job)
     }
     #[test]
+    fn dominant_speaker_sums_turns_across_breathing_pauses() {
+        let turns = vec![
+            Turn { start_ms: 0, end_ms: 6_000, speaker: 1 },
+            Turn { start_ms: 6_400, end_ms: 13_000, speaker: 1 },
+            Turn { start_ms: 13_400, end_ms: 23_000, speaker: 1 },
+        ];
+        assert_eq!(dominant_speaker(&turns, 0, 24_000), Some(1));
+        let mixed = vec![
+            Turn { start_ms: 0, end_ms: 11_000, speaker: 1 },
+            Turn { start_ms: 11_000, end_ms: 20_000, speaker: 2 },
+        ];
+        assert_eq!(dominant_speaker(&mixed, 0, 20_000), None);
+    }
+
+    #[test]
     fn sensevoice_replacement_is_atomic() {
         let (_temp, store, job) = fixture(vec![0; 64000]);
         let store = store.lock().unwrap();
@@ -514,7 +550,14 @@ mod tests {
             .flat_map(|x| ((x * 32767.) as i16).to_le_bytes())
             .collect();
         let (_temp, store, job) = fixture(pcm);
-        let preview = transcribe(&job, &store, &dir, Some(&dir), |_| {}).unwrap();
+        let preview = transcribe(
+            &job,
+            &store,
+            &dir,
+            Some(speakers::ReplaySpeakers::load(&dir).unwrap()),
+            |_| {},
+        )
+        .unwrap();
         let speakers = preview
             .segments
             .iter()

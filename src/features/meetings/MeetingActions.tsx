@@ -38,11 +38,13 @@ export default function MeetingActions({
       </div>
     );
   const linkedTasks = new Map(tasks.map((task) => [task.id, task]));
+  const hasLinkedTask = (action: Action) =>
+    Boolean(action.taskId && linkedTasks.has(action.taskId));
   const isClosed = (action: Action) =>
     !!(action.taskId && linkedTasks.get(action.taskId)?.closedWithoutCompletion);
   const isComplete = (action: Action) =>
-    action.taskId
-      ? linkedTasks.get(action.taskId)?.status === "done" && !isClosed(action)
+    hasLinkedTask(action)
+      ? linkedTasks.get(action.taskId!)?.status === "done" && !isClosed(action)
       : !!action.completed;
   const incomplete = actions.filter((action) => !isClosed(action) && !isComplete(action)).length;
   return (
@@ -76,9 +78,9 @@ export default function MeetingActions({
                 disabled ||
                 !!meeting.analysis?.stale ||
                 !action.id ||
-                !!action.taskId
+                hasLinkedTask(action)
               }
-              title={action.taskId ? "请在我的任务中管理任务状态" : undefined}
+              title={hasLinkedTask(action) ? "请在我的任务中管理任务状态" : undefined}
               onChange={(event) => onComplete(action, event.target.checked)}
             />
             <div className="meeting-action-copy">
@@ -86,14 +88,14 @@ export default function MeetingActions({
               <div className="meeting-action-meta">
                 <span>负责人：{action.owner || "待确认"}</span>
                 <span>期限：{action.deadline || "待确认"}</span>
-                {!action.taskId && action.completed && <span>已完成</span>}
+                {!hasLinkedTask(action) && action.completed && <span>已完成</span>}
                 {action.taskId && (
                   <span>
                     {linkedTasks.has(action.taskId)
                       ? `任务${isClosed(action) ? "已关闭" : taskStatuses[linkedTasks.get(action.taskId)!.status]}`
                       : disabled
                         ? "正在读取任务状态"
-                        : "关联任务已不存在，请在我的任务中核对"}
+                        : "原关联任务已删除，可勾选完成解除死链"}
                   </span>
                 )}
               </div>

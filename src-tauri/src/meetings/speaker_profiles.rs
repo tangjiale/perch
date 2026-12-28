@@ -334,8 +334,9 @@ fn mark_saved(
         return Err("此转录片段已变化，请重新选择".into());
     }
     let previous = text(segment, "speaker").to_owned();
+    let upgrading_single = !request.single_segment && previous.starts_with("single-speaker:");
     let key = match previous.as_str() {
-        old if old.is_empty() || request.single_segment => {
+        old if old.is_empty() || request.single_segment || upgrading_single => {
             let key = if request.single_segment {
                 single_key()
             } else {
@@ -355,7 +356,7 @@ fn mark_saved(
         }
         key => key.to_owned(),
     };
-    let orphaned = request.single_segment
+    let orphaned = (request.single_segment || upgrading_single)
         && !previous.is_empty()
         && !meeting["segments"]
             .as_array()

@@ -308,14 +308,13 @@ export default function Meetings({
     audioRef = useRef("");
   const pendingRef = useRef<PendingTranscript[]>([]);
   const [clipId, setClipId] = useState<string>();
-  const [windowStart, setWindowStart] = useState(0);
-  const windowMs = 300_000;
-  const longAudio = (current?.durationMs ?? 0) > 7_200_000;
   const audioElement = useRef<HTMLAudioElement>(null);
   const audioRequest = useRef<Promise<string | undefined> | undefined>(
     undefined,
   );
+  const audioCacheKey = useRef("");
   const audioGeneration = useRef(0);
+  const diarizePromise = useRef<Promise<unknown> | undefined>(undefined);
   const pendingSeek = useRef<number | undefined>(undefined);
   const actionLock = useRef(false);
   const session = useRef<
@@ -337,13 +336,9 @@ export default function Meetings({
     setPendingTranscripts(next);
   }
   useEffect(() => {
-    // 会议页面离开后仍挂载，返回时重新读取本机模型状态与已保存的语音设置。
+    // 会议页面离开后仍挂载，返回时在后台刷新本机模型状态与语音设置，不清空已有状态和临时纪要模型。
     if (!native || !workspaceId || pathname !== "/meetings") return;
-    setSpeechStatus(undefined);
-    setSpeakerStatus(undefined);
     setSpeechStatusFailed(false);
-    setSpeechPreferences(undefined);
-    setChatId("");
     setSpeechPreferencesError(false);
     let cancelled = false;
     let timer: number | undefined;
@@ -503,9 +498,10 @@ export default function Meetings({
   function clearAudio() {
     audioGeneration.current++;
     audioRequest.current = undefined;
+    audioCacheKey.current = "";
     pendingSeek.current = undefined;
     audioElement.current?.pause();
-    if (audioRef.current) URL.revokeObjectURL(audioRef.current);
+    if (audioRef.current.startsWith("blob:")) URL.revokeObjectURL(audioRef.current);
     audioRef.current = "";
     setAudioUrl("");
     setClipId(undefined);
@@ -530,6 +526,15 @@ export default function Meetings({
   }
   useEffect(() => {
     mounted.current = true;
+    clearAudio();
+    setMeetings([]);
+    setCurrent(undefined);
+    setDirty(false);
+    setUnsavedAudio([]);
+    setSpeechStatus(undefined);
+    setSpeakerStatus(undefined);
+    setSpeechPreferences(undefined);
+    setChatId("");
     setRecording(false);
     setMarkerSaving(false);
     setQuickMarking(false);
@@ -567,11 +572,26 @@ export default function Meetings({
             .catch((e) => notify(`实时转录收尾失败：${String(e)}`));
       })();
       audioGeneration.current++;
+      audioRequest.current = undefined;
+      audioCacheKey.current = "";
       audioElement.current?.pause();
-      if (audioRef.current) URL.revokeObjectURL(audioRef.current);
+      if (audioRef.current) {
+        if (audioRef.current.startsWith("blob:")) URL.revokeObjectURL(audioRef.current);
+        audioRef.current = "";
+      }
       onRecordingChange?.(false);
     };
   }, [workspaceId]);
+  useEffect(() => {
+    if (!native || !current?.segmentsTruncated) return;
+    const id = current.id;
+    const token = epoch.current;
+    let cancelled = false;
+    void api.meetingGet(workspaceId, id).then((full) => {
+      if (!cancelled && mounted.current && token === epoch.current) accept(full);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [workspaceId, current?.id, current?.segmentsTruncated]);
   // 手机写入与本机转写可能连续到达。保留当前选中项，编辑或录音期间推迟刷新。
   useEffect(() => { if (!deleting) setDiscardUpload(false); }, [deleting]);
   const appliedMobileVersion = useRef(mobileVersion);
@@ -649,7 +669,8 @@ export default function Meetings({
       } catch (e) {
         stopError = e;
       }
-      // 先停止采集，再等待标记，避免最终转录与标记争用同一版本。
+      // 先停止采集，再等待分片识别与标记，避免最终转录与标记争用同一版本。
+      await chunkTranscriptionPromise.current?.catch(() => undefined);
       await waitForMeetingMarks(marks.speaker, marks.marker);
       if (active) {
         let saved: Meeting | undefined;
@@ -731,7 +752,9 @@ export default function Meetings({
     setSpeakerError("");
     setRealtimeStatus("");
     let active: typeof session.current;
+    let appendFailed = false;
     let transcriptionFailed = false;
+    let chunkTranscribeQueue = Promise.resolve();
     let speechReady = method !== "realtime";
     const valid = () => mounted.current && token === epoch.current;
     try {
@@ -816,6 +839,11 @@ export default function Meetings({
       }
       const rec = new MeetingRecorder(
         async (chunkId, base64) => {
+          if (appendFailed) {
+            if (valid())
+              setUnsavedAudio((all) => [...all, { id: chunkId, base64 }]);
+            return;
+          }
           let saved: Meeting;
           try {
             saved = await api.meetingAppendAudio(
@@ -825,19 +853,21 @@ export default function Meetings({
               base64,
             );
           } catch (e) {
+            appendFailed = true;
             if (valid())
               setUnsavedAudio((all) => [...all, { id: chunkId, base64 }]);
             throw e;
           }
           if (valid()) {
-            clearAudio();
+            if (audioRef.current || audioRequest.current) clearAudio();
             accept(saved);
           }
           if (method === "chunks" && !transcriptionFailed) {
-            // 分片识别使用会议版本锁；已有打点先落库，识别期间不再写入标记。
-            chunkTranscriptionLock.current = true;
-            if (valid()) setChunkTranscribing(true);
-            const transcribing = (async () => {
+            // 与实时模式保持一致：独立串行识别队列，避免远端 API 慢响应阻塞本地音频落盘并掐断麦克风。
+            chunkTranscribeQueue = chunkTranscribeQueue.then(async () => {
+              if (transcriptionFailed) return;
+              chunkTranscriptionLock.current = true;
+              if (valid()) setChunkTranscribing(true);
               try {
                 await waitForMeetingMarks(marks.speaker, marks.marker);
                 const result = await api.meetingTranscribe(workspaceId, id, model, chunkId);
@@ -846,13 +876,11 @@ export default function Meetings({
                 transcriptionFailed = true;
                 if (valid()) fail(`音频已保存，但转录失败；可稍后重新转录：${String(e)}`);
               } finally {
-                chunkTranscriptionPromise.current = undefined;
                 chunkTranscriptionLock.current = false;
                 if (valid()) setChunkTranscribing(false);
               }
-            })();
-            chunkTranscriptionPromise.current = transcribing;
-            await transcribing;
+            });
+            chunkTranscriptionPromise.current = chunkTranscribeQueue;
           }
         },
         (e) => {
@@ -918,6 +946,7 @@ export default function Meetings({
   async function retranscribe() {
     if (!current || !selectedSpeech) return;
     await run("正在完整转录…", async () => {
+      clearAudio();
       accept(
         await api.meetingTranscribe(workspaceId, current.id, selectedSpeech),
       );
@@ -931,23 +960,31 @@ export default function Meetings({
     setDiarizeSeconds(0);
     setDiarizing(source.id);
     setError("");
+    const task = (async () => {
+      try {
+        const result = await api.meetingDiarize(workspaceId, source.id, source.revision, syncNames);
+        if (!valid()) return;
+        // 后台识别期间可以浏览其他会议或继续校对。只合并发起时同一版本的草稿。
+        const latest = currentRef.current;
+        const draft = latest && latest.id === source.id && latest.revision === source.revision && latest !== source
+          ? { baseline: source, value: latest } : undefined;
+        accept(result.meeting, draft);
+        if (result.pending) notify(`已匹配 ${result.assigned} 段，另有 ${result.pending} 段待确认`);
+        else if (syncNames) notify(result.assigned ? `已同步本场另外 ${result.assigned} 段发言的姓名` : "未找到可确认的其他匹配发言");
+        else notify(result.assigned ? `已标注 ${result.assigned} 段说话人` : "暂无可新增的说话人标注");
+      } catch (error) {
+        if (!valid()) return;
+        if (currentRef.current?.id === source.id) fail(syncNames ? `姓名已保留，本场匹配未完成：${String(error)}` : error);
+        else notify(String(error));
+      } finally {
+        if (valid()) setDiarizing(undefined);
+      }
+    })();
+    diarizePromise.current = task;
     try {
-      const result = await api.meetingDiarize(workspaceId, source.id, source.revision, syncNames);
-      if (!valid()) return;
-      // 后台识别期间可以浏览其他会议或继续校对。只合并发起时同一版本的草稿。
-      const latest = currentRef.current;
-      const draft = latest && latest.id === source.id && latest.revision === source.revision && latest !== source
-        ? { baseline: source, value: latest } : undefined;
-      accept(result.meeting, draft);
-      if (result.pending) notify(`已匹配 ${result.assigned} 段，另有 ${result.pending} 段待确认`);
-      else if (syncNames) notify(result.assigned ? `已同步本场另外 ${result.assigned} 段发言的姓名` : "未找到可确认的其他匹配发言");
-      else notify(result.assigned ? `已标注 ${result.assigned} 段说话人` : "暂无可新增的说话人标注");
-    } catch (error) {
-      if (!valid()) return;
-      if (currentRef.current?.id === source.id) fail(syncNames ? `姓名已保留，本场匹配未完成：${String(error)}` : error);
-      else notify(String(error));
+      await task;
     } finally {
-      if (valid()) setDiarizing(undefined);
+      if (diarizePromise.current === task) diarizePromise.current = undefined;
     }
   }
   // 录音期间片段还会重切，等最终转录入库再匹配。连续标记合并为一次最新版本的识别。
@@ -981,9 +1018,9 @@ export default function Meetings({
   async function markSpeaker(target: SpeakerTarget, choice: SpeakerChoice) {
     const token = epoch.current;
     const valid = () => mounted.current && token === epoch.current && currentRef.current?.id === target.meetingId;
-    // 收尾及 API 分片转录可能更新同一会议版本，等它们完成后再定位片段。
+    // 收尾、API 分片转录及后台说话人识别可能更新同一会议版本，等它们完成后再定位片段。
     while (valid()) {
-      const inProgress = stopping.current ?? chunkTranscriptionPromise.current ?? marks.marker ?? marks.speaker;
+      const inProgress = stopping.current ?? chunkTranscriptionPromise.current ?? diarizePromise.current ?? marks.marker ?? marks.speaker;
       if (!inProgress) break;
       await inProgress.catch(() => undefined);
     }
@@ -1046,15 +1083,17 @@ export default function Meetings({
   function editContext(value: MeetingContext) {
     edit({ context: value });
   }
-  async function loadAudio(segmentId?: string, start = 0): Promise<string | undefined> {
-    if (audioRef.current) return audioRef.current;
-    if (audioRequest.current) return audioRequest.current;
+  async function loadAudio(segmentId?: string): Promise<string | undefined> {
     if (!current) return;
     const meetingId = current.id;
+    const cacheKey = `${meetingId}:${segmentId ?? ""}:${current.durationMs}`;
+    if (audioRef.current && audioCacheKey.current === cacheKey) return audioRef.current;
+    if (audioRef.current && audioCacheKey.current !== cacheKey) clearAudio();
+    if (audioRequest.current) return audioRequest.current;
     const token = epoch.current;
     const generation = audioGeneration.current;
     const request = (async () => {
-      const audio = await api.meetingAudio(workspaceId, meetingId, undefined, segmentId, longAudio && !segmentId ? start : undefined);
+      const { url } = await api.meetingAudioStream(workspaceId, meetingId, segmentId);
       if (
         !mounted.current ||
         token !== epoch.current ||
@@ -1062,15 +1101,9 @@ export default function Meetings({
         currentRef.current?.id !== meetingId
       )
         return;
-      const bytes = Uint8Array.from(atob(audio.audioBase64), (c) =>
-        c.charCodeAt(0),
-      );
-      const url = URL.createObjectURL(
-        new Blob([bytes], { type: audio.mimeType }),
-      );
       audioRef.current = url;
+      audioCacheKey.current = cacheKey;
       setClipId(segmentId);
-      setWindowStart(start);
       setAudioUrl(url);
       return url;
     })();
@@ -1080,6 +1113,18 @@ export default function Meetings({
     } finally {
       if (audioRequest.current === request) audioRequest.current = undefined;
     }
+  }
+  async function exportAudio(segmentId?: string, filename?: string) {
+    if (!current || !native) return;
+    await run("正在导出 WAV…", async () => {
+      const saved = await api.meetingAudioExport(
+        workspaceId,
+        current.id,
+        segmentId,
+        filename,
+      );
+      if (saved) notify("录音已导出");
+    });
   }
   function seekAudio() {
     const player = audioElement.current;
@@ -1102,14 +1147,11 @@ export default function Meetings({
   }
   async function playSegment(startMs: number, segmentId?: string) {
     if (locked || !current?.audioChunks) return;
-    const start = !segmentId && longAudio
-      ? Math.floor(Math.min(startMs, current.durationMs - 1) / windowMs) * windowMs
-      : 0;
-    if (segmentId !== clipId || start !== windowStart) clearAudio();
-    pendingSeek.current = segmentId ? 0 : (startMs - start) / 1000;
+    if (segmentId !== clipId) clearAudio();
+    pendingSeek.current = segmentId ? 0 : startMs / 1000;
     await run("正在定位录音…", async () => {
       try {
-        if (await loadAudio(segmentId, start)) seekAudio();
+        if (await loadAudio(segmentId)) seekAudio();
       } catch (error) {
         pendingSeek.current = undefined;
         throw error;
@@ -1310,12 +1352,13 @@ export default function Meetings({
     )
     .sort((a, b) => b.startMs - a.startMs);
   const pendingActions =
-    current?.analysis?.actionItems.filter((action) =>
-      action.taskId
-        ? data.tasks.find((task) => task.id === action.taskId)?.status !==
-          "done"
-        : !action.completed,
-    ).length ?? 0;
+    current?.analysis?.actionItems.filter((action) => {
+      if (action.taskId) {
+        const linked = data.tasks.find((task) => task.id === action.taskId);
+        if (linked) return !linked.closedWithoutCompletion && linked.status !== "done";
+      }
+      return !action.completed;
+    }).length ?? 0;
   const recordingStatus = {
     realtime: `${localModelName} · ${realtimeStatus || "本机实时转录中"}`,
     chunks: "录音中 · 每约 10 秒通过 API 转录",
@@ -1336,6 +1379,7 @@ export default function Meetings({
             disabled={!native || locked || dirty}
             onClick={() =>
               run("正在新建…", async () => {
+                clearAudio();
                 const m = await api.meetingSave(workspaceId, makeMeeting());
                 accept(m);
                 setCurrent(m);
@@ -1577,23 +1621,15 @@ export default function Meetings({
                   ref={audioElement}
                   src={audioUrl}
                   onLoadedMetadata={seekAudio}
-                  onEnded={() => {
-                    if (longAudio && windowStart + windowMs < current.durationMs)
-                      void playSegment(windowStart + windowMs);
-                  }}
                   aria-label="会议录音播放器"
                 />
-                {longAudio && (
-                  <GlassSelect aria-label="回听时间段" value={String(windowStart)}
-                    onValueChange={(value) => void playSegment(Number(value))}
-                    options={Array.from({ length: Math.ceil(current.durationMs / windowMs) }, (_, i) => ({
-                      label: meetingTime(i * windowMs),
-                      value: String(i * windowMs),
-                    }))} />
-                )}
-                <a href={audioUrl} download={longAudio ? `${current.title}-${windowStart}.wav` : `${current.title}.wav`}>
-                  {longAudio ? "下载本段 WAV" : "下载 WAV"}
-                </a>
+                <button
+                  type="button"
+                  disabled={locked}
+                  onClick={() => void exportAudio(undefined, `${current.title}.wav`)}
+                >
+                  <Download size={14} /> 导出 WAV
+                </button>
               </div>
             )}
             <nav className="meeting-tabs" aria-label="会议内容">
@@ -1654,16 +1690,29 @@ export default function Meetings({
                   </label>
                   <button
                     disabled={
-                      locked || dirty || !selectedChat || !current.segments.length
+                      locked || !selectedChat || !current.segments.length
                     }
                     onClick={() =>
                       run("正在生成会议纪要与脑图…", async () => {
+                        let target = current;
+                        if (dirty) {
+                          const speakerNames = { ...current.speakerNames };
+                          for (const [id, name] of Object.entries(speakerNames)) {
+                            if (name === savedNames?.[id]) continue;
+                            if (name.trim()) speakerNames[id] = name.trim();
+                            else delete speakerNames[id];
+                          }
+                          target = await api.meetingSave(workspaceId, { ...current, speakerNames });
+                          accept(target);
+                          setEditingSpeaker(undefined);
+                          setDirty(false);
+                        }
                         accept(
                           await api.meetingGenerate(
                             workspaceId,
-                            current.id,
+                            target.id,
                             selectedChat,
-                            current.revision,
+                            target.revision,
                           ),
                         );
                         setTab("minutes");
@@ -1975,9 +2024,13 @@ export default function Meetings({
                           <section className="meeting-audio meeting-clip">
                             <audio controls ref={audioElement} src={audioUrl}
                               onLoadedMetadata={seekAudio} aria-label="片段录音播放器" />
-                            <a href={audioUrl} download={`${current.title}-${s.startMs}-${s.endMs}.wav`}>
-                              <Download size={14} /> 下载本段 WAV
-                            </a>
+                            <button
+                              type="button"
+                              disabled={locked}
+                              onClick={() => void exportAudio(s.id, `${current.title}-${s.startMs}-${s.endMs}.wav`)}
+                            >
+                              <Download size={14} /> 导出本段 WAV
+                            </button>
                             <button type="button" className="icon-button"
                               title="关闭片段播放器" aria-label="关闭片段播放器"
                               onClick={clearAudio}>
@@ -2140,15 +2193,17 @@ export default function Meetings({
         ) : (
           <MeetingSpeakerProfilesDialog key={workspaceId} workspaceId={workspaceId} onClose={() => setSpeakerDialog(undefined)} />
         ))}
-        {current && localReplay === current.id && pathname === "/meetings" && (
+        {current && localReplay === current.id && (
           <MeetingRetranscribe
             key={workspaceId + current.id}
             workspaceId={workspaceId}
             meeting={current}
             preferred={localModelId}
             diarize={localDiarization}
+            visible={pathname === "/meetings"}
             onClose={() => setLocalReplay(undefined)}
             onApplied={(saved) => {
+              clearAudio();
               accept(saved);
               setSpeakerFilter("all");
               setTranscriptSearch("");
@@ -2214,6 +2269,7 @@ export default function Meetings({
                       current.revision,
                       discardUpload || undefined,
                     );
+                    clearAudio();
                     setMeetings((all) =>
                       all.filter((m) => m.id !== current.id),
                     );

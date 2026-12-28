@@ -9,11 +9,12 @@ fn session(generation: PathBuf, tx: mpsc::Sender<Command>) -> Session {
         first_sequence: 1,
         tx,
         events: None,
-        profiles: Mutex::new(Arc::from([])),
-        result: Mutex::new(Transcript::default()),
+        profiles: Arc::default(),
+        result: Arc::default(),
         stopping: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
+        cancelled: Arc::default(),
         finished: Notify::new(),
+        last_activity: Mutex::new(Instant::now()),
     }
 }
 
@@ -502,7 +503,9 @@ fn r2t2_emits_live_lines_and_preserves_text_when_stopped() {
             .iter()
             .flat_map(|sample| ((sample * 32_768.0) as i16).to_le_bytes())
             .collect::<Vec<_>>();
-        decoder.feed(&pcm, &session, &events).unwrap();
+        decoder
+            .feed(&pcm, DecodeTarget::desktop(&session, &events))
+            .unwrap();
         std::thread::sleep(Duration::from_millis(160));
         let current = session.result.lock().unwrap();
         if current.partial.is_some() || !current.segments.is_empty() {
@@ -524,7 +527,9 @@ fn r2t2_emits_live_lines_and_preserves_text_when_stopped() {
             .collect::<String>()
     };
     let live = snapshot(&session.result.lock().unwrap());
-    decoder.finish(&session, &events).unwrap();
+    decoder
+        .finish(DecodeTarget::desktop(&session, &events))
+        .unwrap();
     let final_text = snapshot(&session.result.lock().unwrap());
     assert!(!live.is_empty() && final_text.starts_with(&live));
     eprintln!("有道公开中文回放首字对应已送入音频 {first_preview} ms");
@@ -591,13 +596,21 @@ fn sensevoice_live_preview_and_tail() {
         .flat_map(|x| ((x * 32767.) as i16).to_le_bytes())
         .collect::<Vec<_>>();
     for chunk in pcm[..pcm.len() / 32 * 32].chunks(5120) {
-        decoder.feed(chunk, &session, &events).unwrap();
+        decoder
+            .feed(chunk, DecodeTarget::desktop(&session, &events))
+            .unwrap();
     }
     // 公开录音末尾仅约 470 ms 静音，补足停顿以触发实时提交。
-    decoder.feed(&[0; 32000], &session, &events).unwrap();
+    decoder
+        .feed(&[0; 32000], DecodeTarget::desktop(&session, &events))
+        .unwrap();
     assert_eq!(session.result.lock().unwrap().segments.len(), 1);
-    decoder.feed(&pcm[..160000], &session, &events).unwrap();
-    decoder.finish(&session, &events).unwrap();
+    decoder
+        .feed(&pcm[..160000], DecodeTarget::desktop(&session, &events))
+        .unwrap();
+    decoder
+        .finish(DecodeTarget::desktop(&session, &events))
+        .unwrap();
     let result = session.result.lock().unwrap();
     assert_eq!(result.segments.len(), 2);
     assert!(result.segments[1].start_ms >= result.segments[0].end_ms);

@@ -296,10 +296,17 @@ pub(super) fn complete_action(
         return Err(CONFLICT.into());
     }
     let item = action(&value, action_id)?;
-    if item.get("taskId").is_some() {
-        return Err("该行动项已关联任务，请在我的任务中管理完成状态".into());
+    let mut cleared_dead_task = false;
+    if let Some(task_id) = item["taskId"].as_str() {
+        let exists: bool = tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", [task_id], |r| r.get(0))
+            .map_err(db)?;
+        if exists {
+            return Err("该行动项已关联任务，请在我的任务中管理完成状态".into());
+        }
+        cleared_dead_task = true;
     }
-    if item["completed"] == completed {
+    if !cleared_dead_task && item["completed"] == completed {
         return Ok(value);
     }
     set_action_state(&mut value, action_id, json!({"completed":completed}))?;

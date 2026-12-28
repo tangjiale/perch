@@ -54,9 +54,10 @@
   align-items: end;
   gap: 8px 14px;
   padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
+  border: 1px solid var(--lg-border, var(--line));
+  border-radius: var(--lg-radius-card, 14px);
+  background: var(--lg-card-bg, var(--surface));
+  box-shadow: var(--lg-shadow-card, none);
 }
 .meeting-microphone-field {
   min-width: 0;
@@ -98,9 +99,10 @@
   display: grid;
   gap: 10px;
   padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
+  border: 1px solid var(--lg-border, var(--line));
+  border-radius: var(--lg-radius-card, 14px);
+  background: var(--lg-card-bg, var(--surface));
+  box-shadow: var(--lg-shadow-card, none);
 }
 .meeting-speech-actions,
 .meeting-speech-load-error {
@@ -164,9 +166,10 @@
 .meeting-speech-model {
   margin-top: 14px;
   padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
+  border: 1px solid var(--lg-border, var(--line));
+  border-radius: var(--lg-radius-card, 14px);
+  background: var(--lg-card-bg, var(--surface));
+  box-shadow: var(--lg-shadow-card, none);
 }
 .meeting-speech-model-heading {
   display: flex;
@@ -267,8 +270,8 @@
   margin: 8px 0 0;
   padding: 8px 10px;
   border-inline-start: 2px solid currentColor;
-  color: var(--danger, inherit);
-  background: color-mix(in srgb, var(--danger, #c73c3c) 9%, transparent);
+  color: #c73c3c;
+  background: color-mix(in srgb, #c73c3c 9%, transparent);
   font-size: 12px;
   overflow-wrap: anywhere;
 }
