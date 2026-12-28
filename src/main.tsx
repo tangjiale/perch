@@ -38,6 +38,7 @@ import {
   ChartNoAxesCombined,
   Mail as MailIcon,
   Mic,
+  Cpu,
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
@@ -49,10 +50,19 @@ import {
 } from "./lib/appearance";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import UpdatePopover from "./components/UpdatePopover";
+import MobilePairingDialog from "./features/MobilePairingDialog";
 import { mobileRefreshKeys, type MobileUpdate } from "./lib/mobile-updates";
 import { subscribeNative } from "./lib/native-listener";
 import { switchWorkspace, workspaceKey } from "./lib/workspace-switch";
 import { mailApi, mailKeys } from "./lib/mail";
+import {
+  DEFAULT_USAGE_PREFERENCES,
+  type AgentHubConnection,
+  type AgentHubUsagePreferences,
+  type AgentHubUsageSnapshot,
+} from "./lib/agent-hub";
+import UsageBar from "./features/agent-hub/UsageBar";
+import "./features/agent-hub/agent-hub.css";
 import "./features/mail.css";
 function isModuleLoadFailure(error: unknown) {
   return (
@@ -94,6 +104,7 @@ const OpenSourceTools = lazyRoute(() => import("./features/OpenSourceTools"));
 const PasswordVault = lazyRoute(() => import("./features/PasswordVault"));
 const Settings = lazyRoute(() => import("./features/Settings"));
 const Chat = lazyRoute(() => import("./features/Chat"));
+const AgentHub = lazyRoute(() => import("./features/AgentHub"));
 const Statistics = lazyRoute(() => import("./features/Statistics"));
 const Tools = lazyRoute(() => import("./features/Tools"));
 import "./styles.css";
@@ -132,6 +143,7 @@ const navigation = [
   ["/password-vault", "密码库", KeyRound],
   ["/tools", "工具箱", Wrench],
   ["/chat", "聊天", MessagesSquare],
+  ["/agent-hub", "Agent Hub", Cpu],
   ["/meetings", "会议助手", Mic],
   ["/mail", "邮件", MailIcon],
   ["/statistics", "统计", ChartNoAxesCombined],
@@ -180,6 +192,13 @@ function App() {
     workspaceId: string;
     dataRoot: string;
   } | null>(null);
+  const [usagePrefs, setUsagePrefs] = useState<AgentHubUsagePreferences>(
+    DEFAULT_USAGE_PREFERENCES,
+  );
+  const [agentConnections, setAgentConnections] = useState<AgentHubConnection[]>([]);
+  const [agentUsage, setAgentUsage] = useState<AgentHubUsageSnapshot[]>([]);
+  const [refreshingAgentUsage, setRefreshingAgentUsage] = useState(false);
+  const [refreshingAgentUsageId, setRefreshingAgentUsageId] = useState<string | null>(null);
   useEffect(() => {
     if (!statusMessage) return;
     const timer = window.setTimeout(() => setStatusMessage(null), 6000);
@@ -223,12 +242,91 @@ function App() {
       subscribeUpdate("zentao-updated", "workspace"),
       subscribeUpdate("apps-updated", "workspace"),
       subscribeUpdate("password-vault-updated", "password-vault"),
+      subscribeNative<AgentHubUsageSnapshot[]>("agent-hub-usage-updated", ({ payload }) => {
+        if (Array.isArray(payload)) {
+          setAgentUsage(payload);
+          void api.agentHubConnectionsList().then(setAgentConnections).catch(() => {});
+        }
+      }),
+      subscribeNative<AgentHubUsagePreferences>("agent-hub-usage-prefs-updated", ({ payload }) => {
+        if (payload && typeof payload.showInGlobalStatusbar === "boolean") {
+          setUsagePrefs(payload);
+        }
+      }),
+      subscribeNative<AgentHubConnection>("agent-hub-connections-updated", () => {
+        void api.agentHubConnectionsList().then(setAgentConnections).catch(() => {});
+      }),
       subscribeNative<string>("tray-navigate", ({ payload }) => {
         if (payload === "/tasks") navigate("/tasks");
       }),
     ];
     return () => disposers.forEach(dispose => dispose());
   }, [instanceKey, navigate]);
+  useEffect(() => {
+    if (!native) return;
+    let cancelled = false;
+    void Promise.all([
+      api.agentHubUsagePreferences(),
+      api.agentHubConnectionsList(),
+      api.agentHubUsageList(),
+    ])
+      .then(([prefs, conns, snaps]) => {
+        if (cancelled) return;
+        setUsagePrefs(prefs);
+        setAgentConnections(conns);
+        setAgentUsage(snaps);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instanceKey]);
+  const refreshGlobalUsage = async () => {
+    if (!native) return;
+    setRefreshingAgentUsage(true);
+    try {
+      const snaps = await api.agentHubUsageRefresh();
+      setAgentUsage(snaps);
+      const conns = await api.agentHubConnectionsList();
+      setAgentConnections(conns);
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setRefreshingAgentUsage(false);
+    }
+  };
+  const refreshGlobalUsageOne = async (connId: string) => {
+    if (!native) return;
+    setRefreshingAgentUsageId(connId);
+    try {
+      const snaps = await api.agentHubUsageRefresh(connId);
+      setAgentUsage(snaps);
+      const conns = await api.agentHubConnectionsList();
+      setAgentConnections(conns);
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setRefreshingAgentUsageId(null);
+    }
+  };
+  const toggleGlobalUsageBar = async (next: boolean) => {
+    if (!native) return;
+    try {
+      const saved = await api.agentHubUsagePreferencesSave({
+        ...usagePrefs,
+        showInGlobalStatusbar: next,
+      });
+      setUsagePrefs(saved);
+      notify(
+        next
+          ? "已将用量固定到最底部全局状态栏"
+          : "已将用量移回 Agent Hub 页面底栏",
+        "statusbar",
+      );
+    } catch (e) {
+      notify(String(e));
+    }
+  };
   const notify = (text: string, target?: "statusbar") => {
     const clean = text.trim();
     if (!clean) return;
@@ -268,6 +366,7 @@ function App() {
   const { data: assignmentInbox } = useQuery({queryKey: assignmentKey(info.workspaceId), queryFn: () => assignmentApi.list(info.workspaceId), enabled: !!info.workspaceId});
   return (
     <div className="app-shell" onDragOver={preventFileNavigation} onDrop={preventFileNavigation}>
+      <MobilePairingDialog key={instanceKey} />
       <aside className={sidebarCollapsed ? "sidebar collapsed" : "sidebar"}>
         <div className="sidebar-header">
           <div className="brand">
@@ -431,11 +530,13 @@ function App() {
             className={
               location.pathname === "/chat"
                 ? "chat-page"
-                : location.pathname === "/mail"
-                  ? "mail-page"
-                  : location.pathname === "/meetings"
-                    ? "meetings-route"
-                    : ""
+                : location.pathname === "/agent-hub"
+                  ? "agent-hub-page"
+                  : location.pathname === "/mail"
+                    ? "mail-page"
+                    : location.pathname === "/meetings"
+                      ? "meetings-route"
+                      : ""
             }
           >
             <Suspense
@@ -485,6 +586,10 @@ function App() {
                 <Route
                   path="/bugs"
                   element={<Bugs key={`${info.workspaceId}:${info.dataRoot}`} {...props} search={search} />}
+                />
+                <Route
+                  path="/agent-hub"
+                  element={<AgentHub key={`${info.workspaceId}:${info.dataRoot}`} notify={notify} />}
                 />
                 <Route
                   path="/calendar"
@@ -580,10 +685,26 @@ function App() {
           </main>
         )}
         <footer className="statusbar">
-          <span className="statusbar-workspace">
-            <i />
-            {native ? "本地工作空间" : "界面预览"}
-          </span>
+          {native && usagePrefs.showInGlobalStatusbar ? (
+            <div className="statusbar-usage-slot">
+              <UsageBar
+                variant="statusbar"
+                connections={agentConnections}
+                snapshots={agentUsage}
+                refreshing={refreshingAgentUsage}
+                refreshingId={refreshingAgentUsageId}
+                showInGlobalStatusbar={usagePrefs.showInGlobalStatusbar}
+                onToggleGlobalStatusbar={next => void toggleGlobalUsageBar(next)}
+                onRefresh={() => void refreshGlobalUsage()}
+                onRefreshOne={id => void refreshGlobalUsageOne(id)}
+              />
+            </div>
+          ) : (
+            <span className="statusbar-workspace">
+              <i />
+              {native ? "本地工作空间" : "界面预览"}
+            </span>
+          )}
           <span
             className="statusbar-message"
             role="status"

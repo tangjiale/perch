@@ -16,7 +16,10 @@ import {
   Trash2,
   XCircle,
   UserRoundCheck,
+  Cpu,
 } from "lucide-react";
+import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
+import { formatBugCopyForAgent } from "../lib/bug-copy";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { DateTime } from "luxon";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -960,6 +963,49 @@ export default function Bugs({
                     });
                   return (
                     <>
+                      <button
+                        type="button"
+                        disabled={busy || !native}
+                        onClick={async () => {
+                          try {
+                            const existing = await api.agentHubProjectsList();
+                            let projectPath = existing[0]?.canonicalRoot;
+                            if (!projectPath) {
+                              const picked = await openFolderDialog({
+                                directory: true,
+                                multiple: false,
+                                title: "选择要处理此 BUG 的本地代码目录",
+                              });
+                              if (typeof picked !== "string" || !picked) return;
+                              projectPath = picked;
+                            }
+                            let entries = historyEntries;
+                            if (entries === undefined) {
+                              try {
+                                entries = await fetchHistory();
+                              } catch {
+                                entries = [];
+                              }
+                            }
+                            const contextMd = formatBugCopyForAgent(
+                              edit,
+                              baseUrl,
+                              entries,
+                            );
+                            const conv = await api.agentHubCreateFromWorkItem(
+                              projectPath,
+                              `BUG #${edit.remoteId || edit.id.slice(0, 6)}：${edit.title}`,
+                              contextMd,
+                            );
+                            setEdit(null);
+                            navigate(`/agent-hub?c=${encodeURIComponent(conv.id)}`);
+                          } catch (err) {
+                            notify(String(err));
+                          }
+                        }}
+                      >
+                        <Cpu size={15} /> 交给 Agent Hub
+                      </button>
                       <BugCopyButton
                         key={`${edit.id}:agent`}
                         bug={edit}

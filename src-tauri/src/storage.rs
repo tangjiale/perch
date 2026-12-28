@@ -11,7 +11,7 @@ use std::{
 };
 
 const DEFAULT_DATA_DIR: &str = ".perch";
-pub(crate) const SCHEMA_VERSION: i64 = 21;
+pub(crate) const SCHEMA_VERSION: i64 = 25;
 const LEGACY_DATA_DIR: &str = ".self-workbanch";
 const ENCRYPTION_CHECK_KEY: &str = "credential-encryption-check";
 const ENCRYPTION_CHECK_PURPOSE: &str = "settings:credential-encryption-check";
@@ -1304,6 +1304,82 @@ impl Store {
             tx.execute_batch("PRAGMA user_version=21").map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
         }
+        if version < 22 {
+            let sql = include_str!("../migrations/022_agent_hub.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO schema_migrations VALUES(22,?1,?2)", params![format!("{:x}", Sha256::digest(sql.as_bytes())), chrono::Utc::now().timestamp_millis()]).map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=22").map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 23 {
+            let sql = include_str!("../migrations/023_agent_hub_project_folders.sql");
+            conn.execute_batch("PRAGMA foreign_keys=OFF;")
+                .map_err(|e| e.to_string())?;
+            let migrate_res = (|| -> Result<(), String> {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                tx.execute_batch(sql).map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO schema_migrations VALUES(23,?1,?2)",
+                    params![
+                        format!("{:x}", Sha256::digest(sql.as_bytes())),
+                        chrono::Utc::now().timestamp_millis()
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute_batch("PRAGMA user_version=23")
+                    .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())
+            })();
+            let fk_on_res = conn
+                .execute_batch("PRAGMA foreign_keys=ON;")
+                .map_err(|e| e.to_string());
+            migrate_res?;
+            fk_on_res?;
+            let fk_violation: Option<String> = conn
+                .query_row(
+                    "SELECT 'table=' || \"table\" || ' rowid=' || rowid || ' parent=' || parent FROM pragma_foreign_key_check LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(msg) = fk_violation {
+                return Err(format!("迁移 23 外键检查失败：{msg}"));
+            }
+        }
+        if version < 24 {
+            let sql = include_str!("../migrations/024_agent_hub_pin_archive.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(24,?1,?2)",
+                params![
+                    format!("{:x}", Sha256::digest(sql.as_bytes())),
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=24")
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 25 {
+            let sql = include_str!("../migrations/025_agent_hub_dual_model.sql");
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(sql).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(25,?1,?2)",
+                params![
+                    format!("{:x}", Sha256::digest(sql.as_bytes())),
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute_batch("PRAGMA user_version=25")
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
         let integrity: String = conn
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -1340,6 +1416,19 @@ impl Store {
         };
         if !interrupted.is_empty() {
             store.save_batch(interrupted, vec![], false)?;
+        }
+        // 应用重启时将 Agent Hub 遗留活动运行标为 uncertain，绝不自动重放。
+        {
+            let conn = store.conn.lock().map_err(|e| e.to_string())?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let _ = conn.execute(
+                "UPDATE agent_hub_runs SET status='uncertain', error_code='app_restarted', error_message='应用重启，上次运行结果未确认，请检查工作树后再继续', ended_at=?1 WHERE status IN ('queued','starting','running','awaiting_permission','cancelling')",
+                params![now],
+            );
+            let _ = conn.execute(
+                "UPDATE agent_hub_conversations SET status='paused', updated_at=?1 WHERE status IN ('planning','implementing','reviewing')",
+                params![now],
+            );
         }
         Ok(store)
     }
@@ -2089,6 +2178,8 @@ impl BackupSource {
             }
         }
         drop(backup);
+        // 排除高频流式事件日志，防止本地/远程备份包膨胀。
+        let _ = target.execute_batch("DELETE FROM agent_hub_events;");
         drop(target);
         source.commit().map_err(|e| e.to_string())?;
         drop(conn);

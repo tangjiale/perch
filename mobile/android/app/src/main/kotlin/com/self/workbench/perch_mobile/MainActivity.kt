@@ -33,6 +33,14 @@ class MainActivity : FlutterActivity() {
                 .putExtra("seconds", call.argument<Int>("seconds") ?: 0)
                 .putExtra("paused", call.argument<Boolean>("paused") ?: false)
             when (call.method) {
+                "settings" -> {
+                    val settings = Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", packageName, null)
+                    )
+                    result.success(runCatching { startActivity(settings) }.isSuccess)
+                    return@setMethodCallHandler
+                }
                 "prepare" -> if (Build.VERSION.SDK_INT >= 33 &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                     permissionResult = result

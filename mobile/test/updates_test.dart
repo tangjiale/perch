@@ -183,4 +183,145 @@ void main() {
     updates.release = parse({...data, 'tag_name': 'v0.2.21'});
     expect(updates.showNotice, isTrue);
   });
+  test('iOS 解析 manifest.plist，缺省时为 null', () {
+    final withManifest = {
+      ...data,
+      'assets': [
+        ...(data['assets'] as List),
+        {
+          'name': 'Perch_0.2.20_manifest.plist',
+          'state': 'uploaded',
+          'size': 512,
+        },
+      ],
+    };
+    expect(
+      Release.parse(withManifest, '0.1.0', ios: true)!.manifestUrl?.toString(),
+      'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_manifest.plist',
+    );
+    expect(Release.parse(data, '0.1.0', ios: true)!.manifestUrl, isNull);
+  });
+  test('LiveContainer 主环境有清单时直接调用 open_updater，不下载 IPA', () async {
+    final withManifest = {
+      ...data,
+      'assets': [
+        ...(data['assets'] as List),
+        {
+          'name': 'Perch_0.2.20_manifest.plist',
+          'state': 'uploaded',
+          'size': 512,
+        },
+      ],
+    };
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('perch/update');
+    Map<dynamic, dynamic>? openArgs;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'version') {
+        return {
+          'version': '0.2.19',
+          'build': '48',
+          'iosInstaller': 'livecontainer',
+        };
+      }
+      expect(call.method, 'open_updater');
+      openArgs = call.arguments as Map<dynamic, dynamic>;
+      return 'opened';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final client = _Client(withManifest), u = AppUpdates(ios: true);
+    await HttpOverrides.runZoned(() async {
+      await u.check();
+      expect(u.supportsIosOnlineUpdate, isTrue);
+      expect(u.primaryActionLabel, '在 LiveContainer 中在线更新');
+      await u.update(() => true);
+      expect(client.urls.length, 1);
+      expect(openArgs!['mode'], 'livecontainer');
+      expect(
+        openArgs!['ipaUrl'],
+        'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_unsigned.ipa',
+      );
+      expect(
+        openArgs!['manifestUrl'],
+        'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_manifest.plist',
+      );
+    }, createHttpClient: (_) => client);
+    u.dispose();
+  });
+  test('LiveContainer 支持手动备用分享，非安装器环境回退分享 IPA', () async {
+    final temp = await Directory.systemTemp.createTemp();
+    final withManifest = {
+      ...data,
+      'assets': [
+        ...(data['assets'] as List),
+        {
+          'name': 'Perch_0.2.20_manifest.plist',
+          'state': 'uploaded',
+          'size': 512,
+        },
+      ],
+    };
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('perch/update'),
+        paths = MethodChannel('plugins.flutter.io/path_provider');
+    var installs = 0;
+    var installerMode = 'livecontainer';
+    messenger.setMockMethodCallHandler(paths, (call) async => temp.path);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'version') {
+        return {
+          'version': '0.2.19',
+          'build': '48',
+          'iosInstaller': installerMode,
+        };
+      }
+      expect(call.method, 'install');
+      installs++;
+      return 'opened';
+    });
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockMethodCallHandler(paths, null);
+      await temp.delete(recursive: true);
+    });
+    final client = _Client(withManifest), u = AppUpdates(ios: true);
+    await HttpOverrides.runZoned(() async {
+      await u.check();
+      await u.update(() => true, forceShare: true);
+      expect(installs, 1);
+      expect(u.ready, isTrue);
+      installerMode = 'share';
+      u.iosInstaller = 'share';
+      expect(u.supportsIosOnlineUpdate, isFalse);
+      await u.update(() => true);
+      expect(installs, 2);
+    }, createHttpClient: (_) => client);
+    u.dispose();
+  });
+  testWidgets('iOS LiveContainer 更新页展示在线更新、订阅源和手动备用按钮', (tester) async {
+    final withManifest = {
+      ...data,
+      'assets': [
+        ...(data['assets'] as List),
+        {
+          'name': 'Perch_0.2.20_manifest.plist',
+          'state': 'uploaded',
+          'size': 512,
+        },
+      ],
+    };
+    final updates = AppUpdates(ios: true)
+      ..version = '0.2.19'
+      ..build = '48'
+      ..iosInstaller = 'livecontainer'
+      ..release = Release.parse(withManifest, '0.2.19', ios: true);
+    await tester.pumpWidget(
+      CupertinoApp(home: UpdatePage(updates, () => false)),
+    );
+    expect(find.text('在 LiveContainer 中在线更新'), findsOneWidget);
+    expect(find.text('下载并分享 IPA（手动备用）'), findsOneWidget);
+    expect(find.text('复制订阅源地址（LiveContainer / AltStore）'), findsOneWidget);
+  });
 }

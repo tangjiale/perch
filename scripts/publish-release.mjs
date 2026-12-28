@@ -54,6 +54,132 @@ export async function releaseArtifacts(root, version, publicKey) {
   }
   return artifacts;
 }
+function escapeXml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+function isValidStableVersion(value) {
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value || "");
+}
+function isValidRepository(value) {
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value || "");
+}
+function isValidHttpsReleaseUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return (
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.port
+    );
+  } catch {
+    return false;
+  }
+}
+export function iosManifestPlist({ version, ipaUrl }) {
+  if (!isValidStableVersion(version)) throw Error("iOS 清单版本号无效");
+  if (!isValidHttpsReleaseUrl(ipaUrl)) throw Error("iOS 清单 IPA 地址无效");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>items</key>",
+    "  <array>",
+    "    <dict>",
+    "      <key>assets</key>",
+    "      <array>",
+    "        <dict>",
+    "          <key>kind</key>",
+    "          <string>software-package</string>",
+    "          <key>url</key>",
+    `          <string>${escapeXml(ipaUrl)}</string>`,
+    "        </dict>",
+    "      </array>",
+    "      <key>metadata</key>",
+    "      <dict>",
+    "        <key>bundle-identifier</key>",
+    "        <string>com.self.workbench.perchMobile</string>",
+    "        <key>bundle-version</key>",
+    `        <string>${escapeXml(version)}</string>`,
+    "        <key>kind</key>",
+    "        <string>software</string>",
+    "        <key>title</key>",
+    "        <string>栖点</string>",
+    "      </dict>",
+    "    </dict>",
+    "  </array>",
+    "</dict>",
+    "</plist>",
+    "",
+  ].join("\n");
+}
+export function altstoreSourceJson({
+  repository,
+  version,
+  buildNumber,
+  pubDate,
+  notes,
+  ipaUrl,
+  ipaSize,
+}) {
+  if (!isValidRepository(repository)) throw Error("仓库名称无效");
+  if (!isValidStableVersion(version)) throw Error("订阅源版本号无效");
+  if (!isValidHttpsReleaseUrl(ipaUrl)) throw Error("订阅源 IPA 地址无效");
+  const size = Number(ipaSize);
+  if (!Number.isSafeInteger(size) || size < 1) throw Error("订阅源 IPA 大小无效");
+  const [owner, repo] = repository.split("/");
+  const pagesBase = `https://${owner.toLowerCase()}.github.io/${repo}`;
+  const iconURL = `${pagesBase}/assets/perch-icon.png`;
+  const sourceURL = `${pagesBase}/altstore-source.json`;
+  const build = String(buildNumber || "1").trim() || "1";
+  const date = pubDate || new Date().toISOString();
+  const description = String(notes || "").trim();
+  return {
+    name: "栖点 · Perch",
+    identifier: "com.self.workbench.perch.source",
+    subtitle: "栖点移动端正式版更新源",
+    description: "提供栖点（Perch）iOS 正式版更新，支持 LiveContainer、AltStore 与 SideStore 订阅。",
+    iconURL,
+    website: pagesBase,
+    tintColor: "#147A8F",
+    sourceURL,
+    apps: [
+      {
+        name: "栖点",
+        bundleIdentifier: "com.self.workbench.perchMobile",
+        developerName: owner,
+        subtitle: "连接桌面端的任务、BUG 与会议助手",
+        localizedDescription: description || "连接已配对的栖点电脑，支持离线录音、实时转录、任务与 BUG 管理。",
+        iconURL,
+        tintColor: "#147A8F",
+        version,
+        versionDate: date,
+        versionDescription: description,
+        downloadURL: ipaUrl,
+        size,
+        versions: [
+          {
+            version,
+            buildVersion: build,
+            buildNumber: build,
+            date,
+            localizedDescription: description,
+            downloadURL: ipaUrl,
+            size,
+            minOSVersion: "15.0",
+          },
+        ],
+      },
+    ],
+    news: [],
+  };
+}
 export async function publish() {
   const repository = process.env.GITHUB_REPOSITORY;
   const tag = process.env.GITHUB_REF_NAME;
@@ -76,6 +202,8 @@ export async function publish() {
     version,
     publicKey,
   );
+  const iosBuild = (await readFile(resolve("artifacts/installers-ios/ios-build.txt"), "utf8")).trim();
+  if (!/^[1-9]\d*$/.test(iosBuild)) throw Error("IPA 构建号无效");
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
@@ -149,15 +277,38 @@ export async function publish() {
         url: `https://github.com/${repository}/releases/download/${tag}/${encodeURIComponent(artifact.name)}`,
       };
   }
+  const pubDate = new Date().toISOString();
   const manifest = {
     version,
     notes,
-    pub_date: new Date().toISOString(),
+    pub_date: pubDate,
     platforms,
   };
   await uploadAsset(
     "latest.json",
     Buffer.from(JSON.stringify(manifest, null, 2) + "\n"),
+  );
+  const ipaArtifact = artifacts.find(
+    (artifact) => artifact.name === `Perch_${version}_unsigned.ipa`,
+  );
+  if (!ipaArtifact) throw Error("缺少 iOS IPA 产物，无法生成在线更新清单");
+  const ipaUrl = `https://github.com/${repository}/releases/download/${tag}/${encodeURIComponent(ipaArtifact.name)}`;
+  await uploadAsset(
+    `Perch_${version}_manifest.plist`,
+    Buffer.from(iosManifestPlist({ version, ipaUrl })),
+  );
+  const source = altstoreSourceJson({
+    repository,
+    version,
+    buildNumber: iosBuild,
+    pubDate,
+    notes,
+    ipaUrl,
+    ipaSize: ipaArtifact.bytes.length,
+  });
+  await uploadAsset(
+    "altstore-source.json",
+    Buffer.from(JSON.stringify(source, null, 2) + "\n"),
   );
   const published = await api(`${base}/releases/${release.id}`, {
     method: "PATCH",

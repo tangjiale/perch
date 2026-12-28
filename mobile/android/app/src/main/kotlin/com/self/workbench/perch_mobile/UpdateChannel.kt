@@ -79,7 +79,7 @@ internal class UpdateChannel(
                         result.error("version", "当前应用缺少版本名称", null)
                         return
                     }
-                    result.success(mapOf("version" to version, "build" to installed.buildNumber().toString()))
+                    result.success(mapOf("version" to version, "build" to activity.getString(R.string.perch_build_index)))
                 } catch (_: Exception) {
                     result.error("version", "无法读取当前应用版本", null)
                 }

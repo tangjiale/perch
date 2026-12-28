@@ -5,9 +5,11 @@ import 'dart:ui' show FontFeature, ImageFilter;
 import 'perch_ui.dart';
 import 'landscape.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'desktop.dart';
+import 'agent_hub.dart';
 import 'task_notes.dart';
 import 'task_plan.dart';
 import 'updates.dart';
@@ -23,8 +25,8 @@ part 'playback.dart';
 
 void main() => runApp(const Perch());
 const kinds = ['today', 'meeting', 'bug', 'task', 'requirement'];
-const names = ['首页', '会议助手', 'BUG 修复', '我的任务', '需求池', '我的'];
-const labels = ['首页', '会议', 'BUG', '任务', '需求', '我的'];
+const names = ['首页', '会议助手', 'BUG 修复', '我的任务', '需求池', '我的', 'Agent'];
+const labels = ['首页', '会议', 'BUG', '任务', '需求', '我的', 'Agent'];
 const status = {
   'todo': '待做',
   'doing': '正在做',
@@ -156,7 +158,9 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   final data = <int, List<RowData>>{};
   static const profile = 5;
-  static const navigation = [0, 3, 4, profile];
+  static const agent = 6;
+  static const navigation = [0, 3, 4, agent, profile];
+  final agentMemory = AgentMemory();
   int tab = 0;
   String taskFilter = 'all';
 
@@ -174,6 +178,8 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   String query = '', notice = '';
   bool running = false, polling = false, expanded = false;
+  bool reconnecting = false;
+  int bindingEpoch = 0;
   Timer? timer;
   bool refreshPending = false, background = false;
   String syncNotice = '', uploadNotice = '';
@@ -246,7 +252,10 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   Future<void> init() async {
     try {
-      await Future.wait([pc.init(), rec.init()]);
+      await pc.init();
+      if (!mounted) return;
+      rec.usePairing(pc.pairingId);
+      await rec.init();
     } catch (_) {
       if (mounted) setState(() => notice = '无法初始化安全存储或录音，请检查设备权限');
     }
@@ -269,14 +278,15 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       refreshPending |= refresh;
       return;
     }
-    if (pc.owner == null || (pc.revoked && !refresh)) return;
+    if (pc.owner == null || pc.revoked || reconnecting) return;
+    final epoch = bindingEpoch;
     polling = true;
     try {
       if (!pc.connected) await pc.connect();
-      if (!mounted || !pc.connected) return;
+      if (!mounted || epoch != bindingEpoch || !pc.connected) return;
       final owner = pc.owner!;
       unawaited(sendAudio(owner));
-      if (background || tab == profile) return;
+      if (background || tab == profile || tab == agent) return;
       final page = tab;
       final failed = <String>[];
       for (final k in page == 0 ? [3, 2, 4, 1] : [page]) {
@@ -285,10 +295,17 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         }
         try {
           final rows = await pc.post('/list', {'kind': kinds[k]});
-          if (!mounted || pc.owner != owner || !pc.connected) return;
+          if (!mounted ||
+              epoch != bindingEpoch ||
+              pc.owner != owner ||
+              !pc.connected) {
+            return;
+          }
           data[k] = List<RowData>.from(rows as List);
         } catch (_) {
-          if (!pc.connected || pc.owner != owner) return;
+          if (epoch != bindingEpoch || !pc.connected || pc.owner != owner) {
+            return;
+          }
           failed.add(names[k]);
         }
       }
@@ -296,19 +313,21 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         syncNotice = failed.isEmpty ? '' : '${failed.join("、")}同步未完成，请刷新重试';
       }
     } catch (_) {
-      syncNotice = '连接异常，请重试';
+      if (epoch == bindingEpoch) syncNotice = '连接异常，请重试';
     } finally {
-      polling = false;
-      if (!pc.connected) {
-        data.clear();
-        if (mounted && editing) {
-          Navigator.of(context).popUntil((route) => route.isFirst);
+      if (epoch == bindingEpoch) {
+        polling = false;
+        if (!pc.connected) {
+          data.clear();
+          if (mounted && editing) {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+          }
         }
-      }
-      if (mounted) setState(() {});
-      if (refreshPending) {
-        refreshPending = false;
-        unawaited(poll(refresh: true));
+        if (mounted) setState(() {});
+        if (refreshPending) {
+          refreshPending = false;
+          unawaited(poll(refresh: true));
+        }
       }
     }
   }
@@ -362,6 +381,11 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             ),
           if (pc.owner != null && !rec.active)
             CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(ctx, 'rescan'),
+              child: const Text('重新扫码绑定'),
+            ),
+          if (pc.owner != null && !rec.active)
+            CupertinoActionSheetAction(
               isDestructiveAction: true,
               onPressed: () => Navigator.pop(ctx, 'forget'),
               child: const Text('解除绑定'),
@@ -380,48 +404,172 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   Future<void> deviceAction(String result) async {
     if (running) return;
     detailRequest++;
-    if (result == 'scan') {
+    if (result == 'forget' || result == 'rescan') {
+      final rescan = result == 'rescan';
+      if (rec.active ||
+          !await confirm(
+            context,
+            rescan ? '解除旧绑定并重新扫码？' : '解除绑定？',
+            '仅清除手机上的电脑绑定，无需电脑在线。未上传的录音会保留，重新配对后需手动确认上传。',
+          ) ||
+          !mounted ||
+          rec.active) {
+        return;
+      }
+      var cleared = false;
+      await act(() async {
+        bindingEpoch++;
+        polling = refreshPending = reconnecting = false;
+        rec.unbind();
+        agentMemory.clear();
+        data.clear();
+        syncNotice = uploadNotice = query = '';
+        try {
+          await pc.forget();
+          if (pc.retiredCredential) {
+            notice = '旧凭据已停用，系统未能删除它。请确认原电脑已撤销授权。';
+          }
+          cleared = true;
+          tab = 0;
+        } catch (_) {
+          notice = '无法清除本机绑定，请解锁手机后重试。未上传的录音已保留。';
+        }
+      });
+      if (!mounted || !rescan || !cleared) return;
+    }
+    if (result == 'scan' || result == 'rescan') {
       final raw = await Navigator.push<String>(
         context,
         CupertinoPageRoute(builder: (_) => const Scan()),
       );
       if (raw != null && mounted) {
         await act(() async {
-          setState(() => notice = '请在电脑端确认配对');
-          await pc.pair(raw);
-          notice = '';
+          setState(() => notice = '正在连接电脑，请保持同一局域网或开启 Tailscale。');
+          try {
+            await pc.pair(
+              raw,
+              onRequestSent: () {
+                if (mounted) setState(() => notice = '已发出配对请求，请在电脑端确认。');
+              },
+            );
+            rec.usePairing(pc.pairingId);
+            notice = syncNotice = '';
+          } on PairingIssue catch (issue) {
+            notice = issue.message;
+          } catch (_) {
+            notice = '未收到配对结果。请先在电脑上核对已配对的手机，再生成新码。';
+          }
         });
       }
-    } else if (result == 'forget') {
-      if (await confirm(context, '解除绑定？', '未上传的录音会保留。请同时在原电脑撤销设备授权。')) {
-        await act(() async {
-          await rec.unbind();
-          await pc.forget();
-          data.clear();
-          syncNotice = uploadNotice = query = "";
+      return;
+    }
+    if (reconnecting || pc.owner == null) return;
+    final epoch = bindingEpoch;
+    setState(() {
+      reconnecting = true;
+      notice = syncNotice = '';
+    });
+    try {
+      await pc.connect();
+    } catch (_) {
+      // 网络探测失败后仍允许用户离线解除绑定。
+    } finally {
+      if (mounted && bindingEpoch == epoch) {
+        setState(() {
+          reconnecting = false;
+          if (!pc.connected) {
+            data.clear();
+            syncNotice = '连接失败，请检查局域网或 Tailscale。电脑已删除此设备时，请重新扫码绑定。';
+          }
         });
+        if (pc.connected) unawaited(poll(refresh: true));
       }
-    } else if (pc.connected) {
-      await act(pc.connect);
-    } else {
-      await poll(refresh: true);
     }
   }
 
   Future<void> record([RowData? meeting]) async {
-    detailRequest++;
+    final request = ++detailRequest;
     if (!rec.active) {
       final owner = pc.owner;
-      meeting ??= await Navigator.push<RowData>(
-        context,
-        CupertinoPageRoute(builder: (_) => MeetingSetup(pc: pc)),
-      );
+      if (meeting == null) {
+        final setup = CupertinoPageRoute<RowData>(
+          builder: (_) => MeetingSetup(pc: pc),
+        );
+        meeting = await Navigator.push(context, setup);
+        // pop 返回时上一页还在退场。等转场结束再申请麦克风。
+        await setup.completed;
+        if (request != detailRequest) return;
+      }
       if (!mounted || owner != pc.owner) return;
       if (meeting == null) {
         unawaited(poll(refresh: true));
         return;
       }
-      await act(() => rec.start(owner, meeting: meeting));
+      // 只重试手机采集，不能重放创建会议的请求。等待授权时恢复正常刷新。
+      while (mounted && pc.owner == owner && !rec.active) {
+        RecordingStartError? failure;
+        final saved = meeting['id'] != null;
+        await act(() async {
+          try {
+            await rec.start(owner, meeting: meeting);
+          } on RecordingStartError catch (error) {
+            failure = error;
+            notice = '${error.issue.title}，${saved ? "请从原会议重新开始" : "录音未开始"}';
+          }
+        });
+        final issue = failure?.issue;
+        if (!mounted || issue == null) break;
+        final retry = await showCupertinoDialog<bool>(
+          context: context,
+          builder: (ctx) => CupertinoAlertDialog(
+            title: Text(issue.title),
+            content: Text(
+              [
+                if (saved) '会议已创建，无需重复创建。',
+                if (failure?.detail != null) failure!.detail!,
+                issue.hint,
+                if (issue == RecordingIssue.permission &&
+                    defaultTargetPlatform == TargetPlatform.iOS)
+                  '如果通过 LiveContainer 运行，请允许 LiveContainer 使用麦克风。',
+              ].join('\n'),
+            ),
+            actions: [
+              if (issue == RecordingIssue.permission ||
+                  issue == RecordingIssue.service)
+                CupertinoDialogAction(
+                  onPressed: () async {
+                    if (!await rec.openRecordingSettings() && ctx.mounted) {
+                      await showCupertinoDialog<void>(
+                        context: ctx,
+                        builder: (inner) => CupertinoAlertDialog(
+                          title: const Text('请手动打开系统设置'),
+                          content: const Text('在应用权限中允许麦克风访问。'),
+                          actions: [
+                            CupertinoDialogAction(
+                              onPressed: () => Navigator.pop(inner),
+                              child: const Text('知道了'),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                  },
+                  child: const Text('去设置'),
+                ),
+              CupertinoDialogAction(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              CupertinoDialogAction(
+                isDefaultAction: true,
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('重新开始'),
+              ),
+            ],
+          ),
+        );
+        if (retry != true) return;
+      }
     }
     if (!mounted || !rec.active) return;
     await Navigator.push<void>(
@@ -486,20 +634,19 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     }
     editing = true;
     bool startMeeting = false;
-    final changed = await Navigator.push<bool>(
-      context,
-      CupertinoPageRoute(
-        builder: (_) => Editor(
-          pc: pc,
-          k: k,
-          item: item,
-          recording: rec.active,
-          onStartMeeting: k == 1 && !rec.active
-              ? () => startMeeting = true
-              : null,
-        ),
+    final editor = CupertinoPageRoute<bool>(
+      builder: (_) => Editor(
+        pc: pc,
+        k: k,
+        item: item,
+        recording: rec.active,
+        onStartMeeting: k == 1 && !rec.active
+            ? () => startMeeting = true
+            : null,
       ),
     );
+    final changed = await Navigator.push(context, editor);
+    if (startMeeting) await editor.completed;
     editing = false;
     if (!mounted) return;
     if (startMeeting && owner == pc.owner && item != null) {
@@ -607,6 +754,18 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
           CupertinoListTile(
             padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
             leadingSize: 32,
+            leading: const ColorGlyph(
+              CupertinoIcons.qrcode_viewfinder,
+              PerchInk.blue,
+            ),
+            title: const Text('重新扫码绑定'),
+            trailing: const CupertinoListTileChevron(),
+            onTap: running ? null : () => deviceAction('rescan'),
+          ),
+        if (pc.owner != null && !rec.active)
+          CupertinoListTile(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
+            leadingSize: 32,
             leading: const ColorGlyph(CupertinoIcons.link, PerchInk.coral),
             title: Text(
               '解除绑定',
@@ -669,6 +828,9 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     ],
   );
 
+  bool get _showPairingGuide =>
+      (tab == 3 || tab == 4 || tab == agent) && pc.owner == null;
+
   Widget _header(DateTime now) => Padding(
     padding: const EdgeInsets.only(top: 6, bottom: 6),
     child: Row(
@@ -708,7 +870,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             ],
           ),
         ),
-        if (tab != profile)
+        if (tab != profile && !_showPairingGuide)
           PressFeedback(
             child: CupertinoButton(
               onPressed: device,
@@ -782,7 +944,11 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         const DeviceArt(connected: false, width: 168),
         const SizedBox(height: 21),
         Text(
-          '连接电脑后查看工作数据',
+          tab == agent
+              ? '连接电脑后使用 Agent'
+              : _showPairingGuide
+              ? '绑定电脑后查看${labels[tab]}'
+              : '连接电脑后查看工作数据',
           textAlign: TextAlign.center,
           style: TextStyle(
             fontWeight: FontWeight.w600,
@@ -792,7 +958,8 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 8),
         Text(
-          '离线时仍可录音',
+          _showPairingGuide ? '在电脑「移动端连接」中生成配对码' : '离线时仍可录音',
+          textAlign: TextAlign.center,
           style: TextStyle(
             color: PerchInk.muted.resolveFrom(context),
             fontSize: 15,
@@ -818,14 +985,22 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                   size: 20,
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  pc.owner == null ? '扫码绑定电脑' : '检查连接',
-                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                Flexible(
+                  child: Text(
+                    pc.owner == null ? '扫码绑定电脑' : '检查连接',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                  ),
                 ),
               ],
             ),
           ),
         ),
+        if (pc.owner != null && !rec.active)
+          CupertinoButton(
+            onPressed: running ? null : () => deviceAction('rescan'),
+            child: const Text('重新扫码绑定'),
+          ),
       ],
     ),
   );
@@ -960,10 +1135,10 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                 ],
               ),
       ),
-    if (running) const CupertinoActivityIndicator(),
+    if (running || reconnecting) const CupertinoActivityIndicator(),
     if (notice.isNotEmpty) _message(notice),
     if (pc.revoked)
-      _message('电脑已撤销授权，请解除绑定后重新扫码。')
+      _message('电脑已撤销授权，请重新扫码绑定。')
     else if (syncNotice.isNotEmpty)
       _message(syncNotice),
     if (uploadNotice.isNotEmpty && rec.pending > 0) _message(uploadNotice),
@@ -1031,6 +1206,26 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   );
 
   Widget _page(BuildContext context) {
+    if (tab == agent && pc.connected) {
+      return Column(
+        children: [
+          Expanded(
+            child: AgentHubPage(
+              pc: pc,
+              memory: agentMemory,
+              onDisconnect: () {
+                if (mounted) setState(data.clear);
+              },
+            ),
+          ),
+          if (rec.active)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: _recordBar(),
+            ),
+        ],
+      );
+    }
     final showBar = tab <= 1 || rec.active;
     final listPage = pc.connected && tab > 0 && tab < profile;
     final rows = listPage ? _filtered() : <RowData>[];
@@ -1212,6 +1407,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                     0 => CupertinoIcons.house,
                     3 => CupertinoIcons.checkmark_square,
                     4 => CupertinoIcons.lightbulb,
+                    agent => CupertinoIcons.bubble_left_bubble_right,
                     _ => CupertinoIcons.person,
                   }, size: 24),
                   activeIcon: TweenAnimationBuilder<double>(

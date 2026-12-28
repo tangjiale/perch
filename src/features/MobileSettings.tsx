@@ -5,9 +5,10 @@ import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import { command, native } from "../lib/api";
 import MobileDownloads from "./MobileDownloads";
+import { checkMobilePairing } from "./MobilePairingDialog";
 import "./mobile-settings.css";
 
-type Device = { id: string; name: string; since: number };
+type Device = { id: string; name: string; since: number; agent: boolean };
 type Address = { url: string; ip: string; interface: string; tailnet: boolean };
 type Status = {
   running: boolean;
@@ -19,7 +20,7 @@ type Status = {
   pending: Pick<Device, "id" | "name"> | null;
   devices: Device[];
 };
-type Action = "status" | "start" | "stop" | "name" | "issue" | "cancel" | "approve" | "reject" | "revoke";
+type Action = "status" | "start" | "stop" | "name" | "issue" | "cancel" | "approve" | "reject" | "revoke" | "agent-enable" | "agent-disable";
 type Params = { id?: string; address?: string; machineName?: string };
 type Shortcut = { shown: boolean; toggle: () => void };
 
@@ -98,6 +99,9 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
   }, [run]);
 
   const pairing = !!(qr || pending);
+  useEffect(() => {
+    if (pending) checkMobilePairing();
+  }, [pending?.id]);
   useEffect(() => {
     if (busy || !pairing) return;
     let stopped = false;
@@ -224,11 +228,17 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
                     <p>配对于 {new Date(device.since).toLocaleDateString("zh-CN")} · {device.id.slice(0, 8).toUpperCase()}</p>
                   </div>
                 </div>
-                <button className="icon-button danger" title="移除手机" aria-label={`移除 ${device.name}`} disabled={busy}
+                <div className="mobile-actions">
+                  <span>Agent</span>
+                  <Switch label={`允许 ${device.name} 使用 Agent Hub`} checked={!!device.agent} disabled={busy}
+                    onClick={() => void run(device.agent ? "agent-disable" : "agent-enable", { id: device.id })} />
+                  <button className="icon-button danger" title="移除手机" aria-label={`移除 ${device.name}`} disabled={busy}
                   onClick={() => { setError(""); setRevoke(device); }}><Trash2 size={15} /></button>
+                </div>
               </div>
             ))}
           </div> : null}
+          {status?.devices.length ? <p>开启 Agent 后，该手机可查看会话和用量，并调用电脑上的 Agent 处理项目，可能修改文件或消耗额度。关闭后不再接受新请求，已开始的任务会继续运行。</p> : null}
           <p>{status?.devices.length ? "关闭服务会保留配对。移除手机后，需重新扫码才能访问。" : "暂无已配对的手机。"}</p>
         </div>
       </div>

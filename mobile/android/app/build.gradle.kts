@@ -28,6 +28,10 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // 用户看到同版本内的序号，Android 覆盖安装仍比较递增的 versionCode。
+        val buildIndex = providers.environmentVariable("PERCH_BUILD_INDEX").orElse("1").get()
+        require(buildIndex.matches(Regex("[1-9][0-9]*")))
+        resValue("string", "perch_build_index", buildIndex)
     }
 
     signingConfigs {

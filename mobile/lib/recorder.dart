@@ -61,6 +61,22 @@ class _Session {
   };
 }
 
+enum RecordingIssue {
+  permission('麦克风权限未开启', '请在系统设置中允许栖点使用麦克风，返回后点「重新开始」。'),
+  storage('无法保存录音', '请检查手机剩余空间和安全存储是否可用。请勿卸载应用，以免丢失待传录音。'),
+  service('后台录音服务未启动', '请保持应用在前台，检查麦克风和后台运行权限后重试。'),
+  capture('麦克风未启动', '请检查音频输入设备后重试。');
+
+  const RecordingIssue(this.title, this.hint);
+  final String title, hint;
+}
+
+class RecordingStartError extends StateError {
+  RecordingStartError(this.issue, [this.detail]) : super(issue.title);
+  final String? detail;
+  final RecordingIssue issue;
+}
+
 class Recorder extends ChangeNotifier {
   Recorder()
     : _platform = Platform.isAndroid
@@ -99,6 +115,7 @@ class Recorder extends ChangeNotifier {
   Directory? _root;
   SecretKey? _key;
   AudioRecorder? _mic;
+  bool _nativeInput = false;
   StreamSubscription<Uint8List>? _audio;
   StreamSubscription<RecordState>? _states;
   Future<void>? _startup, _upload;
@@ -108,7 +125,9 @@ class Recorder extends ChangeNotifier {
   final live = LiveTranscript();
   String get meetingTitle => _current?.meeting?['title'] ?? '手机会议';
   String? get meetingId => _current?.remoteId;
-  String _generation = '';
+  String _legacyGeneration = '';
+  String? _pairingId;
+  String get _generation => _pairingId ?? _legacyGeneration;
   String? _target;
   int _epoch = 0, _bytes = 0;
   bool _disposed = false, _stopping = false, _failed = false;
@@ -196,11 +215,13 @@ class Recorder extends ChangeNotifier {
       }
       _key = SecretKey(base64Decode(raw));
     }
-    if (await _file('binding').exists()) {
-      _generation = utf8.decode(await _read('binding'));
-    } else {
-      _generation = _id();
-      await _save('binding', utf8.encode(_generation));
+    if (_pairingId == null) {
+      if (await _file('binding').exists()) {
+        _legacyGeneration = utf8.decode(await _read('binding'));
+      } else {
+        _legacyGeneration = _id();
+        await _save('binding', utf8.encode(_legacyGeneration));
+      }
     }
     _sessions.clear();
     _damaged = 0;
@@ -231,9 +252,28 @@ class Recorder extends ChangeNotifier {
     if (_damaged > 0) status = '有 $_damaged 场录音无法恢复，原文件已保留';
     if (!_disposed && (_ios || _android)) {
       // 排队后再核对会话，避免上一场残留的锁屏按钮结束下一场。
-      _channel.setMethodCallHandler(
-        (call) => _control.run(() async {
-          if (call.arguments != _current?.id || !active) return;
+      _channel.setMethodCallHandler((call) async {
+        // 首帧到达时 start 仍持有控制队列，音频不能排在 start 后面。
+        final current = _current;
+        if (current == null) return;
+        if (_nativeInput && call.method == 'pcm') {
+          final args = call.arguments;
+          if (args is List &&
+              args.length == 2 &&
+              args.first == current.id &&
+              args.last is Uint8List &&
+              !_stopping) {
+            _receive(current, args.last as Uint8List);
+          }
+          return;
+        }
+        if (call.arguments != current.id) return;
+        if (_nativeInput && call.method == 'pcmEnded') {
+          _interrupt(current);
+          return;
+        }
+        await _control.run(() async {
+          if (_current != current) return;
           switch (call.method) {
             case 'pause':
               await _pause();
@@ -242,8 +282,8 @@ class Recorder extends ChangeNotifier {
             case 'stop':
               await _end();
           }
-        }),
-      );
+        });
+      });
       await _show('reset');
     }
     _notify();
@@ -335,100 +375,204 @@ class Recorder extends ChangeNotifier {
     }
   }
 
+  Future<bool> openRecordingSettings() async {
+    try {
+      return await _channel.invokeMethod<bool>('settings') == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  Future<({bool allowed, bool native})> _requestMicrophone() async {
+    if (_ios) {
+      // 直接向正在运行的宿主请求音频权限。旧原生桥仍可由录音插件处理。
+      try {
+        final mode = await _channel
+            .invokeMethod<Object>('microphone')
+            .timeout(const Duration(seconds: 60));
+        if (mode != null) {
+          return (
+            allowed: mode == true || mode == 'pcm',
+            native: mode == 'pcm',
+          );
+        }
+      } on MissingPluginException {
+        // 使用插件的系统授权流程。
+      }
+    }
+    return (
+      allowed: await (_mic ??= AudioRecorder()).hasPermission(request: true),
+      native: false,
+    );
+  }
+
   Future<void> start(String? owner, {Map<String, dynamic>? meeting}) {
     final epoch = _epoch;
     return _control.run(() async {
-      await init();
       if (active || _disposed) return;
-      final mic = _mic ??= AudioRecorder();
-      if (!await mic.hasPermission()) {
-        status = '请在系统设置中允许麦克风访问';
-        _notify();
-        throw StateError(status);
-      }
-      final s =
-          _Session(
-              _id(),
-              epoch == _epoch && owner != '' ? owner : null,
-              _generation,
-            )
-            ..meetingOwner = owner
-            ..meeting = meeting == null
-                ? null
-                : {
-                    if (meeting['id'] != null) 'id': meeting['id'],
-                    if (meeting['revision'] != null)
-                      'revision': meeting['revision'],
-                    'title': meeting['title'],
-                    if (meeting['context'] != null)
-                      'context': meeting['context'],
-                  };
-      await _disk.run(() async {
-        await Directory('${_root!.path}/${s.id}').create();
-        // 会议资料可能有长笔记，只加密写入一次，不跟随每秒的进度反复重写。
-        if (s.meeting != null) {
-          await _save('${s.id}/meeting', utf8.encode(jsonEncode(s.meeting)));
-        }
-        await _saveMeta(s);
-        _sessions.add(s);
-      });
-      _current = s;
-      live.reset();
-      _bytes = 0;
-      _peak = 0;
-      if (!_disposed) _levels.value = const [];
-      _buffer.clear();
-      _failed = _stopping = paused = false;
-      status = '录音中';
+      var phase = RecordingIssue.capture;
       try {
+        final access = await _requestMicrophone();
+        if (!access.allowed) {
+          throw RecordingStartError(RecordingIssue.permission);
+        }
+        if (_disposed) return;
+        phase = RecordingIssue.storage;
+        await init();
+        if (_disposed) return;
+        final s =
+            _Session(
+                _id(),
+                epoch == _epoch && owner != '' ? owner : null,
+                _generation,
+              )
+              ..meetingOwner = owner
+              ..meeting = meeting == null
+                  ? null
+                  : {
+                      if (meeting['id'] != null) 'id': meeting['id'],
+                      if (meeting['revision'] != null)
+                        'revision': meeting['revision'],
+                      'title': meeting['title'],
+                      if (meeting['context'] != null)
+                        'context': meeting['context'],
+                    };
+        await _disk.run(() async {
+          await Directory('${_root!.path}/${s.id}').create();
+          // 会议资料可能有长笔记，只加密写入一次，不跟随每秒的进度反复重写。
+          if (s.meeting != null) {
+            await _save('${s.id}/meeting', utf8.encode(jsonEncode(s.meeting)));
+          }
+          await _saveMeta(s);
+          _sessions.add(s);
+        });
+        _current = s;
+        live.reset();
+        _bytes = 0;
+        _peak = 0;
+        if (!_disposed) _levels.value = const [];
+        _buffer.clear();
+        _failed = _stopping = paused = false;
+        status = '录音中';
         _lockControls = null;
         if (_android) {
+          phase = RecordingIssue.service;
           await _show('prepare');
           // 先确认系统已接管麦克风前台服务，用户此后可直接锁屏。
           await _show('start');
         }
         // 权限弹窗可能停留很久。只在开始实际采集时取时间，补传时不再重算。
+        phase = RecordingIssue.storage;
         s.startedAt = DateTime.now().millisecondsSinceEpoch;
         await _disk.run(() => _saveMeta(s));
-        final stream = await mic.startStream(
-          const RecordConfig(
-            encoder: AudioEncoder.pcm16bits,
-            sampleRate: 16000,
-            numChannels: 1,
-            androidConfig: AndroidRecordConfig(manageBluetooth: false),
-          ),
-        );
-        _audio = stream.listen(
-          (data) => _receive(s, data),
-          onError: (Object _) => _interrupt(s),
-          onDone: () => _interrupt(s),
-        );
-        _states = mic.onStateChanged().listen((state) {
-          if (_current != s || _stopping) return;
-          if (state == RecordState.pause && !paused) {
-            paused = true;
-            _flush(s);
-            status = '录音已暂停';
-            unawaited(_show('update'));
-            _notify();
-          } else if (state == RecordState.record && paused) {
-            paused = false;
-            status = '录音中';
-            unawaited(_show('update'));
-            _notify();
-          } else if (state == RecordState.stop) {
-            _interrupt(s);
-          }
-        }, onError: (Object _) => _interrupt(s));
+        phase = RecordingIssue.capture;
+        if (access.native) {
+          await _startNative(s);
+        } else {
+          await _startInput(_mic ??= AudioRecorder(), s);
+        }
         if (_ios) await _show('start');
         _notify();
-      } catch (_) {
-        await _end();
-        status = '录音启动失败，请检查麦克风和后台权限';
+      } catch (error) {
+        if (active) await _end();
+        final failure = error is RecordingStartError
+            ? error
+            : RecordingStartError(phase);
+        status = failure.issue.title;
         _notify();
-        throw StateError(status);
+        throw failure;
       }
     });
+  }
+
+  Future<void> _startInput(AudioRecorder mic, _Session s) async {
+    try {
+      final stream = await mic.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: 16000,
+          numChannels: 1,
+          androidConfig: AndroidRecordConfig(manageBluetooth: false),
+        ),
+      );
+      _audio = stream.listen(
+        (data) => _receive(s, data),
+        onError: (Object _) => _interrupt(s),
+        onDone: () => _interrupt(s),
+      );
+      _states = mic.onStateChanged().listen((state) {
+        if (_current != s || _stopping) return;
+        if (state == RecordState.pause && !paused) {
+          paused = true;
+          _flush(s);
+          status = '录音已暂停';
+          unawaited(_show('update'));
+          _notify();
+        } else if (state == RecordState.record && paused) {
+          paused = false;
+          status = '录音中';
+          unawaited(_show('update'));
+          _notify();
+        } else if (state == RecordState.stop) {
+          _interrupt(s);
+        }
+      }, onError: (Object _) => _interrupt(s));
+    } catch (_) {
+      if (!_ios || _bytes != 0) rethrow;
+      // 仅在系统授权成功且尚未产生音频时切换，避免双路采集。
+      await _states?.cancel();
+      await _audio?.cancel();
+      _states = null;
+      _audio = null;
+      try {
+        await mic.stop().timeout(const Duration(seconds: 3));
+      } on PlatformException {
+        // 插件未能创建音频引擎时也可能没有可停止的实例。
+      }
+      await _startNative(s);
+    }
+  }
+
+  Future<void> _startNative(_Session s) async {
+    _nativeInput = true;
+    try {
+      if (await _channel
+              .invokeMethod<bool>('pcmStart', s.id)
+              .timeout(const Duration(seconds: 7)) !=
+          true) {
+        throw RecordingStartError(RecordingIssue.capture, '原生音频输入未就绪');
+      }
+    } on TimeoutException {
+      throw RecordingStartError(
+        RecordingIssue.capture,
+        '等待 iOS 音频输入超时，已取消本次录音',
+      );
+    } on PlatformException catch (error) {
+      final stage = switch (error.code) {
+        'category' => '配置录音模式失败',
+        'activate' => '无法激活音频会话',
+        'input' => '系统没有可用的麦克风',
+        'queue' => '创建音频队列失败',
+        'buffer' => '分配音频缓冲区失败',
+        'timeout' => '未收到麦克风音频',
+        'interrupted' => '录音被系统中断',
+        _ => '原生录音启动失败',
+      };
+      final code = error.details;
+      throw RecordingStartError(
+        RecordingIssue.capture,
+        code is int && code != 0 ? '$stage（iOS $code）' : stage,
+      );
+    }
+  }
+
+  Future<void> _inputControl(String action) async {
+    if (await _channel
+            .invokeMethod<bool>(action, _current!.id)
+            .timeout(const Duration(seconds: 3)) !=
+        true) {
+      throw StateError('录音控制失败');
+    }
   }
 
   void _interrupt(_Session s) {
@@ -487,7 +631,7 @@ class Recorder extends ChangeNotifier {
   Future<void> _pause() async {
     final s = _current;
     if (s == null || paused) return;
-    await _mic!.pause();
+    await (_nativeInput ? _inputControl('pcmPause') : _mic!.pause());
     paused = true;
     _flush(s);
     await _disk.tail;
@@ -499,7 +643,7 @@ class Recorder extends ChangeNotifier {
   Future<void> resume() => _control.run(_resume);
   Future<void> _resume() async {
     if (!active || !paused) return;
-    await _mic!.resume();
+    await (_nativeInput ? _inputControl('pcmResume') : _mic!.resume());
     paused = false;
     status = '录音中';
     await _show('update');
@@ -543,7 +687,11 @@ class Recorder extends ChangeNotifier {
     // 麦克风异常不代表磁盘写入失败。无论原生停止是否成功，都要保存已收到的 PCM。
     var inputError = false;
     try {
-      await _mic!.stop().timeout(const Duration(seconds: 5));
+      if (_nativeInput) {
+        await _inputControl('pcmStop');
+      } else {
+        await _mic!.stop().timeout(const Duration(seconds: 5));
+      }
     } catch (_) {
       inputError = true;
     }
@@ -555,6 +703,7 @@ class Recorder extends ChangeNotifier {
     } catch (_) {
       inputError = true;
     }
+    _nativeInput = false;
     _states = null;
     _audio = null;
     _flush(s);
@@ -599,16 +748,17 @@ class Recorder extends ChangeNotifier {
     _upload = null;
   }
 
-  Future<void> unbind() {
+  // 每次扫码产生独立标识，与电脑凭据一起持久化。即使同一台电脑重新
+  // 配对，也不得自动接收旧录音。解绑本身不能依赖录音密钥或磁盘队列。
+  void usePairing(String? pairingId) {
+    if (_pairingId == pairingId) return;
     _invalidateUploads();
     _target = null;
-    return _disk.run(() async {
-      await init();
-      _generation = _id();
-      await _save('binding', utf8.encode(_generation));
-      _notify();
-    });
+    _pairingId = pairingId;
+    _notify();
   }
+
+  void unbind() => usePairing(_id());
 
   // 只读取当前绑定、当前会议已确认上传的音频。预览超时不阻塞下一次上传。
   Future<void> preview(String owner, RecorderPost post) async {

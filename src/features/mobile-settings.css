@@ -86,8 +86,8 @@
 .mobile-qr { margin-top: 14px; }
 .mobile-qr canvas:not([hidden]) {
   display: block;
-  width: min(260px, 100%);
-  height: auto;
+  width: min(260px, 100%) !important;
+  height: auto !important;
   border-radius: var(--lg-radius-control);
 }
 .mobile-settings .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

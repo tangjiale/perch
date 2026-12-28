@@ -181,6 +181,26 @@ void main() {
     expect(log, hasLength(2));
   });
 
+  test('重启沿用配对标识自动补传，新配对保留同一电脑的旧录音等待确认', () async {
+    r.usePairing('first-pair');
+    await r.start('A');
+    mic.feed(32000);
+    await r.stop();
+    final restored = reopen()..usePairing('first-pair');
+    await restored.init();
+    expect(restored.needsConsent, isFalse);
+    restored.unbind();
+    restored.dispose();
+    final fresh = reopen()..usePairing('second-pair');
+    await fresh.sync('A', post);
+    expect(log, isEmpty);
+    expect(fresh.needsConsent, isTrue);
+    await fresh.sync('A', post, confirm: true);
+    expect(log.map((row) => row['path']), ['/chunk', '/finish']);
+    expect(fresh.pending, 0);
+    fresh.dispose();
+  });
+
   test('解绑不等待在途网络，旧确认无效；重启后同电脑仍需同意，换绑从零开始', () async {
     await r.start('A');
     mic.feed(64000);
@@ -194,10 +214,10 @@ void main() {
       }
     });
     await started.future;
-    await r.unbind();
+    r.unbind();
     release.complete();
     await old;
-    final again = reopen();
+    final again = reopen()..usePairing('new-pairing');
     await again.sync('A', post);
     await again.sync('B', post);
     expect(log, hasLength(2));
@@ -354,7 +374,7 @@ void main() {
       }
     });
     await sent.future;
-    await r.unbind();
+    r.unbind();
     try {
       await old.timeout(const Duration(milliseconds: 300));
       expect(r.pending, 1);

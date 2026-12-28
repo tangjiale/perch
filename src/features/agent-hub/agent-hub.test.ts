@@ -1,0 +1,662 @@
+import { describe, expect, it } from "vitest";
+import {
+  USAGE_AUTO_REFRESH_OPTIONS,
+  computeConversationContextUsage,
+  detectMessageHandoff,
+  extractFolderName,
+  filterModels,
+  formatCompactTokens,
+  formatDisplayPercent,
+  formatEffortLabel,
+  formatEffortTooltip,
+  formatFileSize,
+  formatMessageTimestamp,
+  formatRelativeObservedAt,
+  formatResetCountdown,
+  formatUsagePrimary,
+  formatUsageStatusText,
+  formatWorkDuration,
+  isConnectionReadyForUsageBar,
+  normalizeProjectFolders,
+  resolveDefaultExecModelSelection,
+  resolveDefaultModelSelection,
+  resolveModelContextWindow,
+  resolvePickerSliderModel,
+  sortPinnedItems,
+  sortUsageSnapshots,
+  type AgentHubConnection,
+  type AgentHubMessage,
+  type AgentHubModel,
+  type AgentHubRun,
+  type AgentHubUsageSnapshot,
+} from "../../lib/agent-hub";
+
+describe("agent-hub helpers", () => {
+  const models: AgentHubModel[] = [
+    {
+      id: "gpt-6.3-astra",
+      displayName: "GPT-6.3-Astra",
+      connectionId: "codex",
+      agentType: "codex",
+      providerLabel: "Codex",
+      effortLevels: ["low", "medium", "high"],
+      supportsFast: false,
+      isDefault: true,
+      source: "codex app-server",
+    },
+    {
+      id: "grok-4.7-build-fast",
+      displayName: "grok-4.7-build-fast",
+      connectionId: "grok",
+      agentType: "grok",
+      providerLabel: "Grok",
+      effortLevels: ["low", "medium", "high"],
+      supportsFast: true,
+      isDefault: false,
+      source: "grok models",
+    },
+    {
+      id: "glm-5",
+      displayName: "GLM Coding Plan（经 claude）",
+      connectionId: "glm_coding_plan",
+      agentType: "glm_coding_plan",
+      providerLabel: "GLM Coding Plan",
+      effortLevels: ["low", "medium", "high"],
+      supportsFast: false,
+      isDefault: false,
+      source: "subscription-alias",
+    },
+  ];
+
+  it("按智能体分类过滤，输入关键词时跨智能体全局搜索", () => {
+    expect(filterModels(models, "codex", "").map((m) => m.id)).toEqual([
+      "gpt-6.3-astra",
+    ]);
+    expect(filterModels(models, "codex", "grok").map((m) => m.id)).toEqual([
+      "grok-4.7-build-fast",
+    ]);
+    expect(filterModels(models, "codex", "glm").map((m) => m.id)).toEqual([
+      "glm-5",
+    ]);
+  });
+
+  it("正确格式化最紧张窗口、积分、MCP 额度、余额，未知不显示为 0%", () => {
+    const base: Omit<AgentHubUsageSnapshot, "id" | "metricKind" | "windowKey" | "windowLabel" | "value" | "unit" | "direction" | "status"> = {
+      connectionId: "codex",
+      accountKey: "default",
+      sourceKind: "codex app-server",
+      confidence: "official",
+      observedAt: 1,
+    };
+
+    expect(formatUsagePrimary([]).text).toBe("--");
+    expect(
+      formatUsagePrimary([
+        {
+          ...base,
+          id: "u1",
+          metricKind: "quota_used_percent",
+          windowKey: "primary",
+          windowLabel: "5h",
+          value: null,
+          unit: "%",
+          direction: "used",
+          status: "unavailable",
+        },
+      ]).text,
+    ).toBe("--");
+
+    const codex = formatUsagePrimary([
+      {
+        ...base,
+        id: "c1",
+        metricKind: "quota_used_percent",
+        windowKey: "primary",
+        windowLabel: "5h",
+        value: 100,
+        unit: "%",
+        direction: "used",
+        status: "fresh",
+      },
+      {
+        ...base,
+        id: "c2",
+        metricKind: "quota_used_percent",
+        windowKey: "secondary",
+        windowLabel: "每周",
+        value: 16,
+        unit: "%",
+        direction: "used",
+        status: "fresh",
+      },
+      {
+        ...base,
+        id: "c3",
+        metricKind: "credits",
+        windowKey: "balance",
+        windowLabel: "积分",
+        value: 970.5,
+        unit: "积分",
+        direction: "remaining",
+        status: "fresh",
+      },
+    ]);
+    expect(codex.text).toBe("100%");
+    expect(codex.secondary).toBe("970 积分");
+
+    const glm = formatUsagePrimary([
+      {
+        ...base,
+        id: "g1",
+        connectionId: "glm_coding_plan",
+        metricKind: "mcp_quota_percent",
+        windowKey: "5h",
+        windowLabel: "5h / MCP",
+        value: 13,
+        unit: "%",
+        direction: "used",
+        status: "fresh",
+      },
+    ]);
+    expect(glm.text).toBe("13%");
+    expect(glm.secondary).toBe("MCP");
+
+    const ds = formatUsagePrimary([
+      {
+        ...base,
+        id: "d1",
+        connectionId: "deepseek_api",
+        metricKind: "balance",
+        windowKey: "CNY",
+        windowLabel: "余额",
+        value: 78.34,
+        unit: "¥",
+        direction: "remaining",
+        status: "fresh",
+      },
+    ]);
+    expect(ds.text).toBe("¥78.34");
+  });
+
+  it("格式化重置倒计时", () => {
+    const now = Date.parse("2026-12-28T06:00:00Z");
+    expect(formatResetCountdown("2026-12-28T06:53:00Z", now)).toBe("53分钟");
+    expect(formatResetCountdown("2026-12-30T10:00:00Z", now)).toBe("2天 4小时");
+    expect(formatResetCountdown(null, now)).toBe("");
+  });
+
+  it("Antigravity 窗口优先展示 Gemini，区分 auth_required 状态文案", () => {
+    const base = {
+      connectionId: "antigravity",
+      accountKey: "default",
+      metricKind: "quota_used_percent",
+      value: 10,
+      unit: "%",
+      direction: "used",
+      sourceKind: "agy usage",
+      confidence: "official",
+      status: "fresh",
+      observedAt: 1,
+    };
+    const sorted = sortUsageSnapshots([
+      { ...base, id: "1", windowKey: "3p-5h", windowLabel: "Claude/GPT 5h" },
+      { ...base, id: "2", windowKey: "gemini-weekly", windowLabel: "Gemini 周" },
+      { ...base, id: "3", windowKey: "gemini-5h", windowLabel: "Gemini 5h" },
+      { ...base, id: "4", windowKey: "monthly", windowLabel: "每月" },
+      { ...base, id: "5", windowKey: "secondary", windowLabel: "每周" },
+      { ...base, id: "6", windowKey: "primary", windowLabel: "5h" },
+      { ...base, id: "7", windowKey: "mcp", windowLabel: "MCP" },
+    ]);
+    expect(sorted.map((s) => s.windowKey)).toEqual([
+      "gemini-5h",
+      "gemini-weekly",
+      "primary",
+      "secondary",
+      "monthly",
+      "mcp",
+      "3p-5h",
+    ]);
+    expect(formatUsageStatusText("auth_required", "deepseek_api")).toBe("需配置 Key");
+    expect(formatUsageStatusText("auth_required", "opencode_go")).toBe("需配置 Key");
+    expect(formatUsageStatusText("error", "glm_coding_plan")).toBe("查询失败");
+    expect(formatUsageStatusText("unavailable", "grok")).toBe("不可用");
+  });
+
+  it("过滤未连接或无有效用量的 agent，并格式化相对时间与已用/剩余比例", () => {
+    const connBase: AgentHubConnection = {
+      id: "codex",
+      kind: "executor",
+      agentType: "codex",
+      displayName: "Codex",
+      resolvedPath: "/opt/homebrew/bin/codex",
+      capabilities: {
+        structuredEvents: true,
+        sessionResume: true,
+        modelList: true,
+        modelSwitch: true,
+        effort: true,
+        effortLevels: [],
+        fastMode: false,
+        permissionCallback: false,
+        readonly: false,
+        cancelAndDrain: true,
+        account: true,
+        quota: true,
+        tokenUsage: true,
+        toolEvents: true,
+      },
+      config: {},
+      enabled: true,
+      visibleInBar: true,
+      hasSecret: false,
+      sortOrder: 1,
+      updatedAt: 1,
+    };
+    const snapBase: AgentHubUsageSnapshot = {
+      id: "s1",
+      connectionId: "codex",
+      accountKey: "default",
+      metricKind: "quota_used_percent",
+      windowKey: "primary",
+      windowLabel: "5h",
+      value: 20,
+      unit: "%",
+      direction: "used",
+      sourceKind: "test",
+      confidence: "official",
+      status: "fresh",
+      observedAt: 1,
+    };
+
+    expect(isConnectionReadyForUsageBar(connBase, [snapBase])).toBe(true);
+    expect(
+      isConnectionReadyForUsageBar({ ...connBase, resolvedPath: null }, [snapBase]),
+    ).toBe(false);
+    expect(
+      isConnectionReadyForUsageBar(
+        { ...connBase, id: "grok", agentType: "grok" },
+        [{ ...snapBase, value: null, status: "unavailable" }],
+      ),
+    ).toBe(false);
+    expect(
+      isConnectionReadyForUsageBar(
+        { ...connBase, id: "opencode_go", kind: "usage_only", resolvedPath: null },
+        [{ ...snapBase, value: null, status: "auth_required" }],
+      ),
+    ).toBe(false);
+    expect(
+      isConnectionReadyForUsageBar(
+        { ...connBase, id: "opencode_go", kind: "usage_only", resolvedPath: null },
+        [snapBase],
+      ),
+    ).toBe(true);
+
+    const now = Date.parse("2026-12-28T08:00:00Z");
+    expect(formatRelativeObservedAt(now - 20_000, now)).toBe("刚刚");
+    expect(formatRelativeObservedAt(now - 5 * 60_000, now)).toBe("5分钟前");
+    expect(formatRelativeObservedAt(now - 2 * 3_600_000, now)).toBe("2小时前");
+
+    expect(formatDisplayPercent(16, "used")).toBe(16);
+    expect(formatDisplayPercent(16, "remaining")).toBe(84);
+    expect(formatDisplayPercent(120, "remaining")).toBe(0);
+  });
+
+  it("准确映射各 Agent 原生思考档位中文名与悬停提示", () => {
+    expect(formatEffortLabel("minimal")).toBe("极低");
+    expect(formatEffortLabel("xhigh")).toBe("极高");
+    expect(formatEffortLabel("max")).toBe("最大");
+    expect(formatEffortLabel("ultra")).toBe("超高");
+    expect(formatEffortLabel("persistent")).toBe("持续");
+    expect(formatEffortTooltip("persistent")).toBe("持续 (Persistent)");
+    expect(formatEffortTooltip("xhigh")).toBe("极高 (Extra High)");
+    expect(formatEffortLabel("custom-level")).toBe("custom-level");
+  });
+
+  it("格式化附件大小", () => {
+    expect(formatFileSize(512)).toBe("512 B");
+    expect(formatFileSize(2048)).toBe("2 KB");
+    expect(formatFileSize(2 * 1024 * 1024 + 512 * 1024)).toBe("2.5 MB");
+  });
+
+  it("切换左侧智能体标签时滑块跟随展示目标 Agent 的原生思考档位", () => {
+    const list: AgentHubModel[] = [
+      {
+        id: "gpt-6.3-astra",
+        displayName: "GPT-6.3-Astra",
+        connectionId: "codex",
+        agentType: "codex",
+        providerLabel: "Codex",
+        effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+        supportsFast: false,
+        isDefault: true,
+        source: "codex",
+      },
+      {
+        id: "glm-5",
+        displayName: "GLM-5",
+        connectionId: "glm_coding_plan",
+        agentType: "glm_coding_plan",
+        providerLabel: "GLM Coding Plan",
+        effortLevels: ["low", "medium", "high"],
+        supportsFast: false,
+        isDefault: true,
+        source: "glm",
+      },
+      {
+        id: "openai/gpt-5.4",
+        displayName: "openai/gpt-5.4",
+        connectionId: "opencode",
+        agentType: "opencode",
+        providerLabel: "OpenCode",
+        effortLevels: [],
+        supportsFast: false,
+        isDefault: true,
+        source: "opencode",
+      },
+    ];
+    // 当前选中的是 GLM（3 档），切到左侧 Codex 应显示 Codex 的 7 档
+    const onCodex = resolvePickerSliderModel(list, "codex", "glm_coding_plan", "glm-5", "");
+    expect(onCodex?.id).toBe("gpt-6.3-astra");
+    expect(onCodex?.effortLevels).toHaveLength(7);
+
+    // 切到 OpenCode 应返回无档位模型
+    const onOpenCode = resolvePickerSliderModel(list, "opencode", "glm_coding_plan", "glm-5", "");
+    expect(onOpenCode?.id).toBe("openai/gpt-5.4");
+    expect(onOpenCode?.effortLevels).toEqual([]);
+  });
+
+  it("格式化 token 与解析各模型上下文窗口", () => {
+    expect(formatCompactTokens(0)).toBe("0");
+    expect(formatCompactTokens(842)).toBe("842");
+    expect(formatCompactTokens(256_000)).toBe("256k");
+    expect(formatCompactTokens(298_420)).toBe("298.4k");
+    expect(formatCompactTokens(1_000_000)).toBe("1M");
+    expect(formatCompactTokens(1_250_000)).toBe("1.3M");
+
+    expect(resolveModelContextWindow("gpt-6.2-sol", "codex")).toBe(1_000_000);
+    expect(resolveModelContextWindow("gemini-2.5-pro", "antigravity")).toBe(1_000_000);
+    expect(resolveModelContextWindow("claude-opus-4-6", "claude")).toBe(1_000_000);
+    expect(resolveModelContextWindow("claude-sonnet-4", "claude")).toBe(200_000);
+    expect(resolveModelContextWindow("grok-4.7-build-fast", "grok")).toBe(256_000);
+    expect(resolveModelContextWindow("deepseek-flash", "dsh")).toBe(128_000);
+    expect(resolveModelContextWindow("glm-5", "glm_coding_plan")).toBe(128_000);
+    expect(
+      resolveModelContextWindow("glm-5", "glm_coding_plan", {
+        context_window: 200_000,
+      }),
+    ).toBe(200_000);
+  });
+
+  it("基于最近运行 usage 或会话内容估算上下文占用", () => {
+    const runWithUsage: AgentHubRun = {
+      id: "r1",
+      conversationId: "c1",
+      connectionId: "codex",
+      agentType: "codex",
+      dispatchKey: "d1",
+      stage: "execute",
+      status: "completed",
+      fastMode: false,
+      usage: {
+        input_tokens: 200_000,
+        cached_input_tokens: 80_000,
+        output_tokens: 18_400,
+      },
+      startedAt: 1000,
+      endedAt: 2000,
+    };
+    const msgAfterRun: AgentHubMessage = {
+      id: "m2",
+      conversationId: "c1",
+      seq: 2,
+      role: "user",
+      content: "继续优化",
+      messageKind: "text",
+      metadata: {},
+      createdAt: 3000,
+    };
+    const msgSameRun: AgentHubMessage = {
+      id: "m1",
+      conversationId: "c1",
+      seq: 1,
+      role: "assistant",
+      runId: "r1",
+      content: "a".repeat(1000),
+      messageKind: "text",
+      metadata: {},
+      createdAt: 2500,
+    };
+
+    const fromRun = computeConversationContextUsage({
+      runs: [runWithUsage],
+      messages: [msgSameRun, msgAfterRun],
+      draftInput: "",
+      modelId: "gpt-6.2-sol",
+      agentType: "codex",
+    });
+    expect(fromRun.isEstimatedFromRun).toBe(true);
+    expect(fromRun.sourceNote).toBe("根据上一次响应的估算值");
+    expect(fromRun.maxTokens).toBe(1_000_000);
+    // 298400 + 3 (ceil(4 * 0.7)) = 298403
+    expect(fromRun.usedTokens).toBe(298_403);
+    expect(fromRun.percent).toBe(30);
+    expect(fromRun.usedText).toBe("298.4k");
+    expect(fromRun.maxText).toBe("1M");
+
+    const fromDraft = computeConversationContextUsage({
+      runs: [],
+      messages: [
+        {
+          id: "m0",
+          conversationId: "c1",
+          seq: 1,
+          role: "user",
+          content: "你好世界",
+          messageKind: "text",
+          metadata: {},
+          createdAt: 100,
+        },
+      ],
+      constraints: [
+        { id: "k1", text: "保持简洁", createdAt: 50 },
+      ],
+      acceptedPlanMd: "# Plan",
+      draftInput: "hello",
+      modelId: "deepseek-flash",
+      agentType: "dsh",
+    });
+    expect(fromDraft.isEstimatedFromRun).toBe(false);
+    expect(fromDraft.sourceNote).toBe("根据当前会话内容估算");
+    expect(fromDraft.maxTokens).toBe(128_000);
+    expect(fromDraft.usedTokens).toBeGreaterThan(0);
+    expect(fromDraft.percent).toBe(0);
+  });
+
+  it("规范化多文件夹列表并提取目录名", () => {
+    expect(
+      normalizeProjectFolders([
+        " /Users/dev/app ",
+        "",
+        "/Users/dev/shared",
+        "/Users/dev/app",
+        "   ",
+      ]),
+    ).toEqual(["/Users/dev/app", "/Users/dev/shared"]);
+
+    expect(extractFolderName("/Users/dev/self-workbench/")).toBe("self-workbench");
+    expect(extractFolderName("C:\\Code\\demo\\")).toBe("demo");
+    expect(extractFolderName("  ")).toBe("");
+  });
+
+  it("按置顶状态与置顶时间排序，未置顶保持按更新时间倒序", () => {
+    const sorted = sortPinnedItems([
+      { id: "a", pinned: false, pinnedAt: null, updatedAt: 300 },
+      { id: "b", pinned: true, pinnedAt: 100, updatedAt: 100 },
+      { id: "c", pinned: false, pinnedAt: null, updatedAt: 500 },
+      { id: "d", pinned: true, pinnedAt: 250, updatedAt: 50 },
+    ]);
+    expect(sorted.map((x) => x.id)).toEqual(["d", "b", "c", "a"]);
+  });
+
+  it("优先使用设置的默认模型，失效或未配置时回退至主执行器默认模型", () => {
+    expect(USAGE_AUTO_REFRESH_OPTIONS[0].label).toBe("每 15 分钟（推荐）");
+    expect(
+      USAGE_AUTO_REFRESH_OPTIONS.some((o) => o.label.includes("Orca")),
+    ).toBe(false);
+
+    // 未配置时优先 Codex 而非 GLM-5
+    const autoPick = resolveDefaultModelSelection([models[2], models[0]]);
+    expect(autoPick.connectionId).toBe("codex");
+    expect(autoPick.modelId).toBe("gpt-6.3-astra");
+    expect(autoPick.effort).toBe("medium");
+
+    // 已配置有效默认模型时按设置生效
+    const customPick = resolveDefaultModelSelection(models, {
+      showInGlobalStatusbar: false,
+      autoRefreshMinutes: 15,
+      defaultConnectionId: "grok",
+      defaultModelId: "grok-4.7-build-fast",
+      defaultEffort: "high",
+      defaultFastMode: true,
+    });
+    expect(customPick).toEqual({
+      connectionId: "grok",
+      modelId: "grok-4.7-build-fast",
+      effort: "high",
+      fastMode: true,
+    });
+
+    // 配置的模型已不可用时自动回退至 Codex
+    const fallbackPick = resolveDefaultModelSelection(models, {
+      showInGlobalStatusbar: false,
+      autoRefreshMinutes: 15,
+      defaultConnectionId: "glm_coding_plan",
+      defaultModelId: "missing-model",
+      defaultEffort: "low",
+      defaultFastMode: true,
+    });
+    expect(fallbackPick.connectionId).toBe("codex");
+    expect(fallbackPick.modelId).toBe("gpt-6.3-astra");
+    expect(fallbackPick.fastMode).toBe(false);
+
+    // 未指定默认执行模型时跟随默认模型
+    const execFallback = resolveDefaultExecModelSelection(models, {
+      showInGlobalStatusbar: false,
+      autoRefreshMinutes: 15,
+      defaultConnectionId: "grok",
+      defaultModelId: "grok-4.7-build-fast",
+      defaultEffort: "high",
+      defaultFastMode: false,
+    });
+    expect(execFallback.connectionId).toBe("grok");
+    expect(execFallback.modelId).toBe("grok-4.7-build-fast");
+
+    // 独立指定默认执行模型时生效
+    const execCustom = resolveDefaultExecModelSelection(models, {
+      showInGlobalStatusbar: false,
+      autoRefreshMinutes: 15,
+      defaultConnectionId: "codex",
+      defaultModelId: "gpt-6.3-astra",
+      defaultExecConnectionId: "glm_coding_plan",
+      defaultExecModelId: "glm-5",
+      defaultExecEffort: "high",
+      defaultExecFastMode: true,
+    });
+    expect(execCustom).toEqual({
+      connectionId: "glm_coding_plan",
+      modelId: "glm-5",
+      effort: "high",
+      fastMode: false,
+    });
+  });
+
+  it("格式化工作耗时、消息时间并识别跨模型/协作交接提示", () => {
+    expect(formatWorkDuration(0)).toBe("");
+    expect(formatWorkDuration(450)).toBe("不到 1 秒");
+    expect(formatWorkDuration(28_400)).toBe("28 秒");
+    expect(formatWorkDuration(120_000)).toBe("2 分钟");
+    expect(formatWorkDuration(223_000)).toBe("3 分 43 秒");
+
+    const now = new Date(2026, 11, 28, 20, 30).getTime();
+    const sameYear = new Date(2026, 11, 19, 10, 42).getTime();
+    expect(formatMessageTimestamp(sameYear, now)).toBe("12月19日 10:42");
+
+    const displayMap = new Map<string, string>([
+      ["glm_coding_plan::glm-5", "GLM-5"],
+      ["codex::gpt-6.3-astra", "GPT-6.3-Astra"],
+    ]);
+
+    const prevRun: AgentHubRun = {
+      id: "r1",
+      conversationId: "c1",
+      connectionId: "glm_coding_plan",
+      agentType: "glm_coding_plan",
+      dispatchKey: "k1",
+      stage: "planning",
+      status: "succeeded",
+      requestedModel: "glm-5",
+      fastMode: false,
+      startedAt: 1000,
+      endedAt: 2000,
+    };
+    const nextRun: AgentHubRun = {
+      id: "r2",
+      conversationId: "c1",
+      connectionId: "codex",
+      agentType: "codex",
+      dispatchKey: "k2",
+      stage: "implementing",
+      status: "succeeded",
+      requestedModel: "gpt-6.3-astra",
+      fastMode: false,
+      handoff: { hasAcceptedPlan: true, acceptedPlanVersion: 2 },
+      startedAt: 3000,
+      endedAt: 15000,
+    };
+
+    const notice = detectMessageHandoff({
+      currentRun: nextRun,
+      prevRun,
+      currentMsg: {
+        connectionId: "codex",
+        agentType: "codex",
+        messageKind: "text",
+        metadata: { stage: "implementing", model: "gpt-6.3-astra" },
+      },
+      prevAssistantMsg: {
+        connectionId: "glm_coding_plan",
+        agentType: "glm_coding_plan",
+        messageKind: "plan",
+        metadata: { stage: "planning", model: "glm-5" },
+      },
+      modelDisplayMap: displayMap,
+    });
+    expect(notice).toEqual({
+      fromAgentType: "glm_coding_plan",
+      fromLabel: "GLM-5",
+      toAgentType: "codex",
+      toLabel: "GPT-6.3-Astra",
+      reason: "协作实现 · 已附带批准方案 v2",
+    });
+
+    // 同模型正常续接不应误报交接
+    const sameModelNotice = detectMessageHandoff({
+      currentRun: { ...prevRun, id: "r3", stage: "implementing" },
+      prevRun: { ...prevRun, stage: "implementing" },
+      currentMsg: {
+        connectionId: "glm_coding_plan",
+        agentType: "glm_coding_plan",
+        messageKind: "text",
+        metadata: { model: "glm-5" },
+      },
+      prevAssistantMsg: {
+        connectionId: "glm_coding_plan",
+        agentType: "glm_coding_plan",
+        messageKind: "text",
+        metadata: { model: "glm-5" },
+      },
+      modelDisplayMap: displayMap,
+    });
+    expect(sameModelNotice).toBeNull();
+  });
+});

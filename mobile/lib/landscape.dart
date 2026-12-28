@@ -249,19 +249,21 @@ class DeviceArt extends StatelessWidget {
                       connected
                           ? CupertinoIcons.check_mark_circled_solid
                           : CupertinoIcons.qrcode,
-                      color: connected ? PerchInk.teal : PerchInk.accent,
+                      color: connected
+                          ? PerchInk.teal.resolveFrom(context)
+                          : edge,
                       size: 26,
                     ),
                   ),
                 ),
               ),
-              const Positioned(
+              Positioned(
                 top: 0,
                 right: 0,
                 child: Icon(
                   CupertinoIcons.wifi,
                   size: 23,
-                  color: PerchInk.teal,
+                  color: PerchInk.teal.resolveFrom(context),
                 ),
               ),
             ],

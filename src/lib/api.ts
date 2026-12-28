@@ -18,6 +18,19 @@ import type { PasswordVaultCopyField, PasswordVaultDraft, PasswordVaultEntry, Pa
 import type { BugDraft, ZentaoBug, ZentaoBugCreateOptions, ZentaoBugDraft } from "./types";
 import type { EntityKind, Base, Snapshot, Requirement, TaskAttachment, RequirementDraft, RequirementSummary, StorageInfo, ZentaoTaskAssignment, ZentaoBugHistory, ZentaoAssignee, NatappState, NatappSaveInput, NatappLogs } from "./types";
 import type { TaskPageQuery, TaskPageResult } from "./task-page";
+import type {
+  AgentHubAttachment,
+  AgentHubConnection,
+  AgentHubConnectionSaveInput,
+  AgentHubConversation,
+  AgentHubConversationDetail,
+  AgentHubModel,
+  AgentHubProbeResult,
+  AgentHubProject,
+  AgentHubSendInput,
+  AgentHubUsagePreferences,
+  AgentHubUsageSnapshot,
+} from "./agent-hub";
 export const native = isTauri();
 export const appVersion = version;
 export const emptySnapshot: Snapshot = {
@@ -343,4 +356,146 @@ export const api = {
     command<T>(`save_${kind}`, { value }),
   remove: (kind: EntityKind, id: string, revision?: number) =>
     command<void>(`delete_${kind}`, { id, revision }),
+  agentHubProjectsList: (includeArchived?: boolean) =>
+    native
+      ? command<AgentHubProject[]>("agent_hub_projects_list", { includeArchived })
+      : Promise.resolve([]),
+  agentHubProjectUpsert: (input: {
+    id?: string;
+    name?: string;
+    paths: string[];
+    linkedProjectId?: string;
+  }) =>
+    command<AgentHubProject>("agent_hub_project_upsert", {
+      id: input.id,
+      name: input.name,
+      paths: input.paths,
+      linkedProjectId: input.linkedProjectId,
+    }),
+  agentHubProjectPin: (id: string, pinned: boolean) =>
+    command<AgentHubProject>("agent_hub_project_pin", { id, pinned }),
+  agentHubProjectArchive: (id: string, archived: boolean) =>
+    command<void>("agent_hub_project_archive", { id, archived }),
+  agentHubProjectDelete: (id: string) =>
+    command<void>("agent_hub_project_delete", { id }),
+  agentHubConversationsList: (projectId?: string, includeArchived?: boolean) =>
+    native
+      ? command<AgentHubConversation[]>("agent_hub_conversations_list", { projectId, includeArchived })
+      : Promise.resolve([]),
+  agentHubConversationCreate: (
+    projectId: string,
+    title: string,
+    objective?: string,
+    mode?: string,
+    connectionId?: string,
+    modelId?: string,
+    effort?: string,
+    fastMode?: boolean,
+    execConnectionId?: string,
+    execModelId?: string,
+    execEffort?: string,
+    execFastMode?: boolean,
+    autoHandoff?: boolean,
+  ) =>
+    command<AgentHubConversation>("agent_hub_conversation_create", {
+      projectId,
+      title,
+      objective,
+      mode,
+      connectionId,
+      modelId,
+      effort,
+      fastMode,
+      execConnectionId,
+      execModelId,
+      execEffort,
+      execFastMode,
+      autoHandoff,
+    }),
+  agentHubConversationCollabSave: (input: {
+    id: string;
+    mode?: string;
+    execConnectionId?: string;
+    execModelId?: string;
+    execEffort?: string;
+    execFastMode?: boolean;
+    autoHandoff?: boolean;
+  }) => command<AgentHubConversation>("agent_hub_conversation_collab_save", input),
+  agentHubConversationGet: (id: string) =>
+    command<AgentHubConversationDetail>("agent_hub_conversation_get", { id }),
+  agentHubPinConstraint: (conversationId: string, text: string, sourceMsgId?: string) =>
+    command<AgentHubConversation>("agent_hub_conversation_pin_constraint", {
+      conversationId,
+      text,
+      sourceMsgId,
+    }),
+  agentHubUnpinConstraint: (conversationId: string, constraintId: string) =>
+    command<AgentHubConversation>("agent_hub_conversation_unpin_constraint", {
+      conversationId,
+      constraintId,
+    }),
+  agentHubArchiveConversation: (id: string, archived: boolean) =>
+    command<void>("agent_hub_conversation_archive", { id, archived }),
+  agentHubRenameConversation: (id: string, title: string) =>
+    command<void>("agent_hub_conversation_rename", { id, title }),
+  agentHubConversationPin: (id: string, pinned: boolean) =>
+    command<AgentHubConversation>("agent_hub_conversation_pin", { id, pinned }),
+  agentHubConversationMove: (id: string, targetProjectId: string) =>
+    command<AgentHubConversation>("agent_hub_conversation_move", {
+      id,
+      targetProjectId,
+    }),
+  agentHubConversationDelete: (id: string) =>
+    command<void>("agent_hub_conversation_delete", { id }),
+  agentHubApprovePlan: (conversationId: string, planMd: string) =>
+    command<AgentHubConversation>("agent_hub_approve_plan", { conversationId, planMd }),
+  agentHubConnectionsList: () =>
+    native ? command<AgentHubConnection[]>("agent_hub_connections_list") : Promise.resolve([]),
+  agentHubConnectionSave: (input: AgentHubConnectionSaveInput) =>
+    command<AgentHubConnection>("agent_hub_connection_save", { input }),
+  agentHubProbe: (id: string) =>
+    command<AgentHubProbeResult>("agent_hub_probe", { id }),
+  agentHubModelsList: (forceRefresh?: boolean) =>
+    native
+      ? command<AgentHubModel[]>("agent_hub_models_list", { forceRefresh })
+      : Promise.resolve([]),
+  agentHubUsageList: () =>
+    native ? command<AgentHubUsageSnapshot[]>("agent_hub_usage_list") : Promise.resolve([]),
+  agentHubUsageRefresh: (connectionId?: string) =>
+    command<AgentHubUsageSnapshot[]>("agent_hub_usage_refresh", { connectionId }),
+  agentHubUsagePreferences: () =>
+    native
+      ? command<AgentHubUsagePreferences>("agent_hub_usage_preferences")
+      : Promise.resolve({ showInGlobalStatusbar: false, autoRefreshMinutes: 15 }),
+  agentHubUsagePreferencesSave: (prefs: AgentHubUsagePreferences) =>
+    command<AgentHubUsagePreferences>("agent_hub_usage_preferences_save", { prefs }),
+  agentHubActiveCount: () =>
+    native ? command<number>("agent_hub_active_count") : Promise.resolve(0),
+  agentHubCancel: (runId: string) =>
+    command<boolean>("agent_hub_cancel", { runId }),
+  agentHubPermissionRespond: (requestId: string, decision: string) =>
+    command<boolean>("agent_hub_permission_respond", { requestId, decision }),
+  agentHubSaveAttachment: (input: {
+    conversationId: string;
+    fileName: string;
+    mimeType?: string;
+    dataBase64?: string;
+    sourcePath?: string;
+  }) => command<AgentHubAttachment>("agent_hub_save_attachment", input),
+  agentHubSend: (input: AgentHubSendInput) =>
+    command<string>("agent_hub_send", { input }),
+  agentHubCreateFromWorkItem: (
+    projectPath: string,
+    title: string,
+    contextMd: string,
+    projectName?: string,
+    linkedProjectId?: string,
+  ) =>
+    command<AgentHubConversation>("agent_hub_create_from_work_item", {
+      projectPath,
+      projectName,
+      linkedProjectId,
+      title,
+      contextMd,
+    }),
 };

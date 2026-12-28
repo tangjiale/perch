@@ -302,6 +302,7 @@ small {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   font-size: 11px;
   color: var(--muted);
 }
@@ -318,6 +319,13 @@ small {
   flex-shrink: 0;
   white-space: nowrap;
 }
+.statusbar-usage-slot {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
 .statusbar-message {
   flex: 1;
   min-width: 0;
@@ -327,6 +335,9 @@ small {
   white-space: nowrap;
   text-align: center;
   font-weight: 600;
+}
+.statusbar-message:empty {
+  display: none;
 }
 .page-heading {
   display: flex;

@@ -22,6 +22,66 @@ void main() {
     await pc.connect();
     expect(pc.connected, isTrue);
     expect(pc.machineName, '测试电脑');
+    if (Platform.environment['PERCH_TEST_AGENT'] == 'true') {
+      final index = await pc.post('/agent/index', {});
+      final project = index['projects'].single;
+      expect(project['name'], '模拟项目');
+      expect(project['canonicalRoot'], isNull);
+      final created = await pc.post('/agent/create', {
+        'projectId': project['id'],
+        'title': '联调对话',
+      });
+      expect(created['id'], isNotEmpty);
+      final id = index['conversations'].single['id'];
+      final detail = await pc.post('/agent/chat', {'id': id});
+      expect(detail['messages'].first['content'], '电脑提问');
+      expect(detail['messages'].last['agentType'], 'claude');
+      expect(detail['messages'].last['model'], 'test-actual');
+      final request = <String, dynamic>{
+        'id': id,
+        'revision': detail['revision'],
+        'content': '联调问题',
+        'requestId': newId(),
+      };
+      final reply = await pc.post('/agent/send', request);
+      expect(reply['runId'], isNotEmpty);
+      var sawStream = false;
+      for (int i = 0; i < 60; i++) {
+        final chat = await pc.post('/agent/chat', {'id': id});
+        if (chat['runId'] == null) break;
+        if (chat['liveText'] == '模拟回复') {
+          expect(chat['runAgentType'], 'claude');
+          expect(chat['runModel'], 'test-requested');
+          sawStream = true;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(sawStream, isTrue);
+      final result = await pc.post('/agent/chat', {'id': id});
+      expect(result['runId'], isNull);
+      expect((result['messages'] as List).map((m) => m['content']), [
+        '电脑提问',
+        '模拟回复',
+        '联调问题',
+        '模拟回复',
+      ]);
+      final incremental = await pc.post('/agent/chat', {
+        'id': id,
+        'after': result['messages'][2]['seq'],
+      });
+      expect(incremental['messages'].single['role'], 'assistant');
+      for (final revision in [request['revision'], result['revision']]) {
+        await expectLater(
+          pc.post('/agent/send', {...request, 'revision': revision}),
+          throwsA(
+            isA<AgentRequestError>().having((e) => e.status, 'status', 409),
+          ),
+        );
+      }
+      final usage = await pc.post('/agent/usage', {});
+      expect(usage.single['value'], 32);
+      expect(jsonEncode(usage), isNot(contains('private-account')));
+    }
     for (int k = 1; k <= 4; k++) {
       final kind = kinds[k];
       final draft = blank(k)..['title'] = '联调';

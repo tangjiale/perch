@@ -203,6 +203,7 @@ jobs:
         run: |
           set -euo pipefail
           : "${KEYSTORE_BASE64:?缺少 ANDROID_KEYSTORE_BASE64}" "${PERCH_STORE_PASSWORD:?}" "${PERCH_KEY_ALIAS:?}" "${PERCH_KEY_PASSWORD:?}"
+          export PERCH_BUILD_INDEX="$GITHUB_RUN_ATTEMPT"
           export PERCH_KEYSTORE="$RUNNER_TEMP/perch.jks"
           trap 'rm -f "$PERCH_KEYSTORE"' EXIT
           umask 077
@@ -224,10 +225,10 @@ jobs:
         if: matrix.platform == 'ios'
         run: |
           set -euo pipefail
-          flutter build ios --release --no-codesign --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_NUMBER"
-          mkdir Payload
-          ditto build/ios/iphoneos/Runner.app Payload/Runner.app
-          ditto -c -k --keepParent Payload out/unsigned.ipa
+          flutter build ios --release --no-codesign --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_ATTEMPT"
+          python3 package-local.py build/ios/iphoneos/Runner.app --destination out/unsigned.ipa
+          # 单独重跑发布任务时，仍使用实际 IPA 的版本内序号。
+          plutil -extract CFBundleVersion raw build/ios/iphoneos/Runner.app/Info.plist > out/ios-build.txt
           unzip -tq out/unsigned.ipa
           unzip -p out/unsigned.ipa Payload/Runner.app/Info.plist | plutil -lint -
       - uses: actions/upload-artifact@v4

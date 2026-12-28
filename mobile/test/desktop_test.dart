@@ -128,15 +128,43 @@ void main() {
   );
 
   test('首个局域网地址握手不匹配时可改走 Tailscale 配对', () async {
+    var sent = 0;
     await run((url) async {
+      expect(sent, 0);
       if (url.host.startsWith('192.')) throw const HandshakeException();
       return _Request(() async => _Response(200));
-    }, () => host.pair(qr));
+    }, () => host.pair(qr, onRequestSent: () => sent++));
+    expect(sent, 1);
     expect(host.connected, true);
     expect(host.owner, 'pc');
     expect(host.machineName, isNull);
     expect(host.deviceLabel, '设备标识  pc');
     expect(calls.last.host, '100.65.2.5');
+  });
+
+  test('全部地址不可达时不提示电脑确认', () async {
+    await run((_) async => throw const SocketException('offline'), () async {
+      await expectLater(
+        host.pair(qr, onRequestSent: () => fail('尚未建立连接')),
+        throwsA(PairingIssue.unreachable),
+      );
+    });
+    expect(calls, hasLength(2));
+  });
+
+  test('电脑拒绝和手机无法保存分别提示，两种情况均不重放配对码', () async {
+    FlutterSecureStorage.setMockInitialValues(const {});
+    for (final status in [403, 200]) {
+      calls.clear();
+      await run((_) async => _Request(() async => _Response(status)), () async {
+        await expectLater(
+          host.pair(qr),
+          throwsA(status == 403 ? PairingIssue.declined : PairingIssue.storage),
+        );
+      });
+      expect(calls, hasLength(1));
+      expect(host.owner, isNull);
+    }
   });
 
   testWidgets('设备弹层和转交确认展示同一电脑名、短标识，传输仍用完整归属', (t) async {
@@ -338,6 +366,58 @@ void main() {
           host.post('/finish', {'id': 'a', 'count': 2, 'capture': 'current'}),
           throwsStateError,
         );
+      },
+    );
+  });
+
+  test('安全存储拒绝操作时停用旧凭据，重启不回连且可以换槽配对', () async {
+    final dir = await Directory.systemTemp.createTemp('perch-binding');
+    addTearDown(() => dir.delete(recursive: true));
+    final slot = File('${dir.path}/desktop-slot');
+    final values = <String, String>{};
+    FlutterSecureStorage.setMockInitialValues(values);
+    await run((url) async => _Request(() async => _Response(200)), () async {
+      final pc = Desktop(bindingSlot: slot);
+      await pc.init();
+      await pc.pair(qr);
+      FlutterSecureStorage.setMockInitialValues(Map.unmodifiable(values));
+      await pc.forget();
+      expect(pc.retiredCredential, isTrue);
+      expect(pc.owner, isNull);
+      expect(await slot.readAsString(), matches(RegExp(r'^[a-f0-9-]{36}$')));
+      FlutterSecureStorage.setMockInitialValues(values);
+      final restored = Desktop(bindingSlot: slot);
+      await restored.init();
+      expect(restored.owner, isNull);
+      await restored.pair(qr);
+      final again = Desktop(bindingSlot: slot);
+      await again.init();
+      expect(again.pairingId, restored.pairingId);
+      expect(again.owner, 'pc');
+    });
+  });
+
+  test('电脑删除授权后本地解绑不发请求，重启并重新扫码同电脑获得新的配对标识', () async {
+    await run(
+      (url) async =>
+          _Request(() async => _Response(url.path == '/pair' ? 200 : 401)),
+      () async {
+        await host.pair(qr);
+        final previous = host.pairingId;
+        expect(previous, isNotNull);
+        await host.connect();
+        expect(host.revoked, isTrue);
+        await host.forget();
+        final restored = Desktop();
+        await restored.init();
+        expect(restored.owner, isNull);
+        expect(calls, hasLength(2));
+        await restored.pair(qr);
+        expect(restored.owner, 'pc');
+        expect(restored.pairingId, isNot(previous));
+        final again = Desktop();
+        await again.init();
+        expect(again.pairingId, restored.pairingId);
       },
     );
   });

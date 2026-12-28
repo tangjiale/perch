@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 
 typedef RowData = Map<String, dynamic>;
 String newId() {
@@ -64,9 +65,33 @@ class _Unauthorized extends HttpException {
   const _Unauthorized() : super('授权失效');
 }
 
+enum PairingIssue implements Exception {
+  unreachable('未连上电脑，配对请求未发出。请检查本地网络权限，或确认手机和电脑的 Tailscale 都已连接。'),
+  declined('电脑未批准配对或配对码已失效，请在电脑上生成新码。'),
+  storage('电脑已批准，但手机未能保存绑定。请检查手机安全存储，并在电脑上移除本次授权后重试。');
+
+  const PairingIssue(this.message);
+  final String message;
+}
+
+class AgentRequestError implements Exception {
+  const AgentRequestError(this.status);
+  final int status;
+}
+
 class Desktop {
+  Desktop({File? bindingSlot}) : _slot = bindingSlot;
+
+  // 仅在系统拒绝删除和覆盖旧凭据时切换存储位置。文件只含随机标识，
+  // 令牌和地址始终留在安全存储中，重启也不会重新加载已废弃的绑定。
+  File? _slot;
+  String _storageKey = 'desktop';
+  bool _retired = false;
+  bool get retiredCredential => _retired;
+
   static const storage = FlutterSecureStorage();
   RowData? _credentials;
+  String? get pairingId => _credentials?['pairingId'];
   String? get owner => _credentials?['owner'];
   String? get machineName => _name(_credentials?['machineName']);
 
@@ -112,20 +137,60 @@ class Desktop {
   bool get connected => _base != null;
   Future<void> init() async {
     final start = _connection;
-    final raw = await storage.read(key: 'desktop');
+    if (Platform.isIOS || Platform.isAndroid) {
+      _slot ??= File(
+        '${(await getApplicationSupportDirectory()).path}/desktop-slot',
+      );
+    }
+    final slot = _slot;
+    if (slot != null && await slot.exists()) {
+      final id = await slot.readAsString();
+      if (!RegExp(r'^[a-f0-9-]{36}$').hasMatch(id)) throw StateError('绑定标识损坏');
+      _storageKey = 'desktop.$id';
+    }
+    final raw = await storage.read(key: _storageKey);
     if (_connection != start) return;
-    if (raw != null) _credentials = jsonDecode(raw) as RowData;
+    if (raw == null || raw == '{}') return;
+    _credentials = jsonDecode(raw) as RowData;
   }
 
   Future<void> forget() async {
-    await _persist(() async {
-      await storage.delete(key: 'desktop');
-      _credentials = null;
-      _changeConnection(null);
-    });
+    // 立即废弃在途的探测与业务回执。离线解绑不向原电脑发请求。
+    final old = _credentials;
+    _retired = false;
+    _credentials = null;
+    _changeConnection(null);
+    try {
+      await _persist(() async {
+        try {
+          await storage.delete(key: _storageKey);
+          if (await storage.read(key: _storageKey) == null) return;
+        } catch (_) {
+          // 部分容器的删除接口不可用，改写为空记录并核实。
+        }
+        await storage.write(key: _storageKey, value: '{}');
+        final saved = await storage.read(key: _storageKey);
+        if (saved != null && saved != '{}') throw StateError('本机绑定未清除');
+      });
+    } catch (_) {
+      try {
+        final slot = _slot;
+        if (slot == null) rethrow;
+        final id = newId();
+        final tmp = File('${slot.path}.tmp');
+        await tmp.writeAsString(id, flush: true);
+        await tmp.rename(slot.path);
+        _storageKey = 'desktop.$id';
+        _retired = true;
+      } catch (_) {
+        _credentials = old;
+        _changeConnection(null);
+        rethrow;
+      }
+    }
   }
 
-  Future<void> pair(String raw) async {
+  Future<void> pair(String raw, {void Function()? onRequestSent}) async {
     if (_credentials != null) throw StateError('请先解除原电脑绑定');
     final qr = parseQr(raw);
     for (final String url in qr['urls']) {
@@ -134,19 +199,35 @@ class Desktop {
             await _send(url, qr, '/pair', {
                   'code': qr['code'],
                   'name': Platform.isIOS ? 'iPhone' : 'Android',
-                })
+                }, onRequestSent: onRequestSent)
                 as RowData;
         if (data['token'] is! String || data['owner'] is! String) {
           throw const FormatException();
         }
         final creds = {
-          'urls': qr['urls'],
+          'pairingId': newId(),
+          'urls': [
+            url,
+            for (final other in qr['urls'])
+              if (other != url) other,
+          ],
           'pin': qr['pin'],
           'token': data['token'],
           'owner': data['owner'],
           'machineName': ?_name(data['machineName']),
         };
-        await storage.write(key: 'desktop', value: jsonEncode(creds));
+        try {
+          await _persist(() async {
+            final encoded = jsonEncode(creds);
+            await storage.write(key: _storageKey, value: encoded);
+            if (await storage.read(key: _storageKey) != encoded) {
+              throw PairingIssue.storage;
+            }
+          });
+        } catch (_) {
+          throw PairingIssue.storage;
+        }
+        _retired = false;
         _credentials = creds;
         _changeConnection(url);
         return;
@@ -154,20 +235,23 @@ class Desktop {
         continue;
       }
     }
-    throw const SocketException('无法连接电脑');
+    throw PairingIssue.unreachable;
   }
 
   Future<void> connect() async {
     final c = _credentials;
     if (c == null) return;
-    final start = _connection;
+    final start = ++_connection;
+    final elapsed = Stopwatch()..start();
     for (final String url in c['urls']) {
+      final remaining = const Duration(seconds: 12) - elapsed.elapsed;
+      if (remaining <= Duration.zero) break;
       if (_connection != start) return;
       try {
         final probe = await _send(url, c, '/list', {
           'kind': 'task',
           'probe': true,
-        });
+        }).timeout(remaining);
         if (_connection != start || !identical(c, _credentials)) return;
         _changeConnection(url);
         // 旧桌面返回数组，缺失或无效的名称不清空已有显示名。
@@ -176,7 +260,7 @@ class Desktop {
           await _persist(() async {
             if (!identical(c, _credentials)) return;
             await storage.write(
-              key: 'desktop',
+              key: _storageKey,
               value: jsonEncode({...c, 'machineName': name}),
             );
             c['machineName'] = name;
@@ -192,7 +276,7 @@ class Desktop {
         continue;
       }
     }
-    if (start == _connection) _changeConnection(null);
+    if (start == _connection) _changeConnection(null, revoked: _revoked);
   }
 
   Future<dynamic> post(String path, RowData body) async {
@@ -224,7 +308,7 @@ class Desktop {
       }
       rethrow;
     } on TimeoutException {
-      if (start == _connection) _changeConnection(null);
+      if (start == _connection) _changeConnection(null, revoked: _revoked);
       rethrow;
     }
   }
@@ -233,12 +317,14 @@ class Desktop {
     String url,
     RowData c,
     String path,
-    RowData body,
-  ) async {
+    RowData body, {
+    void Function()? onRequestSent,
+  }) async {
     // 只信任扫码时确认的证书，禁止将令牌重定向到其他主机。
+    final probe = body['probe'] == true;
     final client = HttpClient(context: SecurityContext(withTrustedRoots: false))
       ..findProxy = ((_) => 'DIRECT')
-      ..connectionTimeout = const Duration(seconds: 5)
+      ..connectionTimeout = Duration(seconds: probe ? 3 : 5)
       ..badCertificateCallback = (cert, host, port) =>
           sha256.convert(cert.der).toString() == c['pin'];
     try {
@@ -259,17 +345,27 @@ class Desktop {
         req.headers.set('Authorization', 'Bearer ${c['token']}');
       }
       req.add(utf8.encode(jsonEncode(body)));
-      final res = await req.close().timeout(
-        Duration(seconds: path == '/pair' ? 100 : 30),
+      final response = req.close();
+      onRequestSent?.call();
+      final res = await response.timeout(
+        Duration(
+          seconds: path == '/pair'
+              ? 100
+              : probe
+              ? 4
+              : 30,
+        ),
       );
+      if (path == '/pair' && res.statusCode == 403) throw PairingIssue.declined;
       if (res.statusCode == 401) throw const _Unauthorized();
       if (res.statusCode < 200 || res.statusCode >= 300) {
+        if (path.startsWith('/agent/')) throw AgentRequestError(res.statusCode);
         throw StateError('请求未确认 (${res.statusCode})');
       }
       final raw = await res
           .transform(utf8.decoder)
           .join()
-          .timeout(const Duration(seconds: 30));
+          .timeout(Duration(seconds: probe ? 4 : 30));
       return raw.isEmpty ? null : jsonDecode(raw);
     } finally {
       client.close(force: true);

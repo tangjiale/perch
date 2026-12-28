@@ -36,7 +36,7 @@ void main() {
     });
   }
 
-  Future<void> control(String action, String id) async {
+  Future<void> control(String action, Object id) async {
     final reply = await messenger.handlePlatformMessage(
       channel.name,
       channel.codec.encodeMethodCall(MethodCall(action, id)),
@@ -95,6 +95,133 @@ void main() {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     });
   }
+  test('iOS 拒绝权限不启动采集，授权后可重试原会议', () async {
+    await setup(TargetPlatform.iOS);
+    var granted = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return call.method == 'microphone' ? granted : true;
+    });
+    final meeting = {'id': 'original', 'title': '测试会议', 'revision': 1};
+    await expectLater(
+      recorder.start('pc', meeting: meeting),
+      throwsA(
+        isA<RecordingStartError>().having(
+          (e) => e.issue,
+          'issue',
+          RecordingIssue.permission,
+        ),
+      ),
+    );
+    expect(calls.single.method, 'microphone');
+    expect(recorder.active, isFalse);
+    expect(recorder.pending, 0);
+    expect(mic.stream.hasListener, isFalse);
+    expect(await recorder.openRecordingSettings(), isTrue);
+    granted = true;
+    await recorder.start('pc', meeting: meeting);
+    expect(recorder.meetingId, 'original');
+    mic.feed(32000);
+    expect(recorder.seconds, 1);
+    expect(calls.map((c) => c.method), [
+      'microphone',
+      'settings',
+      'microphone',
+      'reset',
+      'start',
+    ]);
+  });
+
+  test('LiveContainer 授权后直接使用原生队列，不启动录音插件', () async {
+    await setup(TargetPlatform.iOS);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'microphone') return 'pcm';
+      if (call.method == 'pcmStart') {
+        await control('pcm', [call.arguments, Uint8List(32000)]);
+      }
+      return call.method != 'start';
+    });
+    await recorder.start('pc');
+    expect(mic.stream.hasListener, isFalse);
+    expect(recorder.seconds, 1);
+    expect(recorder.lockControls, isFalse);
+    await recorder.stop();
+    expect(recorder.pending, 1);
+    expect(
+      calls.map((c) => c.method),
+      containsAllInOrder(['microphone', 'pcmStart', 'pcmStop']),
+    );
+  });
+
+  test('iOS 插件无法启动时原生首帧、暂停、恢复及结束沿用同一会议', () async {
+    await setup(TargetPlatform.iOS);
+    mic.failStart = true;
+    late String id;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'pcmStart') {
+        id = call.arguments as String;
+        await control('pcm', [id, Uint8List(32000)]);
+      }
+      return true;
+    });
+    await recorder.start(
+      'pc',
+      meeting: {'id': 'remote', 'revision': 1, 'title': '会议'},
+    );
+    expect(recorder.seconds, 1);
+    expect(recorder.meetingId, 'remote');
+    await control('pause', id);
+    await control('pcm', [id, Uint8List(32000)]);
+    await control('resume', id);
+    await control('pcm', ['stale', Uint8List(32000)]);
+    await control('pcm', [id, Uint8List(32000)]);
+    await control('stop', id);
+    expect(recorder.seconds, 2);
+    expect(recorder.pending, 1);
+    expect(
+      calls.map((c) => c.method),
+      containsAllInOrder([
+        'pcmStart',
+        'start',
+        'pcmPause',
+        'pcmResume',
+        'pcmStop',
+        'stop',
+      ]),
+    );
+  });
+
+  test('原生会话激活失败时只展示阶段和错误码并释放队列', () async {
+    await setup(TargetPlatform.iOS);
+    mic.failStart = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'pcmStart') {
+        throw PlatformException(
+          code: 'activate',
+          message: '不应展示',
+          details: -50,
+        );
+      }
+      return true;
+    });
+    await expectLater(
+      recorder.start(null),
+      throwsA(
+        isA<RecordingStartError>().having(
+          (e) => e.detail,
+          'detail',
+          '无法激活音频会话（iOS -50）',
+        ),
+      ),
+    );
+    expect(recorder.active, isFalse);
+    expect(recorder.pending, 0);
+    expect(calls.map((c) => c.method), contains('pcmStop'));
+  });
+
   test('Android 服务未就绪不能开始采集，启动失败时关闭服务', () async {
     await setup(TargetPlatform.android);
     final ready = Completer<bool>();

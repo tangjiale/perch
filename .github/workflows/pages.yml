@@ -50,17 +50,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir _site --clobber
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern altstore-source.json --dir _site --clobber || true
           node --input-type=module -e '
+            import { existsSync } from "node:fs";
             import { readFile } from "node:fs/promises";
             const manifest = JSON.parse(await readFile("_site/latest.json", "utf8"));
             if (!/^\d+\.\d+\.\d+$/.test(manifest.version) || !Number.isFinite(Date.parse(manifest.pub_date))) {
               throw new Error("公开版本清单的版本或日期无效");
             }
+            const prefix = `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${manifest.version}/`;
             for (const platform of ["darwin-aarch64", "windows-x86_64"]) {
               const entry = manifest.platforms?.[platform];
-              const prefix = `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${manifest.version}/`;
               if (!entry?.url?.startsWith(prefix) || !entry.signature?.trim()) {
                 throw new Error(`公开版本清单缺少有效平台：${platform}`);
+              }
+            }
+            if (existsSync("_site/altstore-source.json")) {
+              const source = JSON.parse(await readFile("_site/altstore-source.json", "utf8"));
+              const app = source.apps?.[0];
+              const latest = app?.versions?.[0];
+              if (app?.bundleIdentifier !== "com.self.workbench.perchMobile") {
+                throw new Error("AltStore 订阅源 bundleIdentifier 无效");
+              }
+              if (latest?.version !== manifest.version) {
+                throw new Error("AltStore 订阅源版本与 latest.json 不一致");
+              }
+              if (!latest?.downloadURL?.startsWith(prefix)) {
+                throw new Error("AltStore 订阅源下载地址无效");
               }
             }
           '

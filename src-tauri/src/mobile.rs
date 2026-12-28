@@ -1,4 +1,5 @@
 //! 默认关闭。监听器、TLS 证书及设备授权按工作空间的数据代隔离。
+mod agent;
 mod domain;
 mod http;
 
@@ -50,6 +51,8 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
+    #[serde(default)]
+    agent: bool,
     id: String,
     name: String,
     hash: String,
@@ -102,6 +105,13 @@ impl Identity {
         }
         let hash = digest(token);
         self.devices.iter().any(|d| d.hash == hash)
+    }
+    fn agent_allowed(&self, token: &str) -> bool {
+        self.authorized(token)
+            && self
+                .devices
+                .iter()
+                .any(|d| d.agent && d.hash == digest(token))
     }
 }
 
@@ -273,6 +283,7 @@ impl Service {
         let token = random()?;
         let mut next = self.identity.clone();
         next.devices.push(Device {
+            agent: false,
             id: p.id.clone(),
             name: p.name,
             hash: digest(&token),
@@ -287,6 +298,16 @@ impl Service {
             return Err("手机已断开，请重新扫码".into());
         }
         Ok(())
+    }
+    fn set_agent(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        let mut next = self.identity.clone();
+        let device = next
+            .devices
+            .iter_mut()
+            .find(|d| d.id == id)
+            .ok_or("未找到此设备")?;
+        device.agent = enabled;
+        self.persist(next)
     }
     fn revoke(&mut self, id: &str) -> Result<(), String> {
         let mut next = self.identity.clone();
@@ -315,7 +336,7 @@ impl Service {
             "qrAddress":self.code.as_ref().and_then(|code|code.address.as_deref()),
             "systemName":system_name(), "machineName":self.identity.machine_name,
             "pending":self.pending.as_ref().map(|p|json!({"id":p.id,"name":p.name})),
-            "devices":self.identity.devices.iter().map(|d|json!({"id":d.id,"name":d.name,"since":d.since})).collect::<Vec<_>>()
+            "devices":self.identity.devices.iter().map(|d|json!({"id":d.id,"name":d.name,"since":d.since,"agent":d.agent})).collect::<Vec<_>>()
         })
     }
 }
@@ -384,6 +405,7 @@ fn control(
         }
         "approve" | "reject" => service.decide(id, action == "approve")?,
         "revoke" => service.revoke(id)?,
+        "agent-enable" | "agent-disable" => service.set_agent(id, action == "agent-enable")?,
         _ => return Err("未知操作".into()),
     }
     Ok(service.status(&addresses))

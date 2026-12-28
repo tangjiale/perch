@@ -89,7 +89,7 @@ function DownloadDialog({ close }: { close: () => void }) {
             <strong>v{release.version} · {format}</strong>
             <DownloadCode key={url} label={name} url={url} />
             <span className="muted">用{name === "Android" ? "安卓手机" : " iPhone "}相机扫码下载最新正式版</span>
-            {platform === "ipa" && <small>IPA 需用个人 Apple 账号重签后安装。</small>}
+            {platform === "ipa" && <small>支持导入 LiveContainer / AltStore / SideStore，或使用个人 Apple 账号重签安装。</small>}
             <button className="primary" type="button" disabled={saving} onClick={() => void save()}>
               <Download size={16} /> {saving ? "正在下载…" : "下载到桌面"}
             </button>

@@ -38,7 +38,11 @@
 | Release 文件 | 用途 |
 | --- | --- |
 | `Perch_X.Y.Z.apk` | 仅含 ARM64 原生库，使用固定发布密钥签名 |
-| `Perch_X.Y.Z_unsigned.ipa` | 未签名真机包，需重签主应用、扩展和嵌入框架 |
+| `Perch_X.Y.Z_unsigned.ipa` | 未签名真机包，供 LiveContainer / AltStore / SideStore 在线更新或个人重签 |
+| `Perch_X.Y.Z_manifest.plist` | iOS OTA XML 清单，供主 LiveContainer 内一键唤起覆盖更新 |
+| `altstore-source.json` | AltStore / SideStore / LiveContainer 标准订阅源（同步部署至 GitHub Pages `altstore-source.json`） |
+
+正式发布按版本 Tag 触发，App 显示该次工作流的尝试序号，首次为 1。Android 的系统 versionCode 单独保持递增。订阅源读取 IPA 产物附带的实际构建号。公开资产名保持不变。
 
 首次发布前，在 Actions 仓库 Secrets 设置 `ANDROID_KEYSTORE_BASE64`（专用 JKS 文件的 Base64）、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。请在仓库外备份密钥和密码。缺少任何一项即中止发布，禁止用调试签名替代。后续保持签名和应用标识一致，否则无法覆盖安装。个人安装步骤见 [移动端说明](../mobile/README.md)。
 

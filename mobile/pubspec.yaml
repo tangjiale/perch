@@ -1,7 +1,7 @@
 name: perch_mobile
 description: 栖点移动端
 publish_to: none
-version: 0.2.24+1
+version: 0.2.25+1
 environment:
   sdk: ^3.10.8
 dependencies:
@@ -16,6 +16,7 @@ dependencies:
   path_provider: ^2.1.5
   audioplayers: ^6.5.1
   html: ^0.15.6
+  flutter_markdown_plus: ^1.0.12
   url_launcher: ^6.3.2
   timezone: ^0.10.1
   flutter_timezone: ^5.0.0
@@ -25,3 +26,5 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 flutter:
   uses-material-design: true
+  assets:
+    - assets/agents/

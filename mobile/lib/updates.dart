@@ -10,7 +10,10 @@ import 'package:path_provider/path_provider.dart';
 import 'perch_ui.dart';
 
 const _repo = 'tangjiale/perch';
+const altstoreSourceUrl =
+    'https://tangjiale.github.io/perch/altstore-source.json';
 const _limit = 200 * 1024 * 1024;
+const _plistLimit = 1024 * 1024;
 const _channel = MethodChannel('perch/update');
 
 List<int> _parts(String version) {
@@ -31,8 +34,31 @@ bool newer(String version, String installed) {
 class Release {
   final String version, notes, digest;
   final Uri url;
+  final Uri? manifestUrl;
   final int bytes;
-  Release(this.version, this.notes, this.digest, this.url, this.bytes);
+  Release(
+    this.version,
+    this.notes,
+    this.digest,
+    this.url,
+    this.bytes, {
+    this.manifestUrl,
+  });
+
+  static Uri? _findIosManifest(List assets, String tag, String version) {
+    for (final name in [
+      'Perch_${version}_manifest.plist',
+      'Perch_manifest.plist',
+    ]) {
+      for (final a in assets) {
+        if (a['name'] != name || a['state'] != 'uploaded') continue;
+        final size = a['size'];
+        if (size is! int || size < 1 || size > _plistLimit) continue;
+        return Uri.https('github.com', '/$_repo/releases/download/$tag/$name');
+      }
+    }
+    return null;
+  }
 
   static Release? parse(Map data, String installed, {required bool ios}) {
     final tag = data['tag_name'] as String;
@@ -66,6 +92,7 @@ class Release {
           digest,
           Uri.https('github.com', '/$_repo/releases/download/$tag/$name'),
           bytes,
+          manifestUrl: ios ? _findIosManifest(assets, tag, version) : null,
         );
       }
     }
@@ -105,15 +132,53 @@ Future<bool> verified(File file, Release release) async =>
     'sha256:${await sha256.bind(file.openRead()).first}' == release.digest;
 
 class AppUpdates extends ChangeNotifier {
-  String version = '', build = '', message = '';
+  AppUpdates({bool? ios}) : _ios = ios ?? Platform.isIOS;
+  final bool _ios;
+  String version = '', build = '', message = '', iosInstaller = 'share';
   Release? release;
   bool busy = false, ready = false, _closed = false;
   double? progress;
   String? dismissed;
   DateTime? checked;
   HttpClient? _client;
+  bool get isIos => _ios;
   String get label => version.isEmpty ? '版本与更新' : '栖点 $version · 构建 $build';
   bool get showNotice => release != null && dismissed != release!.version;
+  bool get supportsIosOnlineUpdate {
+    if (!_ios || release == null) return false;
+    switch (iosInstaller) {
+      case 'livecontainer':
+        return release!.manifestUrl != null;
+      case 'livecontainer_secondary':
+      case 'livecontainer_external':
+      case 'sidestore':
+      case 'altstore':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  String get primaryActionLabel {
+    if (!_ios) return ready ? '继续安装' : '下载并安装';
+    if (!supportsIosOnlineUpdate) {
+      return ready ? '分享 IPA' : '下载并分享 IPA';
+    }
+    switch (iosInstaller) {
+      case 'sidestore':
+        return '在 SideStore 中在线更新';
+      case 'altstore':
+        return '在 AltStore 中在线更新';
+      default:
+        return '在 LiveContainer 中在线更新';
+    }
+  }
+
+  Future<void> copySourceUrl() async {
+    await Clipboard.setData(const ClipboardData(text: altstoreSourceUrl));
+    message = '已复制订阅源地址，可在 LiveContainer「源」或 AltStore 中粘贴添加';
+    _refresh();
+  }
   void dismiss() {
     dismissed = release?.version;
     _refresh();
@@ -147,6 +212,7 @@ class AppUpdates extends ChangeNotifier {
         if (_closed) return;
         version = info!['version']!;
         build = info['build']!;
+        iosInstaller = info['iosInstaller'] ?? 'share';
         _refresh();
       }
       final client = _client = HttpClient()
@@ -165,7 +231,7 @@ class AppUpdates extends ChangeNotifier {
       final next = Release.parse(
         jsonDecode(utf8.decode(bytes.takeBytes())) as Map,
         version,
-        ios: Platform.isIOS,
+        ios: _ios,
       );
       if (next?.digest != release?.digest) ready = false;
       release = next;
@@ -192,16 +258,47 @@ class AppUpdates extends ChangeNotifier {
     _refresh();
   }
 
-  Future<void> update(bool Function() canOpen) async {
+  Future<void> update(
+    bool Function() canOpen, {
+    bool forceShare = false,
+  }) async {
     final item = release;
     if (busy || item == null || _closed) return;
+    if (_ios && !forceShare && supportsIosOnlineUpdate) {
+      if (_closed || !canOpen()) return;
+      busy = true;
+      message = '正在唤起安装器…';
+      _refresh();
+      try {
+        await _channel.invokeMethod<String>('open_updater', {
+          'mode': iosInstaller,
+          'ipaUrl': item.url.toString(),
+          if (item.manifestUrl != null)
+            'manifestUrl': item.manifestUrl.toString(),
+        });
+        message = iosInstaller == 'livecontainer'
+            ? '请在 LiveContainer 弹窗点击确定，下载完成后选择替换现有『栖点』即可保留数据更新'
+            : iosInstaller == 'sidestore'
+            ? '已唤起 SideStore，请确认覆盖安装『栖点』'
+            : iosInstaller == 'altstore'
+            ? '已唤起 AltStore，请确认覆盖安装『栖点』'
+            : '已唤起 LiveContainer，下载完成后选择替换现有『栖点』即可保留数据更新';
+      } on PlatformException catch (e) {
+        message = e.message ?? '无法打开安装器，请改用复制订阅源或手动分享 IPA';
+      } catch (_) {
+        message = '无法打开安装器，请改用复制订阅源或手动分享 IPA';
+      } finally {
+        _finish();
+      }
+      return;
+    }
     busy = true;
     message = '正在校验安装包…';
     _refresh();
     try {
       final dir = await getTemporaryDirectory();
       final file = File(
-        '${dir.path}/updates/Perch.${Platform.isIOS ? "ipa" : "apk"}',
+        '${dir.path}/updates/Perch.${_ios ? "ipa" : "apk"}',
       );
       await file.parent.create(recursive: true);
       if (!await verified(file, item)) {
@@ -242,8 +339,8 @@ class AppUpdates extends ChangeNotifier {
       });
       message = result == 'permission'
           ? '请允许栖点安装应用，返回后点击继续安装'
-          : Platform.isIOS
-          ? '请在电脑上完成签名并覆盖安装'
+          : _ios
+          ? '可分享至 LiveContainer / AltStore 替换安装，请勿卸载栖点'
           : '已打开系统安装器，若已取消可继续安装';
     } on PlatformException catch (e) {
       message = e.message ?? '无法打开安装包';
@@ -349,9 +446,20 @@ class UpdatePage extends StatelessWidget {
                             style: const TextStyle(fontSize: 15),
                           ),
                         ),
-                      if (Platform.isIOS)
-                        const Text(
-                          '此 IPA 未签名。下载后可通过隔空投送发送到 Mac，使用原 Apple 账号重新签名并覆盖安装。请勿卸载栖点。',
+                      if (u.isIos)
+                        Text(
+                          u.supportsIosOnlineUpdate
+                              ? (u.iosInstaller == 'livecontainer' ||
+                                        u.iosInstaller ==
+                                            'livecontainer_secondary' ||
+                                        u.iosInstaller ==
+                                            'livecontainer_external'
+                                    ? '点击在线更新后将跳转 LiveContainer 自动下载，完成后选择替换现有『栖点』即可保留数据。请勿卸载栖点。'
+                                    : '点击在线更新后将唤起安装器自动下载并覆盖安装，请勿卸载栖点。')
+                              : u.iosInstaller == 'livecontainer' &&
+                                    item.manifestUrl == null
+                              ? '当前正式版暂未附带在线更新清单（manifest.plist）。下个正式版起支持一键在线更新，本次可先复制订阅源或手动分享 IPA。'
+                              : '此 IPA 未签名。可复制订阅源添加到 LiveContainer「源」或 AltStore，也可下载后分享至 LiveContainer / Mac 重新签名覆盖安装。请勿卸载栖点。',
                         ),
                     ],
                   ),
@@ -369,13 +477,30 @@ class UpdatePage extends StatelessWidget {
                                 canOpen(),
                           );
                         },
-                  child: Text(
-                    Platform.isIOS
-                        ? (u.ready ? '分享 IPA' : '下载并分享 IPA')
-                        : (u.ready ? '继续安装' : '下载并安装'),
-                  ),
+                  child: Text(u.primaryActionLabel),
                 ),
+                if (u.supportsIosOnlineUpdate)
+                  CupertinoButton(
+                    onPressed: u.busy
+                        ? null
+                        : () {
+                            if (!canOpen()) return;
+                            u.update(
+                              () =>
+                                  context.mounted &&
+                                  ModalRoute.of(context)?.isCurrent == true &&
+                                  canOpen(),
+                              forceShare: true,
+                            );
+                          },
+                    child: const Text('下载并分享 IPA（手动备用）'),
+                  ),
               ],
+              if (u.isIos)
+                CupertinoButton(
+                  onPressed: u.busy ? null : () => u.copySourceUrl(),
+                  child: const Text('复制订阅源地址（LiveContainer / AltStore）'),
+                ),
               CupertinoButton(
                 onPressed: u.busy ? null : () => u.check(),
                 child: const Text('检查更新'),

@@ -3,6 +3,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:perch_mobile/main.dart';
 import 'package:perch_mobile/desktop.dart';
+import 'package:perch_mobile/landscape.dart';
 
 void main() {
   testWidgets('窄屏离线可录音，业务列表不显示示例内容', (tester) async {
@@ -14,8 +15,52 @@ void main() {
     await tester.tap(find.text('任务'));
     await tester.pumpAndSettle();
     expect(find.text('我的任务'), findsOneWidget);
-    expect(find.text('连接电脑后查看工作数据'), findsOneWidget);
+    expect(find.text('绑定电脑后查看任务'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('未配对的任务和需求页只有一个扫码入口，配对引导靠近标题', (t) async {
+    await t.binding.setSurfaceSize(const Size(430, 932));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(const Perch());
+    await t.pumpAndSettle();
+    for (final label in ['任务', '需求']) {
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+      expect(find.text('扫码'), findsNothing);
+      expect(find.text('离线时仍可录音'), findsNothing);
+      expect(find.text('绑定电脑后查看$label'), findsOneWidget);
+      final art = t.getRect(find.byType(DeviceArt));
+      final button = t.getRect(find.widgetWithText(CupertinoButton, '扫码绑定电脑'));
+      final top = t.getBottomLeft(find.text(label == '任务' ? '我的任务' : '需求池')).dy;
+      final bottom = t.getTopLeft(find.byType(CupertinoTabBar)).dy;
+      expect(art.center.dx, closeTo(215, 1));
+      expect(button.center.dx, closeTo(215, 1));
+      expect(art.top, greaterThan(top));
+      expect(button.bottom, lessThan((top + bottom) / 2));
+    }
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('小屏放大文字后能滚动到扫码按钮，底栏不遮挡', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 480));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(const Perch());
+    await t.pumpAndSettle();
+    await t.tap(find.text('需求'));
+    await t.pumpAndSettle();
+    t.platformDispatcher.textScaleFactorTestValue = 1.8;
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    await t.pumpAndSettle();
+    final button = find.widgetWithText(CupertinoButton, '扫码绑定电脑');
+    await t.ensureVisible(button);
+    await t.pumpAndSettle();
+    expect(button.hitTestable(), findsOneWidget);
+    expect(
+      t.getBottomLeft(button).dy,
+      lessThan(t.getTopLeft(find.byType(CupertinoTabBar)).dy),
+    );
+    await t.pumpWidget(const SizedBox());
   });
 
   test('会议超过两小时保持累计时间', () {

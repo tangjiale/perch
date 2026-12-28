@@ -4,12 +4,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:record/record.dart';
 
 class TestMic implements AudioRecorder {
+  bool failStart = false;
   final stream = StreamController<Uint8List>.broadcast(sync: true);
   final state = StreamController<RecordState>.broadcast(sync: true);
   @override
   Future<bool> hasPermission({bool request = true}) async => true;
   @override
   Future<Stream<Uint8List>> startStream(RecordConfig config) async {
+    if (failStart) throw StateError("音频引擎启动失败");
     expect(config.encoder, AudioEncoder.pcm16bits);
     expect(config.numChannels, 1);
     expect(config.sampleRate, 16000);

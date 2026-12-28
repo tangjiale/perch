@@ -7,6 +7,7 @@ const _moduleIcons = [
   CupertinoIcons.checkmark_square_fill,
   CupertinoIcons.lightbulb_fill,
   CupertinoIcons.person_fill,
+  CupertinoIcons.bubble_left_bubble_right_fill,
 ];
 
 class _Shortcut extends StatelessWidget {

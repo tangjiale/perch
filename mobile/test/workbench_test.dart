@@ -11,6 +11,18 @@ class _PC extends Desktop {
   @override
   bool connected = true;
   final calls = <String>[];
+  Completer<void>? probe;
+  @override
+  Future<void> connect() async {
+    if (probe != null) await probe!.future;
+  }
+
+  @override
+  Future<void> forget() async {
+    connected = false;
+    owner = null;
+  }
+
   Completer<void>? slow;
   String? fail;
   List<RowData>? tasks;
@@ -41,13 +53,26 @@ class _PC extends Desktop {
 
 class _Recorder extends Recorder {
   @override
-  Future<void> init() async {}
+  Future<void> init() async {
+    if (broken) throw StateError('录音密钥不可用');
+  }
+
+  bool broken = false;
   @override
   bool active = false;
   RowData? started;
+  RecordingIssue? failure;
+  int settings = 0;
+  @override
+  Future<bool> openRecordingSettings() async {
+    settings++;
+    return true;
+  }
+
   @override
   Future<void> start(String? owner, {RowData? meeting}) async {
     started = meeting;
+    if (failure != null) throw RecordingStartError(failure!);
     active = true;
     notifyListeners();
   }
@@ -81,6 +106,47 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets('离线重连挂起、录音队列损坏仍可解除绑定并回到扫码页', (t) async {
+    await open(t);
+    pc.connected = false;
+    rec.broken = true;
+    pc.probe = Completer<void>();
+    await t.tap(find.text('任务'));
+    await t.pumpAndSettle();
+    expect(find.text('重新扫码绑定'), findsOneWidget);
+    await t.tap(find.text('检查连接'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('重新连接'));
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    await t.tap(find.text('检查连接'));
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    await t.tap(find.text('解除绑定'));
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    await t.tap(find.text('确认'));
+    await t.pumpAndSettle();
+    expect(pc.owner, isNull);
+    expect(find.text('扫码绑定电脑'), findsOneWidget);
+    pc.probe!.complete();
+    await t.pumpAndSettle();
+    expect(find.textContaining('操作未确认'), findsNothing);
+    expect(find.textContaining('连接失败'), findsNothing);
+  });
+
+  testWidgets('取消重新扫码不会清除当前电脑', (t) async {
+    await open(t);
+    pc.connected = false;
+    await t.tap(find.text('任务'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('重新扫码绑定'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    expect(pc.owner, 'fixture');
+  });
 
   testWidgets('首页标题操作在窄屏下与内容右边缘对齐，展开收起保持一致', (t) async {
     await t.binding.setSurfaceSize(const Size(320, 780));
@@ -180,6 +246,44 @@ void main() {
     expect(rec.started?['id'], 'meeting');
     expect(rec.started?['revision'], 1);
   });
+  testWidgets('创建成功后麦克风被拒，设置返回后用户主动重试原会议', (t) async {
+    await open(t);
+    rec.failure = RecordingIssue.permission;
+    for (final label in ['新建会议', '创建会议', '开始实时转录']) {
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+    }
+    expect(rec.active, isFalse);
+    expect(find.text('麦克风权限未开启'), findsOneWidget);
+    expect(find.textContaining('操作未确认'), findsNothing);
+    final created = rec.started;
+    expect(created?['id'], 'demo');
+    await t.tap(find.text('去设置'));
+    await t.pumpAndSettle();
+    expect(rec.settings, 1);
+    rec.failure = null;
+    await t.tap(find.text('重新开始'));
+    await t.pumpAndSettle();
+    expect(rec.started, same(created));
+    expect(rec.active, isTrue);
+    expect(find.text('重点'), findsOneWidget);
+    await rec.stop();
+    await t.pumpAndSettle();
+    expect(find.textContaining('麦克风权限未开启'), findsNothing);
+  });
+  testWidgets('存储异常在顶部保留具体原因，不误报权限错误', (t) async {
+    await open(t);
+    rec.failure = RecordingIssue.storage;
+    for (final label in ['新建会议', '创建会议', '开始实时转录']) {
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+    }
+    expect(find.text('去设置'), findsNothing);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+    expect(find.text('无法保存录音，请从原会议重新开始'), findsOneWidget);
+    expect(find.textContaining('操作未确认'), findsNothing);
+  });
   testWidgets('系统快捷结束录音后不保留失效的录音控件', (t) async {
     await open(t);
     await t.tap(find.text('新建会议'));
@@ -189,6 +293,9 @@ void main() {
     await t.pumpAndSettle();
     expect(rec.active, isFalse);
     await t.tap(find.text('开始实时转录'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 80));
+    expect(rec.started, isNull, reason: '退场动画结束前不启动采集');
     await t.pumpAndSettle();
     expect(rec.started?['id'], 'demo');
     await t.pumpAndSettle();

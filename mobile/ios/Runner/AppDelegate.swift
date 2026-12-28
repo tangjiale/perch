@@ -1,4 +1,6 @@
 import ActivityKit
+import AVFAudio
+import AudioToolbox
 import Flutter
 import UIKit
 
@@ -35,60 +37,259 @@ private final class RecordingRun {
   }
 }
 
+private let inLiveContainer = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
+
+private enum PerchIosUpdater {
+  private static let repoPrefix = "/tangjiale/perch/releases/download/"
+  private static let queryAllowed: CharacterSet = {
+    var set = CharacterSet.alphanumerics
+    set.insert(charactersIn: "-._~")
+    return set
+  }()
+
+  static func detectInstaller() -> String {
+    if inLiveContainer {
+      let selector = NSSelectorFromString("lcAppUrlScheme")
+      if UserDefaults.responds(to: selector),
+         let scheme = UserDefaults.perform(selector)?.takeUnretainedValue() as? String,
+         !scheme.isEmpty,
+         scheme.lowercased() != "livecontainer" {
+        return "livecontainer_secondary"
+      }
+      return "livecontainer"
+    }
+    for (scheme, mode) in [("sidestore", "sidestore"),
+                          ("altstore", "altstore"),
+                          ("livecontainer", "livecontainer_external")] {
+      if let url = URL(string: "\(scheme)://"), UIApplication.shared.canOpenURL(url) {
+        return mode
+      }
+    }
+    return "share"
+  }
+
+  private static func encodeQueryValue(_ value: String) -> String? {
+    value.addingPercentEncoding(withAllowedCharacters: queryAllowed)
+  }
+
+  private static func isValidReleaseAsset(_ value: String, suffix: String) -> Bool {
+    guard let url = URL(string: value),
+          url.scheme?.lowercased() == "https",
+          url.user == nil,
+          url.password == nil,
+          url.port == nil,
+          url.host?.lowercased() == "github.com",
+          url.query == nil,
+          url.fragment == nil,
+          url.path.hasPrefix(repoPrefix),
+          url.path.lowercased().hasSuffix(suffix) else {
+      return false
+    }
+    return true
+  }
+
+  static func buildTargetURL(mode: String, ipaUrl: String, manifestUrl: String?) -> URL? {
+    guard isValidReleaseAsset(ipaUrl, suffix: ".ipa") else { return nil }
+    switch mode {
+    case "livecontainer":
+      guard let manifestUrl,
+            isValidReleaseAsset(manifestUrl, suffix: ".plist"),
+            let encodedManifest = encodeQueryValue(manifestUrl) else {
+        return nil
+      }
+      let itms = "itms-services://?action=download-manifest&url=\(encodedManifest)"
+      let base64 = Data(itms.utf8).base64EncodedString()
+      guard let encodedBase64 = encodeQueryValue(base64) else { return nil }
+      return URL(string: "livecontainer://open-web-page?url=\(encodedBase64)")
+    case "livecontainer_secondary", "livecontainer_external":
+      guard let encodedIpa = encodeQueryValue(ipaUrl) else { return nil }
+      return URL(string: "livecontainer://install?url=\(encodedIpa)")
+    case "sidestore":
+      guard let encodedIpa = encodeQueryValue(ipaUrl) else { return nil }
+      return URL(string: "sidestore://install?url=\(encodedIpa)")
+    case "altstore":
+      guard let encodedIpa = encodeQueryValue(ipaUrl) else { return nil }
+      return URL(string: "altstore://install?url=\(encodedIpa)")
+    default:
+      return nil
+    }
+  }
+}
+
+// 音频会话和队列操作在独立串行队列执行，避免阻塞 iOS 页面切换。
+// 同一队列串行处理上一场释放与下一场启动。仅 Flutter 通信回到主线程。
+private let inputWorker = DispatchQueue(label: "perch.microphone", qos: .userInitiated)
+private final class PCMInput {
+  private var queue: AudioQueueRef?
+  private var interruption: NSObjectProtocol?
+  private var pending: FlutterResult?
+  let id: String
+  private let bridge: FlutterMethodChannel
+
+  init(id: String, bridge: FlutterMethodChannel) {
+    self.id = id
+    self.bridge = bridge
+  }
+
+  private func check(_ status: OSStatus) throws {
+    if status != noErr { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+  }
+
+  func start(_ reply: @escaping FlutterResult) {
+    pending = { value in DispatchQueue.main.async { reply(value) } }
+    let session = AVAudioSession.sharedInstance()
+    var stage = "category"
+    do {
+      try session.setCategory(.record, mode: .default, options: [])
+      stage = "activate"
+      try session.setActive(true)
+      stage = "input"
+      guard session.isInputAvailable else { fail(stage, 0); return }
+      var format = AudioStreamBasicDescription(mSampleRate: 16000,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+        mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+      var input: AudioQueueRef?
+      stage = "queue"
+      try check(AudioQueueNewInputWithDispatchQueue(&input, &format, 0, inputWorker) {
+        [weak self] current, buffer, _, _, _ in
+        guard let self, self.queue == current else { return }
+        let count = Int(buffer.pointee.mAudioDataByteSize)
+        if count > 0 {
+          let bytes = Data(bytes: buffer.pointee.mAudioData, count: count)
+          DispatchQueue.main.async {
+            self.bridge.invokeMethod("pcm", arguments: [self.id, FlutterStandardTypedData(bytes: bytes)])
+          }
+          self.pending?(true)
+          self.pending = nil
+        }
+        let status = AudioQueueEnqueueBuffer(current, buffer, 0, nil)
+        if status != noErr { self.fail("buffer", Int(status)) }
+      })
+      guard let input else { fail(stage, 0); return }
+      queue = input
+      stage = "buffer"
+      for _ in 0..<5 {
+        var buffer: AudioQueueBufferRef?
+        try check(AudioQueueAllocateBuffer(input, 3200, &buffer))
+        guard let buffer else { fail(stage, 0); return }
+        try check(AudioQueueEnqueueBuffer(input, buffer, 0, nil))
+      }
+      interruption = NotificationCenter.default.addObserver(
+        forName: AVAudioSession.interruptionNotification, object: session, queue: .main
+      ) { [weak self] note in
+        if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+          inputWorker.async { [weak self] in if self?.queue != nil { self?.fail("interrupted", 0) } }
+        }
+      }
+      stage = "start"
+      try check(AudioQueueStart(input, nil))
+      inputWorker.asyncAfter(deadline: .now() + 4) { [weak self] in
+        if self?.pending != nil { self?.fail("timeout", 0) }
+      }
+    } catch { fail(stage, (error as NSError).code) }
+  }
+
+  func pause(_ paused: Bool) -> Bool {
+    guard let queue else { return false }
+    return (paused ? AudioQueuePause(queue) : AudioQueueStart(queue, nil)) == noErr
+  }
+
+  private func fail(_ stage: String, _ code: Int) {
+    let reply = pending
+    pending = nil
+    stop()
+    if let reply {
+      reply(FlutterError(code: stage, message: nil, details: code))
+    } else {
+      DispatchQueue.main.async { self.bridge.invokeMethod("pcmEnded", arguments: self.id) }
+    }
+  }
+
+  func stop() {
+    if let interruption { NotificationCenter.default.removeObserver(interruption) }
+    interruption = nil
+    if let input = queue {
+      queue = nil
+      AudioQueueDispose(input, true)
+    }
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    pending?(false)
+    pending = nil
+  }
+}
+
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var recorder: FlutterMethodChannel?
   private var recording: RecordingRun?
+  private var pcm: PCMInput?
 
-  override func application(
-    _ application: UIApplication,
-    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-  ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
-    if let controller = window?.rootViewController as? FlutterViewController {
-      let updates = FlutterMethodChannel(name: "perch/update", binaryMessenger: controller.binaryMessenger)
-      updates.setMethodCallHandler { [weak controller] call, result in
-        switch call.method {
-        case "version":
-          let info = Bundle.main.infoDictionary
-          result(["version": info?["CFBundleShortVersionString"] as? String ?? "",
-                  "build": info?["CFBundleVersion"] as? String ?? ""])
-        case "install":
-          guard let controller, controller.presentedViewController == nil,
-                let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            result(FlutterError(code: "share", message: "暂时无法分享，请重试", details: nil))
-            return
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    let updates = FlutterMethodChannel(name: "perch/update", binaryMessenger: messenger)
+    updates.setMethodCallHandler { call, result in
+      switch call.method {
+      case "version":
+        let info = Bundle.main.infoDictionary
+        result(["version": info?["CFBundleShortVersionString"] as? String ?? "",
+                "build": info?["CFBundleVersion"] as? String ?? "",
+                "iosInstaller": PerchIosUpdater.detectInstaller()])
+      case "open_updater":
+        guard let args = call.arguments as? [String: Any],
+              let mode = args["mode"] as? String,
+              let ipaUrl = args["ipaUrl"] as? String,
+              let target = PerchIosUpdater.buildTargetURL(
+                mode: mode,
+                ipaUrl: ipaUrl,
+                manifestUrl: args["manifestUrl"] as? String
+              ) else {
+          result(FlutterError(code: "open_updater", message: "更新地址无效，请改用复制订阅源或手动分享 IPA", details: nil))
+          return
+        }
+        UIApplication.shared.open(target, options: [:]) { ok in
+          if ok {
+            result("opened")
+          } else {
+            result(FlutterError(code: "open_updater", message: "无法打开安装器，请改用复制订阅源或手动分享 IPA", details: nil))
           }
-          let file = cache.appendingPathComponent("updates/Perch.ipa")
-          let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
-          sheet.popoverPresentationController?.sourceView = controller.view
-          sheet.popoverPresentationController?.sourceRect = CGRect(
-            x: controller.view.bounds.midX, y: controller.view.bounds.midY, width: 1, height: 1)
-          controller.present(sheet, animated: true)
-          result("opened")
-        default: result(FlutterMethodNotImplemented)
+        }
+      case "install":
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let controller = scenes.first(where: { $0.activationState == .foregroundActive })?
+                .windows.first(where: { $0.isKeyWindow })?.rootViewController,
+              controller.presentedViewController == nil,
+              let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+          result(FlutterError(code: "share", message: "暂时无法分享，请重试", details: nil))
+          return
+        }
+        let file = cache.appendingPathComponent("updates/Perch.ipa")
+        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = controller.view
+        sheet.popoverPresentationController?.sourceRect = CGRect(
+          x: controller.view.bounds.midX, y: controller.view.bounds.midY, width: 1, height: 1)
+        controller.present(sheet, animated: true)
+        result("opened")
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
+    let bridge = FlutterMethodChannel(name: "perch/recorder", binaryMessenger: messenger)
+    recorder = bridge
+    if #available(iOS 17.0, *) {
+      RecordingCommand.send = { [weak self] id, action in
+        guard let run = self?.recording, run.id == id, !run.finalizing,
+              let bridge = self?.recorder else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+          bridge.invokeMethod(action, arguments: id) { _ in done.resume() }
         }
       }
     }
-    if let messenger = (window?.rootViewController as? FlutterViewController)?.binaryMessenger
-        ?? registrar(forPlugin: "PerchRecorderBridge")?.messenger() {
-      let bridge = FlutterMethodChannel(name: "perch/recorder", binaryMessenger: messenger)
-      recorder = bridge
-      if #available(iOS 17.0, *) {
-        RecordingCommand.send = { [weak self] id, action in
-          guard let run = self?.recording, run.id == id, !run.finalizing,
-                let bridge = self?.recorder else { return }
-          await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            bridge.invokeMethod(action, arguments: id) { _ in done.resume() }
-          }
-        }
-      }
-      bridge.setMethodCallHandler { [weak self] call, result in
-        guard let self else { result(false); return }
-        self.handleRecorder(call, result: result)
-      }
+    bridge.setMethodCallHandler { [weak self] call, result in
+      guard let self else { result(false); return }
+      self.handleRecorder(call, result: result)
     }
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
   // 默认 Flutter 平台通道在主线程分发。先同步登记会话和后台任务，再回执给 Dart。
@@ -96,6 +297,42 @@ private final class RecordingRun {
     let args = call.arguments as? [String: Any]
     let id = args?["id"] as? String ?? call.arguments as? String ?? ""
     switch call.method {
+    case "pcmStart":
+      guard !id.isEmpty, let recorder, pcm == nil else { result(false); return }
+      let input = PCMInput(id: id, bridge: recorder)
+      pcm = input
+      inputWorker.async { input.start(result) }
+    case "pcmPause", "pcmResume":
+      guard let input = pcm, input.id == id else { result(false); return }
+      let paused = call.method == "pcmPause"
+      inputWorker.async {
+        let success = input.pause(paused)
+        DispatchQueue.main.async { result(success) }
+      }
+    case "pcmStop":
+      guard let input = pcm, input.id == id else { result(true); return }
+      pcm = nil
+      inputWorker.async {
+        input.stop()
+        DispatchQueue.main.async { result(true) }
+      }
+    case "microphone":
+      let complete: (Bool) -> Void = { granted in
+        DispatchQueue.main.async {
+          if granted && inLiveContainer { result("pcm") } else { result(granted) }
+        }
+      }
+      if #available(iOS 17.0, *) {
+        AVAudioApplication.requestRecordPermission(completionHandler: complete)
+      } else {
+        AVAudioSession.sharedInstance().requestRecordPermission(complete)
+      }
+    case "settings":
+      guard let url = URL(string: UIApplication.openSettingsURLString) else {
+        result(false)
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { result($0) }
     case "prepare", "start", "update":
       guard !id.isEmpty else { result(false); return }
       if call.method != "update", recording?.id != id {
@@ -104,7 +341,7 @@ private final class RecordingRun {
         recording = RecordingRun(id)
       }
       if call.method == "prepare" { result(nil); return }
-      guard #available(iOS 17.0, *), let run = recording, run.id == id, !run.finalizing,
+      guard !inLiveContainer, #available(iOS 17.0, *), let run = recording, run.id == id, !run.finalizing,
             ActivityAuthorizationInfo().areActivitiesEnabled else { result(false); return }
       let now = Date()
       let seconds = max(0, args?["seconds"] as? Int ?? 0)
@@ -135,7 +372,7 @@ private final class RecordingRun {
         recording = nil
         finished.renewal?.invalidate()
       }
-      if #available(iOS 17.0, *) {
+      if !inLiveContainer, #available(iOS 17.0, *) {
         // 异步结束前固定活动快照，避免旧 reset 在挂起后误关下一场。
         let activities = Activity<RecordingAttributes>.activities.filter {
           all || $0.attributes.session == id

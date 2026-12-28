@@ -1,3 +1,4 @@
+mod agent_hub;
 mod agent_presets;
 mod app_credentials;
 mod app_excel;
@@ -217,6 +218,7 @@ pub fn run() {
         .manage(natapp::NatappManager::default())
         .manage(app_credentials::EmbeddedManager::default())
         .manage(mcp_server::McpServerManager::default())
+        .manage(agent_hub::AgentHubManager::default())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("desktop-interaction")
                 // 在文档加载前覆盖所有 frame，不放宽邮件 iframe 的沙箱限制。
@@ -261,6 +263,7 @@ pub fn run() {
             backup::start(app.handle().clone());
             mobile::resume(app.handle().clone());
             mcp_server::start_if_enabled(app.handle().clone());
+            agent_hub::start_usage_scheduler(app.handle().clone());
             Ok(())
         })
         .on_window_event(tray::on_window_event)
@@ -485,7 +488,38 @@ pub fn run() {
             knowledge::knowledge_import,
             knowledge::knowledge_retry,
             knowledge::knowledge_export,
-            knowledge::knowledge_index
+            knowledge::knowledge_index,
+            agent_hub::agent_hub_projects_list,
+            agent_hub::agent_hub_project_upsert,
+            agent_hub::agent_hub_project_pin,
+            agent_hub::agent_hub_project_archive,
+            agent_hub::agent_hub_project_delete,
+            agent_hub::agent_hub_conversations_list,
+            agent_hub::agent_hub_conversation_create,
+            agent_hub::agent_hub_conversation_collab_save,
+            agent_hub::agent_hub_conversation_get,
+            agent_hub::agent_hub_conversation_pin_constraint,
+            agent_hub::agent_hub_conversation_unpin_constraint,
+            agent_hub::agent_hub_conversation_archive,
+            agent_hub::agent_hub_conversation_rename,
+            agent_hub::agent_hub_conversation_pin,
+            agent_hub::agent_hub_conversation_move,
+            agent_hub::agent_hub_conversation_delete,
+            agent_hub::agent_hub_approve_plan,
+            agent_hub::agent_hub_connections_list,
+            agent_hub::agent_hub_connection_save,
+            agent_hub::agent_hub_probe,
+            agent_hub::agent_hub_models_list,
+            agent_hub::agent_hub_usage_list,
+            agent_hub::agent_hub_usage_refresh,
+            agent_hub::agent_hub_usage_preferences,
+            agent_hub::agent_hub_usage_preferences_save,
+            agent_hub::agent_hub_active_count,
+            agent_hub::agent_hub_cancel,
+            agent_hub::agent_hub_permission_respond,
+            agent_hub::agent_hub_save_attachment,
+            agent_hub::agent_hub_send,
+            agent_hub::agent_hub_create_from_work_item
             ];
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
                 let webview = invoke.message.webview_ref();
@@ -510,6 +544,7 @@ pub fn run() {
                 meeting_realtime::shutdown_all();
                 app.state::<natapp::NatappManager>().shutdown();
                 app.state::<mcp_server::McpServerManager>().shutdown();
+                app.state::<agent_hub::AgentHubManager>().shutdown_all();
             }
             tray::on_run_event(app, event);
         });

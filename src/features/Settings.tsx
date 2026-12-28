@@ -6,6 +6,7 @@ import MobileSettings from "./MobileSettings";
 import GeneralSettings from "./GeneralSettings";
 import MailSettings from "./MailSettings";
 import DingCalendarSettings from "./DingCalendarSettings";
+import AgentHubSettings from "./agent-hub/AgentHubSettings";
 import MeetingSpeechSettings from "./meetings/MeetingSpeechSettings";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import BackupSettings from "./BackupSettings";
@@ -120,6 +121,7 @@ export default function Settings({
     ["mail", "邮箱设置"],
     ["ding-calendar", "钉钉日历"],
     ["agents", "Agent"],
+    ["agent-hub", "AI 提供商账户"],
     ["knowledge", "知识库"],
     ["skills", "技能"],
     ["mcp", "MCP"],
@@ -260,6 +262,7 @@ export default function Settings({
             search={search}
           />
         )}
+        {tab === "agent-hub" && <AgentHubSettings notify={notify} />}
         {tab === "knowledge" && (
           <KnowledgePage
             data={data}

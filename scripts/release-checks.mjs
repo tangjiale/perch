@@ -20,7 +20,7 @@ import {
 } from "./release.mjs";
 import { updaterConfig } from "./configure-updater.mjs";
 import { verifyUpdaterSignature } from "./update-signature.mjs";
-import { releaseArtifacts } from "./publish-release.mjs";
+import { releaseArtifacts, iosManifestPlist, altstoreSourceJson } from "./publish-release.mjs";
 import { fileURLToPath } from "node:url";
 
 function keysAndSignature(bytes) {
@@ -194,5 +194,60 @@ test("发布前必须同时存在两个平台产物和有效签名", async (t) =
   writeFileSync(join(win, "栖点.exe"), Buffer.from("损坏"));
   await assert.rejects(() =>
     releaseArtifacts(root, "1.2.3", fixture.publicKey),
+  );
+});
+test("iOS OTA plist 和 AltStore 订阅源包含完整字段并校验输入", () => {
+  const ipaUrl =
+    "https://github.com/tangjiale/perch/releases/download/v0.2.25/Perch_0.2.25_unsigned.ipa";
+  const plist = iosManifestPlist({ version: "0.2.25", ipaUrl });
+  assert.match(plist, /<key>kind<\/key>\s*<string>software-package<\/string>/);
+  assert.match(plist, new RegExp(ipaUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.match(plist, /<string>com\.self\.workbench\.perchMobile<\/string>/);
+  assert.match(plist, /<string>0\.2\.25<\/string>/);
+  assert.match(plist, /<string>栖点<\/string>/);
+  assert.match(
+    iosManifestPlist({ version: "0.2.25", ipaUrl: `${ipaUrl}?a=1&b=2` }),
+    /a=1&amp;b=2/,
+  );
+  assert.throws(() => iosManifestPlist({ version: "0.2.25-beta", ipaUrl }));
+  assert.throws(() =>
+    iosManifestPlist({ version: "0.2.25", ipaUrl: "http://example.com/a.ipa" }),
+  );
+  const source = altstoreSourceJson({
+    repository: "tangjiale/perch",
+    version: "0.2.25",
+    buildNumber: "123",
+    pubDate: "2026-12-28T02:00:00.000Z",
+    notes: "更新说明",
+    ipaUrl,
+    ipaSize: 8388608,
+  });
+  assert.equal(source.identifier, "com.self.workbench.perch.source");
+  assert.equal(
+    source.sourceURL,
+    "https://tangjiale.github.io/perch/altstore-source.json",
+  );
+  assert.equal(
+    source.iconURL,
+    "https://tangjiale.github.io/perch/assets/perch-icon.png",
+  );
+  const app = source.apps[0];
+  assert.equal(app.bundleIdentifier, "com.self.workbench.perchMobile");
+  assert.equal(app.version, "0.2.25");
+  assert.equal(app.downloadURL, ipaUrl);
+  assert.equal(app.versions[0].buildVersion, "123");
+  assert.equal(app.versions[0].buildNumber, "123");
+  assert.equal(app.versions[0].size, 8388608);
+  assert.equal(app.versions[0].minOSVersion, "15.0");
+  assert.throws(() =>
+    altstoreSourceJson({
+      repository: "tangjiale/perch",
+      version: "0.2.25",
+      buildNumber: "123",
+      pubDate: "2026-12-28T02:00:00.000Z",
+      notes: "",
+      ipaUrl,
+      ipaSize: 0,
+    }),
   );
 });

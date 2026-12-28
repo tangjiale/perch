@@ -155,7 +155,7 @@ pub(super) async fn serve<R: tauri::Runtime>(
     }
 }
 
-fn with_service<T, R: tauri::Runtime>(
+pub(super) fn with_service<T, R: tauri::Runtime>(
     app: &AppHandle<R>,
     stop: &CancellationToken,
     op: impl FnOnce(&mut Service, &Store) -> Result<T, String>,
@@ -230,10 +230,14 @@ async fn handle<R: tauri::Runtime>(
         }) else {
             return error(S::FORBIDDEN, "二维码无效或已失效，请重新扫码");
         };
-        return match timeout(PAIR_WAIT, rx).await {
+        // 只发通知，授权信息由主窗口重新查询，配对码和令牌不广播。
+        let _ = app.emit("mobile-pairing-changed", ());
+        let response = match timeout(PAIR_WAIT, rx).await {
             Ok(Ok(value)) if !stop.is_cancelled() => reply(S::OK, value),
             _ => error(S::FORBIDDEN, "电脑未批准配对或请求超时"),
         };
+        let _ = app.emit("mobile-pairing-changed", ());
+        return response;
     }
     // 读完请求体后再次核验授权，并在持有工作空间锁期间登记，阻止还原竞态。
     let probe = path == "/list" && body["probe"] == true;
@@ -254,11 +258,27 @@ async fn handle<R: tauri::Runtime>(
             ))
         })
     else {
-        return error(S::FORBIDDEN, "服务繁忙或授权失效");
+        return error(S::SERVICE_UNAVAILABLE, "服务繁忙或授权失效");
     };
     // 重连探测只校验通道和授权，不加载完整任务列表。
     if let Some(name) = machine_name {
         return reply(S::OK, json!({"machineName":name}));
+    }
+    if path.starts_with("/agent/") {
+        let result = tokio::task::spawn_blocking(move || {
+            let _active = active;
+            agent::dispatch(&app, &stop, &token, &path, &body)
+        })
+        .await;
+        return match result {
+            Ok(Ok(value)) => reply(S::OK, value),
+            Ok(Err(reason)) => match reason.as_str() {
+                "agent-disabled" => error(S::FORBIDDEN, "请在电脑上允许此手机访问 Agent"),
+                "no-agent" => error(S::UNPROCESSABLE_ENTITY, "请在电脑上检查 Agent 连接"),
+                _ => error(S::CONFLICT, "会话已变更或操作未确认，请刷新核对"),
+            },
+            Err(_) => error(S::INTERNAL_SERVER_ERROR, "操作未确认，请刷新核对"),
+        };
     }
     if path == "/live-transcript" {
         let _guard = active;
@@ -369,6 +389,7 @@ mod tests {
             store: Mutex::new(store),
         });
         app.manage(Mobile::default());
+        app.manage(crate::agent_hub::AgentHubManager::default());
         (dir, app)
     }
     #[test]
@@ -475,6 +496,94 @@ mod tests {
             .unwrap();
         service.identity.enabled = true;
         service.rename("测试电脑").unwrap();
+        #[cfg(unix)]
+        let desktop_chat = {
+            use crate::agent_hub::store;
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let root = _dir.path().join("agent-project");
+            std::fs::create_dir(&root).unwrap();
+            let binary = _dir.path().join("mock-claude");
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(&binary)
+                .unwrap();
+            file.write_all(
+                r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"assistant","message":{"model":"test-actual","content":[]}}'
+echo '{"type":"content_block_delta","delta":{"text":"模拟回复"}}'
+sleep 0.6
+echo '{"type":"result","result":"模拟回复"}'
+"#
+                .as_bytes(),
+            )
+            .unwrap();
+            let guard = state.store.lock().unwrap();
+            store::ensure_default_connections(&guard).unwrap();
+            guard
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE agent_hub_connections SET enabled=(id='claude'), binary_path=?1",
+                    [binary.to_str().unwrap()],
+                )
+                .unwrap();
+            let mut prefs = store::read_usage_preferences(&guard);
+            prefs.default_connection_id = Some("claude".into());
+            store::save_usage_preferences(&guard, prefs).unwrap();
+            guard.conn.lock().unwrap().execute(
+                "INSERT INTO agent_hub_usage_snapshots(id,connection_id,account_key,metric_kind,window_key,window_label,value,status,observed_at)
+                 VALUES('snapshot','claude','private-account','quota_used_percent','primary','5h',32,'fresh',123)", []
+            ).unwrap();
+            let project =
+                store::upsert_project(&guard, root.to_str().unwrap(), Some("模拟项目"), None)
+                    .unwrap();
+            store::create_conversation(
+                &guard,
+                &project.id,
+                "电脑发起",
+                None,
+                Some("direct"),
+                Some("claude"),
+                Some("test-requested"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        #[cfg(unix)]
+        let stream = {
+            use crate::agent_hub::{self, AgentHubManager};
+            use tauri::Listener;
+            let input = serde_json::from_value(json!({
+                "conversationId":desktop_chat,"clientRequestId":"fixture-pc",
+                "content":"电脑提问","connectionId":"claude","modelId":"test-requested"
+            }))
+            .unwrap();
+            agent_hub::start_turn(app.handle().clone(), input, |_| Ok(())).unwrap();
+            timeout(Duration::from_secs(6), async {
+                while app.state::<AgentHubManager>().active_run_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.listen("agent-hub-event", move |e| {
+                let event: Value = serde_json::from_str(e.payload()).unwrap();
+                tx.send(event).unwrap();
+            });
+            rx
+        };
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stop = CancellationToken::new();
         service.listener = Some(stop.clone());
@@ -502,6 +611,7 @@ mod tests {
             "test/desktop_integration.dart",
         ])
         .env("PERCH_TEST_QR", qr.to_string())
+        .env("PERCH_TEST_AGENT", cfg!(unix).to_string())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -517,7 +627,11 @@ mod tests {
                     .as_ref()
                     .and_then(|s| s.pending.as_ref().map(|p| p.id.clone()));
                 if let Some(id) = pending {
-                    with_service(app.handle(), &stop, |s, _| s.decide(&id, true)).unwrap();
+                    with_service(app.handle(), &stop, |s, _| {
+                        s.decide(&id, true)?;
+                        s.set_agent(&id, true)
+                    })
+                    .unwrap();
                     return client.wait().await.unwrap();
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -528,6 +642,22 @@ mod tests {
         manager.stop();
         worker.await.unwrap();
         assert!(result.success(), "Flutter 客户端联调失败");
+        #[cfg(unix)]
+        {
+            let events: Vec<_> = stream.try_iter().collect();
+            assert!(events.iter().any(|e| e["eventType"] == "run.started"
+                && e["payload"]["userMessage"]["content"] == "联调问题"));
+            assert!(events
+                .iter()
+                .any(|e| e["eventType"] == "message.delta" && e["seq"] == 1));
+            assert!(events
+                .iter()
+                .any(|e| e["eventType"] == "run.completed" && e["conversationId"] == desktop_chat));
+            let guard = state.store.lock().unwrap();
+            let messages = crate::agent_hub::store::list_messages(&guard, &desktop_chat).unwrap();
+            assert_eq!(messages.len(), 4);
+            assert_eq!(messages[2].content, "联调问题");
+        }
     }
 
     #[tokio::test]
@@ -591,7 +721,18 @@ mod tests {
                 .json(&json!({"name":"测试手机","code":code}))
                 .send()
         };
+        let (changed, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let listener = app.listen("mobile-pairing-changed", move |event| {
+            let _ = changed.send(event.payload().to_owned());
+        });
         let task = tokio::spawn(pair());
+        assert_eq!(
+            timeout(Duration::from_secs(4), events.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("null")
+        );
         let id = timeout(Duration::from_secs(4), async {
             loop {
                 if let Some(p) = manager.0.lock().unwrap().as_ref().unwrap().pending.as_ref() {
@@ -606,7 +747,18 @@ mod tests {
         assert_eq!(pair().await.unwrap().status(), 403);
         with_service(app.handle(), &cancel, |s, _| s.decide(&id, true)).unwrap();
         let data: Value = task.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(events.try_recv().unwrap(), "null");
+        assert!(events.try_recv().is_err());
+        app.unlisten(listener);
         let token = data["token"].as_str().unwrap();
+        let denied = client
+            .post(format!("{url}/agent/index"))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
         assert_eq!(data["machineName"], "测试电脑");
         for kind in ["task", "bug"] {
             let missing = image(kind).bearer_auth(token).send().await.unwrap();
