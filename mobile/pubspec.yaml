@@ -1,7 +1,7 @@
 name: perch_mobile
 description: 栖点移动端
 publish_to: none
-version: 0.2.23+1
+version: 0.2.24+1
 environment:
   sdk: ^3.10.8
 dependencies:
