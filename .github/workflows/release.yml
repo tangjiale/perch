@@ -59,7 +59,7 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
             bundles: app,dmg
           - label: Windows x64
@@ -166,7 +166,7 @@ jobs:
           - platform: android
             os: ubuntu-latest
           - platform: ios
-            os: macos-latest
+            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
