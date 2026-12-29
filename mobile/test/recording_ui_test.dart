@@ -310,14 +310,14 @@ void main() {
     await show(t, lines);
     final list = find.byType(CustomScrollView);
     final position = t.widget<CustomScrollView>(list).controller!.position;
-    expect(position.extentAfter, lessThan(1));
+    expect(position.extentBefore, lessThan(1));
     expect(find.text('第 59 段'), findsOneWidget);
     lines.add(CaptionLine(60000, '临时结果', partial: true));
     await show(t, lines);
     lines.last = CaptionLine(60000, '长段落换行' * 20, partial: true);
     await show(t, lines);
-    expect(position.extentAfter, lessThan(1));
-    await t.drag(list, const Offset(0, 155));
+    expect(position.extentBefore, lessThan(1));
+    await t.drag(list, const Offset(0, -155));
     await t.pumpAndSettle();
     expect(find.text('回到最新'), findsOneWidget);
     final offset = position.pixels;
@@ -327,10 +327,10 @@ void main() {
     await t.tap(find.text('回到最新'));
     await t.pumpAndSettle();
     expect(find.text('回到最新'), findsNothing);
-    expect(position.extentAfter, lessThan(1));
+    expect(position.extentBefore, lessThan(1));
     lines.add(CaptionLine(62000, '最新一段'));
     await show(t, lines);
-    expect(position.extentAfter, lessThan(1));
+    expect(position.extentBefore, lessThan(1));
     expect(find.text('最新一段'), findsOneWidget);
   });
 }
