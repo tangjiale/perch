@@ -29,52 +29,59 @@ class _Appearance extends StatelessWidget {
           onPressed: () => change(mode),
           child: Column(
             children: [
-              AnimatedContainer(
+              AnimatedScale(
+                scale: chosen || MediaQuery.disableAnimationsOf(context)
+                    ? 1
+                    : .95,
                 duration: PerchMotion.duration(context),
-                curve: PerchMotion.settle,
-                height: 64,
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    width: 2,
-                    color: chosen
-                        ? PerchInk.accent.resolveFrom(context)
-                        : const Color(0x00000000),
+                curve: PerchMotion.spring,
+                child: AnimatedContainer(
+                  duration: PerchMotion.duration(context),
+                  curve: PerchMotion.settle,
+                  height: 64,
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      width: 2,
+                      color: chosen
+                          ? PerchInk.accent.resolveFrom(context)
+                          : const Color(0x00000000),
+                    ),
                   ),
-                ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      PerchSky(night: mode == Brightness.dark, compact: true),
-                      if (mode == null)
-                        const ClipRect(
-                          clipper: _RightHalf(),
-                          child: PerchSky(night: true, compact: true),
-                        ),
-                      Positioned(
-                        right: 5,
-                        bottom: 5,
-                        child: AnimatedScale(
-                          duration: PerchMotion.duration(context),
-                          curve: PerchMotion.spring,
-                          scale: chosen ? 1 : 0,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: PerchInk.surface.resolveFrom(context),
-                            ),
-                            child: Icon(
-                              CupertinoIcons.checkmark_circle_fill,
-                              size: 18,
-                              color: PerchInk.accent.resolveFrom(context),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        PerchSky(night: mode == Brightness.dark, compact: true),
+                        if (mode == null)
+                          const ClipRect(
+                            clipper: _RightHalf(),
+                            child: PerchSky(night: true, compact: true),
+                          ),
+                        Positioned(
+                          right: 5,
+                          bottom: 5,
+                          child: AnimatedScale(
+                            duration: PerchMotion.duration(context),
+                            curve: PerchMotion.spring,
+                            scale: chosen ? 1 : 0,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: PerchInk.surface.resolveFrom(context),
+                              ),
+                              child: Icon(
+                                CupertinoIcons.checkmark_circle_fill,
+                                size: 18,
+                                color: PerchInk.accent.resolveFrom(context),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -150,7 +157,9 @@ class _DeviceInfo extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(top: 5),
                     child: Text(
-                      pc.deviceLabel.split('\n').last,
+                      pc.phoneCode == null
+                          ? pc.deviceLabel.split('\n').last
+                          : '本机配对编号  ${pc.phoneCode}',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

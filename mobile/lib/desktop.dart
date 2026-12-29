@@ -66,6 +66,9 @@ class _Unauthorized extends HttpException {
 }
 
 enum PairingIssue implements Exception {
+  localStorage('暂时无法读取本机绑定信息，请解锁手机后重试。'),
+  addressStorage('已连接原电脑，但未能保存新地址。请解锁手机后重新扫码。'),
+  address('暂时连不上扫码地址，已保留原绑定。请检查局域网或 Tailscale 后重试。'),
   unreachable('未连上电脑，配对请求未发出。请检查本地网络权限，或确认手机和电脑的 Tailscale 都已连接。'),
   declined('电脑未批准配对或配对码已失效，请在电脑上生成新码。'),
   storage('电脑已批准，但手机未能保存绑定。请检查手机安全存储，并在电脑上移除本次授权后重试。');
@@ -94,6 +97,41 @@ class Desktop {
   String? get pairingId => _credentials?['pairingId'];
   String? get owner => _credentials?['owner'];
   String? get machineName => _name(_credentials?['machineName']);
+  String? get phoneCode => _credentials?['phoneCode'];
+
+  static String? _phoneCode(Object? id) =>
+      id is String && RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(id)
+      ? id.substring(0, 8).toUpperCase()
+      : null;
+
+  // 随机标识仅用于去重，不含凭据。按电脑证书隔离，解绑不清除。
+  Future<String>? _seed;
+  Future<String> _readSeed() async {
+    await _prepareSlot();
+    final slot = _slot;
+    if (slot == null) return newId();
+    final file = File('${slot.path}.installation');
+    if (await file.exists()) {
+      final id = await file.readAsString();
+      if (RegExp(r'^[a-f0-9-]{36}$').hasMatch(id)) return id;
+    }
+    final id = newId();
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(id, flush: true);
+    await tmp.rename(file.path);
+    return id;
+  }
+
+  Future<String?> _installation(String pin, {bool optional = false}) async {
+    try {
+      final seed = await (_seed ??= _readSeed());
+      return sha256.convert(utf8.encode('$seed:$pin')).toString();
+    } catch (_) {
+      _seed = null;
+      if (optional) return null;
+      throw PairingIssue.localStorage;
+    }
+  }
 
   // 名称仅用于展示。UUIDv7 的前缀含时间，取随机尾部方便区分同名电脑。
   String get deviceLabel {
@@ -135,13 +173,17 @@ class Desktop {
   }
 
   bool get connected => _base != null;
-  Future<void> init() async {
-    final start = _connection;
+  Future<void> _prepareSlot() async {
     if (Platform.isIOS || Platform.isAndroid) {
       _slot ??= File(
         '${(await getApplicationSupportDirectory()).path}/desktop-slot',
       );
     }
+  }
+
+  Future<void> init() async {
+    final start = _connection;
+    await _prepareSlot();
     final slot = _slot;
     if (slot != null && await slot.exists()) {
       final id = await slot.readAsString();
@@ -190,14 +232,20 @@ class Desktop {
     }
   }
 
-  Future<void> pair(String raw, {void Function()? onRequestSent}) async {
-    if (_credentials != null) throw StateError('请先解除原电脑绑定');
+  Future<void> pair(
+    String raw, {
+    bool replace = false,
+    void Function()? onRequestSent,
+  }) async {
+    if (_credentials != null && !replace) throw StateError('请先确认替换原电脑绑定');
     final qr = parseQr(raw);
+    final installation = await _installation(qr['pin']);
     for (final String url in qr['urls']) {
       try {
         final data =
             await _send(url, qr, '/pair', {
                   'code': qr['code'],
+                  'installation': installation,
                   'name': Platform.isIOS ? 'iPhone' : 'Android',
                 }, onRequestSent: onRequestSent)
                 as RowData;
@@ -214,6 +262,7 @@ class Desktop {
           'pin': qr['pin'],
           'token': data['token'],
           'owner': data['owner'],
+          'phoneCode': ?_phoneCode(data['deviceId']),
           'machineName': ?_name(data['machineName']),
         };
         try {
@@ -241,42 +290,78 @@ class Desktop {
   Future<void> connect() async {
     final c = _credentials;
     if (c == null) return;
+    await _probe(c);
+  }
+
+  // 原证书和令牌仍有效时只刷新地址，不消费配对码，也不改变录音归属。
+  Future<bool> refreshAddress(String raw) async {
+    final qr = parseQr(raw);
+    final c = _credentials;
+    if (c == null || c['pin'] != qr['pin']) return false;
+    final result = await _probe(c, scanned: List<String>.from(qr['urls']));
+    if (result == null) throw PairingIssue.address;
+    return result;
+  }
+
+  // 仅明确的 401 返回 false。超时、临时故障和过期请求均不触发重新授权。
+  Future<bool?> _probe(RowData c, {List<String>? scanned}) async {
     final start = ++_connection;
+    final installation = await _installation(c['pin'], optional: true);
     final elapsed = Stopwatch()..start();
-    for (final String url in c['urls']) {
+    for (final String url in scanned ?? c['urls']) {
       final remaining = const Duration(seconds: 12) - elapsed.elapsed;
       if (remaining <= Duration.zero) break;
-      if (_connection != start) return;
+      if (_connection != start) return null;
       try {
         final probe = await _send(url, c, '/list', {
           'kind': 'task',
           'probe': true,
+          'installation': ?installation,
         }).timeout(remaining);
-        if (_connection != start || !identical(c, _credentials)) return;
+        if (_connection != start || !identical(c, _credentials)) return null;
         _changeConnection(url);
         // 旧桌面返回数组，缺失或无效的名称不清空已有显示名。
         final name = probe is RowData ? _name(probe['machineName']) : null;
-        if (name != null && name != machineName) {
-          await _persist(() async {
-            if (!identical(c, _credentials)) return;
-            await storage.write(
-              key: _storageKey,
-              value: jsonEncode({...c, 'machineName': name}),
-            );
-            c['machineName'] = name;
-          });
+        final code = probe is RowData ? _phoneCode(probe['deviceId']) : null;
+        final changes = <String, dynamic>{
+          if (name != null && name != machineName) 'machineName': name,
+          if (code != null && code != phoneCode) 'phoneCode': code,
+          if (scanned != null || c['urls'].first != url)
+            'urls': <String>{
+              url,
+              ...?scanned,
+              ...List<String>.from(c['urls']),
+            }.take(8).toList(),
+        };
+        if (changes.isNotEmpty) {
+          try {
+            await _persist(() async {
+              if (!identical(c, _credentials)) return;
+              await storage.write(
+                key: _storageKey,
+                value: jsonEncode({...c, ...changes}),
+              );
+              c.addAll(changes);
+            });
+          } catch (_) {
+            // 锁屏时可能无法更新安全存储，仍可继续使用已验证的连接。
+            if (scanned != null) throw PairingIssue.addressStorage;
+          }
         }
-        return;
+        return true;
       } on _Unauthorized {
-        if (_connection == start) _changeConnection(null, revoked: true);
-        return;
+        if (_connection != start) return null;
+        _changeConnection(null, revoked: true);
+        return false;
       } on IOException {
         continue;
       } on TimeoutException {
         continue;
       }
     }
+    if (scanned != null) return null;
     if (start == _connection) _changeConnection(null, revoked: _revoked);
+    return null;
   }
 
   Future<dynamic> post(String path, RowData body) async {
@@ -358,6 +443,9 @@ class Desktop {
       );
       if (path == '/pair' && res.statusCode == 403) throw PairingIssue.declined;
       if (res.statusCode == 401) throw const _Unauthorized();
+      if (res.statusCode == 503 && !path.startsWith('/agent/')) {
+        throw const HttpException('电脑服务暂不可用');
+      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         if (path.startsWith('/agent/')) throw AgentRequestError(res.statusCode);
         throw StateError('请求未确认 (${res.statusCode})');

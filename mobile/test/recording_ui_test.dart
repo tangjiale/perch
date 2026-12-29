@@ -228,6 +228,10 @@ void main() {
     expect(find.text('待确认'), findsOneWidget);
     expect(find.text('识别中'), findsOneWidget);
     expect(find.text('00:00:04'), findsOneWidget);
+    expect(
+      t.getTopLeft(find.text('继续')).dy,
+      lessThan(t.getTopLeft(find.text('开始')).dy),
+    );
     for (final key in ['local-speaker:', 'chunk:', 'secret']) {
       expect(find.textContaining(key), findsNothing);
     }
@@ -255,7 +259,7 @@ void main() {
     await show(t, lines);
     expect(find.text('第 10000 句'), findsOneWidget);
     expect(lines.reads, lessThan(100));
-    await t.drag(find.byType(CustomScrollView), const Offset(0, 160));
+    await t.drag(find.byType(CustomScrollView), const Offset(0, -160));
     await t.pumpAndSettle();
     expect(find.text('回到最新'), findsOneWidget);
     lines.reads = 0;

@@ -19,7 +19,14 @@ void main() {
     final pc = Desktop();
     await pc.init();
     expect(pc.machineName, '测试电脑');
+    final original = pc.pairingId;
+    final code = pc.phoneCode;
+    expect(code, matches(RegExp(r'^[A-F0-9]{8}$')));
     await pc.connect();
+    // 已消费的一次性二维码只能复用地址，不能再次申请授权。
+    expect(await pc.refreshAddress(qr), isTrue);
+    expect(pc.phoneCode, code);
+    expect(pc.pairingId, original);
     expect(pc.connected, isTrue);
     expect(pc.machineName, '测试电脑');
     if (Platform.environment['PERCH_TEST_AGENT'] == 'true') {

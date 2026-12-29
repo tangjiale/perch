@@ -23,6 +23,7 @@
 | 禅道同步、创建执行、回写、BUG 流转、认证续登、任务排期与看板拖拽、富文本图片 | `docs/development/rules-zentao.md`、`docs/compatibility/zentao-22.0.md` |
 | 钉钉日历与待办（CalDAV 发现、同源跳转、双源原子缓存）、邮箱（IMAP 隔离、SMTP 发信） | `docs/development/rules-caldav-mail.md` |
 | 本地加密凭据库与 Schema 6 迁移、AI 流式用量与耗时计量、本机技能扫描与只读权限 | `docs/development/rules-security-ai-skills.md` |
+| Agent Hub 多 Agent 转发、原生 Skills / MCP / 插件与权限协议保留 | `docs/development/rules-agent-hub.md` |
 
 ## 按需入口
 - 开发规范与验证命令选择：`docs/CONTRIBUTING.md`

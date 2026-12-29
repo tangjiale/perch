@@ -1,22 +1,84 @@
 import 'dart:convert';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:perch_mobile/main.dart';
 import 'package:perch_mobile/desktop.dart';
 import 'package:perch_mobile/landscape.dart';
 
 void main() {
+  testWidgets('首页快捷入口和导航实际绘制不同图形，避免图标字体缺失时全为方框', (t) async {
+    final key = GlobalKey();
+    Future<List<int>> pixels(IconData icon) async {
+      await t.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: RepaintBoundary(
+              key: key,
+              child: Icon(icon, size: 32, color: CupertinoColors.black),
+            ),
+          ),
+        ),
+      );
+      final boundary =
+          key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+      return (await t.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          return (await image.toByteData())!.buffer.asUint8List();
+        } finally {
+          image.dispose();
+        }
+      }))!;
+    }
+
+    final mic = await pixels(CupertinoIcons.mic_fill);
+    final bug = await pixels(CupertinoIcons.ant_fill);
+    final home = await pixels(CupertinoIcons.house_fill);
+    expect(mic, isNot(equals(bug)));
+    expect(bug, isNot(equals(home)));
+    expect(home, isNot(equals(mic)));
+  });
+
   testWidgets('窄屏离线可录音，业务列表不显示示例内容', (tester) async {
     await tester.binding.setSurfaceSize(const Size(320, 700));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(const Perch());
     await tester.pump();
-    expect(find.text('新建会议'), findsOneWidget);
+    expect(find.byKey(const ValueKey('new-meeting-fab')), findsOneWidget);
     await tester.tap(find.text('任务'));
     await tester.pumpAndSettle();
     expect(find.text('我的任务'), findsOneWidget);
     expect(find.text('绑定电脑后查看任务'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('未配对时首页、会议助手与 BUG 页不显示右上角扫码按钮，且新建会议位于右下角圆形入口', (t) async {
+    await t.binding.setSurfaceSize(const Size(430, 932));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(const Perch());
+    await t.pumpAndSettle();
+
+    expect(find.text('扫码'), findsNothing);
+    expect(find.widgetWithText(CupertinoButton, '扫码绑定电脑'), findsOneWidget);
+    final fab = find.byKey(const ValueKey('new-meeting-fab'));
+    expect(fab, findsOneWidget);
+    final rect = t.getRect(fab);
+    expect(rect.width, closeTo(56, 1));
+    expect(rect.height, closeTo(56, 1));
+    expect(rect.left, greaterThan(300));
+
+    for (final label in ['会议助手', 'BUG 修复']) {
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+      expect(find.text('扫码'), findsNothing);
+      expect(find.widgetWithText(CupertinoButton, '扫码绑定电脑'), findsOneWidget);
+      expect(fab, label == '会议助手' ? findsOneWidget : findsNothing);
+      await t.tap(find.byIcon(CupertinoIcons.back));
+      await t.pumpAndSettle();
+    }
+    await t.pumpWidget(const SizedBox());
   });
 
   testWidgets('未配对的任务和需求页只有一个扫码入口，配对引导靠近标题', (t) async {

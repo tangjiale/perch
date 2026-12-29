@@ -25,9 +25,16 @@ class _PC extends Desktop {
 
   Completer<void>? slow;
   String? fail;
-  List<RowData>? tasks;
+  List<RowData>? tasks, bugs;
+  int restoreFailures = 0;
   @override
-  Future<void> init() async {}
+  Future<void> init() async {
+    if (restoreFailures > 0) {
+      restoreFailures--;
+      throw StateError('设备尚未解锁');
+    }
+  }
+
   @override
   Future<dynamic> post(String path, RowData body) async {
     final kind = body['kind'] as String;
@@ -39,12 +46,13 @@ class _PC extends Desktop {
     if (slow != null) await slow!.future;
     if (path == '/get') return {'id': kind, 'title': '示例$kind', 'revision': 1};
     if (kind == 'task' && tasks != null) return tasks;
+    if (kind == 'bug' && bugs != null) return bugs;
     return [
       {
         'id': kind,
         'title': '示例$kind',
         'revision': 1,
-        'status': 'todo',
+        'status': kind == 'bug' ? 'active' : 'todo',
         if (kind == 'requirement') 'convertedAt': 3000,
       },
     ];
@@ -88,8 +96,8 @@ class _Recorder extends Recorder {
 void main() {
   late _PC pc;
   late _Recorder rec;
-  Future<void> open(WidgetTester tester) async {
-    pc = _PC();
+  Future<void> open(WidgetTester tester, {int restoreFailures = 0}) async {
+    pc = _PC()..restoreFailures = restoreFailures;
     rec = _Recorder();
     await tester.pumpWidget(
       CupertinoApp(
@@ -134,6 +142,16 @@ void main() {
     await t.pumpAndSettle();
     expect(find.textContaining('操作未确认'), findsNothing);
     expect(find.textContaining('连接失败'), findsNothing);
+  });
+
+  testWidgets('启动时暂时无法读取绑定，恢复后自动重试原连接', (t) async {
+    await open(t, restoreFailures: 1);
+    expect(find.text(PairingIssue.localStorage.message), findsOneWidget);
+    expect(pc.calls, isEmpty);
+    await t.pump(const Duration(seconds: 6));
+    await t.pumpAndSettle();
+    expect(find.text(PairingIssue.localStorage.message), findsNothing);
+    expect(pc.calls, contains('task'));
   });
 
   testWidgets('取消重新扫码不会清除当前电脑', (t) async {
@@ -192,6 +210,9 @@ void main() {
     await t.pumpAndSettle();
     final bar = find.byType(CupertinoTabBar);
     expect(t.getBottomRight(bar).dy, 700);
+    expect(find.text('整理合同'), findsOneWidget);
+    expect(find.text('整理发票'), findsNothing);
+    expect(find.text('确认合同'), findsNothing);
     await t.tap(
       find.descendant(
         of: find.byType(CupertinoSlidingSegmentedControl<String>),
@@ -213,7 +234,103 @@ void main() {
     expect(find.text('版本与更新'), findsOneWidget);
     expect(t.getBottomRight(bar).dy, 700);
     expect(pc.calls, isEmpty);
+    await t.tap(find.text('任务'));
+    await t.pumpAndSettle();
+    expect(find.text('搜索任务'), findsOneWidget);
+    expect(find.text('整理合同'), findsOneWidget);
+    expect(find.text('确认合同'), findsNothing);
   });
+  testWidgets('BUG 默认待解决，状态和搜索取交集，刷新保留条件，再次进入重置', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 700));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await open(t);
+    pc.bugs = [
+      {'title': '支付超时', 'status': 'active', 'source': 'local'},
+      {'title': '提交异常', 'status': 'resolved', 'steps': '支付后提交'},
+      {'title': '首页报错', 'status': 'resolved'},
+      {'title': '支付白屏', 'status': 'closed'},
+    ];
+    Future<void> tap(Finder finder) async {
+      await t.tap(finder);
+      await t.pumpAndSettle();
+    }
+
+    final shortcut = find.widgetWithText(CupertinoButton, 'BUG 修复');
+    final tabs = find.byType(CupertinoSlidingSegmentedControl<String>);
+    Finder filter(String label) =>
+        find.descendant(of: tabs, matching: find.text(label));
+    await tap(shortcut);
+    expect(
+      t.widget<CupertinoSlidingSegmentedControl<String>>(tabs).groupValue,
+      'active',
+    );
+    expect(find.text('支付超时'), findsOneWidget);
+    expect(find.text('提交异常'), findsNothing);
+    expect(find.text('支付白屏'), findsNothing);
+    await t.enterText(find.byType(CupertinoSearchTextField), '支付');
+    await tap(filter('已解决'));
+    await t.pump(const Duration(seconds: 6));
+    await t.pumpAndSettle();
+    expect(find.text('提交异常'), findsOneWidget);
+    expect(find.text('首页报错'), findsNothing);
+    expect(find.text('支付超时'), findsNothing);
+    await tap(filter('已关闭'));
+    expect(find.text('支付白屏'), findsOneWidget);
+    expect(find.text('提交异常'), findsNothing);
+    await tap(filter('全部'));
+    expect(find.text('提交异常'), findsOneWidget);
+    expect(find.text('支付超时'), findsOneWidget);
+    expect(find.text('支付白屏'), findsOneWidget);
+    expect(find.text('首页报错'), findsNothing);
+    await tap(find.text('任务'));
+    expect(
+      t.widget<CupertinoSlidingSegmentedControl<String>>(tabs).groupValue,
+      'doing',
+    );
+    await tap(find.text('首页'));
+    await tap(shortcut);
+    expect(
+      t.widget<CupertinoSlidingSegmentedControl<String>>(tabs).groupValue,
+      'active',
+    );
+    expect(find.text('搜索BUG'), findsOneWidget);
+  });
+
+  testWidgets('大字号下 BUG 长列表保留顶部筛选，切换到空状态后能回到第一条', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 660));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    t.platformDispatcher.textScaleFactorTestValue = 1.6;
+    t.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await open(t);
+    pc.bugs = [
+      for (var i = 0; i < 45; i++)
+        {
+          'title': '测试问题$i',
+          'remoteId': '$i',
+          'productName': '栖点手机端',
+          'status': 'active',
+        },
+    ];
+    await t.tap(find.widgetWithText(CupertinoButton, 'BUG 修复'));
+    await t.pumpAndSettle();
+    await t.drag(find.byType(CustomScrollView).first, const Offset(0, -750));
+    await t.pumpAndSettle();
+    expect(find.text('测试问题0').hitTestable(), findsNothing);
+    await t.tap(find.text('已关闭'));
+    await t.pumpAndSettle();
+    expect(find.text('暂无已关闭的 BUG').hitTestable(), findsOneWidget);
+    await t.tap(find.text('待解决'));
+    await t.pumpAndSettle();
+    expect(find.text('测试问题0').hitTestable(), findsOneWidget);
+    await t.enterText(find.byType(CupertinoSearchTextField), '#44');
+    await t.pumpAndSettle();
+    expect(find.text('测试问题44'), findsOneWidget);
+    expect(find.text('测试问题0'), findsNothing);
+  });
+
   testWidgets('快速切换时前一次轮询完成后立即加载当前页', (t) async {
     await open(t);
     pc.calls.clear();
@@ -249,7 +366,9 @@ void main() {
   testWidgets('创建成功后麦克风被拒，设置返回后用户主动重试原会议', (t) async {
     await open(t);
     rec.failure = RecordingIssue.permission;
-    for (final label in ['新建会议', '创建会议', '开始实时转录']) {
+    await t.tap(find.byKey(const ValueKey('new-meeting-fab')));
+    await t.pumpAndSettle();
+    for (final label in ['创建会议', '开始实时转录']) {
       await t.tap(find.text(label));
       await t.pumpAndSettle();
     }
@@ -274,7 +393,9 @@ void main() {
   testWidgets('存储异常在顶部保留具体原因，不误报权限错误', (t) async {
     await open(t);
     rec.failure = RecordingIssue.storage;
-    for (final label in ['新建会议', '创建会议', '开始实时转录']) {
+    await t.tap(find.byKey(const ValueKey('new-meeting-fab')));
+    await t.pumpAndSettle();
+    for (final label in ['创建会议', '开始实时转录']) {
       await t.tap(find.text(label));
       await t.pumpAndSettle();
     }
@@ -286,7 +407,7 @@ void main() {
   });
   testWidgets('系统快捷结束录音后不保留失效的录音控件', (t) async {
     await open(t);
-    await t.tap(find.text('新建会议'));
+    await t.tap(find.byKey(const ValueKey('new-meeting-fab')));
     await t.pumpAndSettle();
     expect(rec.active, isFalse);
     await t.tap(find.text('创建会议'));
@@ -321,6 +442,9 @@ void main() {
 
   testWidgets('详情在切页后才返回时不能突然打开旧页面', (t) async {
     await open(t);
+    pc.tasks = [
+      {'title': '示例task', 'status': 'doing'},
+    ];
     await t.tap(find.widgetWithText(CupertinoButton, '会议助手'));
     await t.pumpAndSettle();
     pc.slow = Completer();

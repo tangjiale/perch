@@ -179,6 +179,7 @@ class AppUpdates extends ChangeNotifier {
     message = '已复制订阅源地址，可在 LiveContainer「源」或 AltStore 中粘贴添加';
     _refresh();
   }
+
   void dismiss() {
     dismissed = release?.version;
     _refresh();
@@ -297,9 +298,7 @@ class AppUpdates extends ChangeNotifier {
     _refresh();
     try {
       final dir = await getTemporaryDirectory();
-      final file = File(
-        '${dir.path}/updates/Perch.${_ios ? "ipa" : "apk"}',
-      );
+      final file = File('${dir.path}/updates/Perch.${_ios ? "ipa" : "apk"}');
       await file.parent.create(recursive: true);
       if (!await verified(file, item)) {
         if (_closed) return;
@@ -400,27 +399,9 @@ class UpdatePage extends StatelessWidget {
                     horizontal: 20,
                     vertical: 12,
                   ),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: PerchInk.rule.resolveFrom(context),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: TweenAnimationBuilder<double>(
-                      tween: Tween(begin: 0, end: u.progress!),
-                      duration: PerchMotion.duration(context, 150),
-                      builder: (context, fraction, child) =>
-                          FractionallySizedBox(
-                            widthFactor: fraction,
-                            alignment: Alignment.centerLeft,
-                            child: Container(
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: PerchInk.teal.resolveFrom(context),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                            ),
-                          ),
-                    ),
+                  child: PerchProgress(
+                    u.progress!,
+                    PerchInk.accent.resolveFrom(context),
                   ),
                 )
               else if (u.busy)
@@ -465,19 +446,22 @@ class UpdatePage extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 18),
-                CupertinoButton.filled(
-                  onPressed: u.busy
-                      ? null
-                      : () {
-                          if (!canOpen()) return;
-                          u.update(
-                            () =>
-                                context.mounted &&
-                                ModalRoute.of(context)?.isCurrent == true &&
-                                canOpen(),
-                          );
-                        },
-                  child: Text(u.primaryActionLabel),
+                PressFeedback(
+                  child: CupertinoButton.filled(
+                    borderRadius: BorderRadius.circular(16),
+                    onPressed: u.busy
+                        ? null
+                        : () {
+                            if (!canOpen()) return;
+                            u.update(
+                              () =>
+                                  context.mounted &&
+                                  ModalRoute.of(context)?.isCurrent == true &&
+                                  canOpen(),
+                            );
+                          },
+                    child: Text(u.primaryActionLabel),
+                  ),
                 ),
                 if (u.supportsIosOnlineUpdate)
                   CupertinoButton(

@@ -345,9 +345,11 @@ private final class PCMInput {
             ActivityAuthorizationInfo().areActivitiesEnabled else { result(false); return }
       let now = Date()
       let seconds = max(0, args?["seconds"] as? Int ?? 0)
+      let marks = max(0, args?["marks"] as? Int ?? 0)
       let state = RecordingAttributes.ContentState(
         start: now.addingTimeInterval(-Double(seconds)),
-        pausedAt: args?["paused"] as? Bool == true ? now : nil)
+        pausedAt: args?["paused"] as? Bool == true ? now : nil,
+        markCount: marks)
       if let activity = Activity<RecordingAttributes>.activities.first(where: {
         $0.attributes.session == id && ($0.activityState == .active || $0.activityState == .stale)
       }) {

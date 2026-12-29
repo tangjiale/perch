@@ -279,6 +279,8 @@ class Recorder extends ChangeNotifier {
               await _pause();
             case 'resume':
               await _resume();
+            case 'mark':
+              await _mark();
             case 'stop':
               await _end();
           }
@@ -363,6 +365,7 @@ class Recorder extends ChangeNotifier {
             'id': id,
             'seconds': seconds,
             'paused': paused,
+            'marks': markCount,
           })
           .timeout(Duration(seconds: action == 'prepare' ? 60 : 4));
       if (control && result is bool && id == _current?.id) {
@@ -650,7 +653,8 @@ class Recorder extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> mark() => _control.run(() async {
+  Future<void> mark() => _control.run(_mark);
+  Future<void> _mark() async {
     final s = _current;
     if (s == null) return;
     final time = _bytes ~/ 32;
@@ -673,8 +677,9 @@ class Recorder extends ChangeNotifier {
       }
     });
     status = '已标记重点';
+    unawaited(_show('update'));
     _notify();
-  });
+  }
 
   Future<void> stop() => _control.run(_end);
   Future<void> _end() async {
@@ -748,7 +753,7 @@ class Recorder extends ChangeNotifier {
     _upload = null;
   }
 
-  // 每次扫码产生独立标识，与电脑凭据一起持久化。即使同一台电脑重新
+  // 每次新授权产生独立标识，与电脑凭据一起持久化。即使同一台电脑重新
   // 配对，也不得自动接收旧录音。解绑本身不能依赖录音密钥或磁盘队列。
   void usePairing(String? pairingId) {
     if (_pairingId == pairingId) return;

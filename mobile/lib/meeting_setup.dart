@@ -476,7 +476,10 @@ class _MeetingSetupState extends State<MeetingSetup> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                if (ready) _ready(_meeting!) else _form(),
+                                if (ready)
+                                  Reveal(child: _ready(_meeting!))
+                                else
+                                  _form(),
                                 if (compact) _actions(),
                               ],
                             ),

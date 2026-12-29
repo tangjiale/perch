@@ -8,6 +8,7 @@ import {
   mindMapSvg,
   mindMapLines,
   defaultMeetingContext,
+  stepCaptionReveal,
   waitForMeetingMarks,
 } from "./meetings";
 describe("会议录音编码", () => {
@@ -219,5 +220,50 @@ describe("会议标记与录音收尾", () => {
     release();
     await stop;
     expect(finished).toBe(true);
+  });
+});
+
+describe("实时字幕打字机步进", () => {
+  it("按基础节奏逐字推进并支持小数预算累加", () => {
+    const s1 = stepCaptionReveal("", "你好世界", 16, 0);
+    expect(s1.text).toBe("");
+    expect(s1.done).toBe(false);
+    expect(s1.budget).toBeGreaterThan(0);
+
+    const s2 = stepCaptionReveal(s1.text, "你好世界", 32, s1.budget);
+    expect(s2.text).toBe("你");
+    expect(s2.done).toBe(false);
+  });
+
+  it("大段积压时自适应加速，避免越拖越慢", () => {
+    const target = "今天我们重点确认一下下周发布安排和兼容测试计划";
+    const s1 = stepCaptionReveal("", target, 50, 0);
+    expect(Array.from(s1.text).length).toBeGreaterThan(2);
+    expect(s1.done).toBe(false);
+  });
+
+  it("ASR 修正已显示前缀时立即对齐而不倒退闪烁", () => {
+    const s1 = stepCaptionReveal("今天开会讨论发布", "今天开会讨论发布计划", 50, 0);
+    expect(s1.text.startsWith("今天开会讨论发布")).toBe(true);
+
+    const corrected = stepCaptionReveal("今天开回", "今天开会讨论", 16, 0);
+    expect(corrected.text).toBe("今天开会");
+    expect(corrected.done).toBe(false);
+  });
+
+  it("空串与已同步文本立即完成，且兼容 Emoji 码点切分", () => {
+    expect(stepCaptionReveal("abc", "", 16, 0)).toEqual({
+      text: "",
+      budget: 0,
+      done: true,
+    });
+    expect(stepCaptionReveal("你好", "你好", 16, 0)).toEqual({
+      text: "你好",
+      budget: 0,
+      done: true,
+    });
+    const emoji = stepCaptionReveal("", "👍好", 50, 0);
+    expect(emoji.text).toBe("👍");
+    expect(emoji.done).toBe(false);
   });
 });

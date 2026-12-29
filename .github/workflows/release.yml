@@ -59,14 +59,14 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon
-            os: macos-26
+            runner: '["self-hosted", "macOS", "ARM64", "perch-release"]'
             target: aarch64-apple-darwin
             bundles: app,dmg
           - label: Windows x64
-            os: windows-latest
+            runner: '["windows-latest"]'
             target: x86_64-pc-windows-msvc
             bundles: nsis
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
     timeout-minutes: 60
     defaults:
       run:

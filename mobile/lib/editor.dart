@@ -902,7 +902,8 @@ class _EditorState extends State<Editor> {
                 CupertinoIcons.captions_bubble_fill,
                 PerchInk.teal,
               ),
-              for (final segment in _segments) _transcriptSegment(segment),
+              for (final segment in _segments.reversed)
+                _transcriptSegment(segment),
             ],
             if (canDelete)
               CupertinoButton(

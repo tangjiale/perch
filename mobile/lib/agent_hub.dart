@@ -108,9 +108,10 @@ class _AgentHubPageState extends State<AgentHubPage>
       barrierColor: const Color(0x5208111b),
       transitionDuration: PerchMotion.duration(context, 260),
       transitionBuilder: (_, animation, _, child) => SlideTransition(
-        position: Tween(begin: const Offset(-1, 0), end: Offset.zero).animate(
-          CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
-        ),
+        position: Tween(
+          begin: const Offset(-1, 0),
+          end: Offset.zero,
+        ).animate(animation.drive(CurveTween(curve: PerchMotion.settle))),
         child: child,
       ),
       pageBuilder: (context, _, _) => _panel(context, _Drawer(feed)),
@@ -154,10 +155,12 @@ class _AgentHubPageState extends State<AgentHubPage>
   }
 
   Widget _action(IconData icon, String label, VoidCallback? action) =>
-      CupertinoButton(
-        padding: EdgeInsets.zero,
-        onPressed: action,
-        child: Icon(icon, semanticLabel: label, size: 23),
+      PressFeedback(
+        child: CupertinoButton(
+          padding: EdgeInsets.zero,
+          onPressed: action,
+          child: Icon(icon, semanticLabel: label, size: 22),
+        ),
       );
 
   Widget _header() {
@@ -170,7 +173,7 @@ class _AgentHubPageState extends State<AgentHubPage>
     final model = feed.detail?['model'] ?? feed.detail?['connection'];
     final subtitle = [if (project != null) project['name'], ?model].join(' · ');
     return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 6, 8, 10),
+      padding: const EdgeInsets.fromLTRB(6, 6, 8, 8),
       child: Row(
         children: [
           _action(
@@ -194,7 +197,8 @@ class _AgentHubPageState extends State<AgentHubPage>
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 19,
+                      fontSize: 18,
+                      height: 1.3,
                       fontWeight: FontWeight.w700,
                       color: PerchInk.ink.resolveFrom(context),
                     ),
@@ -205,7 +209,8 @@ class _AgentHubPageState extends State<AgentHubPage>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 13,
+                        height: 1.4,
                         color: PerchInk.muted.resolveFrom(context),
                       ),
                     ),
@@ -230,7 +235,11 @@ class _AgentHubPageState extends State<AgentHubPage>
 
   Widget _empty() {
     if (!feed.loaded && feed.error.isEmpty) {
-      return const Center(child: CupertinoActivityIndicator());
+      return Center(
+        child: CupertinoActivityIndicator(
+          animating: !MediaQuery.disableAnimationsOf(context),
+        ),
+      );
     }
     final unavailable = feed.error.isNotEmpty;
     final noProjects = feed.projects.isEmpty;
@@ -281,13 +290,16 @@ class _AgentHubPageState extends State<AgentHubPage>
             ),
             if (unavailable || canCreate || noProjects) ...[
               const SizedBox(height: 20),
-              CupertinoButton.filled(
-                onPressed: feed.writing
-                    ? null
-                    : unavailable || noProjects
-                    ? () => feed.refresh(index: true)
-                    : _create,
-                child: Text(unavailable || noProjects ? '重新检查' : '新建会话'),
+              PressFeedback(
+                child: CupertinoButton.filled(
+                  borderRadius: BorderRadius.circular(16),
+                  onPressed: feed.writing
+                      ? null
+                      : unavailable || noProjects
+                      ? () => feed.refresh(index: true)
+                      : _create,
+                  child: Text(unavailable || noProjects ? '重新检查' : '新建会话'),
+                ),
               ),
             ],
           ],
@@ -299,7 +311,7 @@ class _AgentHubPageState extends State<AgentHubPage>
   Widget _thread() {
     if (feed.detail == null ||
         (feed.messages.isEmpty && !feed.active && !feed.writing)) {
-      return _empty();
+      return Reveal(offset: 6, child: _empty());
     }
     final status = feed.detail?['runStatus'];
     final waiting = status == 'awaiting_permission';
@@ -333,43 +345,50 @@ class _AgentHubPageState extends State<AgentHubPage>
                   : status == 'uncertain'
                   ? '结果未确认，请在电脑端核对'
                   : '请在电脑端确认计划';
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              final busy = (feed.active && !waiting) || feed.writing;
+              final tone =
+                  (status == 'failed' || status == 'uncertain'
+                          ? PerchInk.orange
+                          : PerchInk.accent)
+                      .resolveFrom(context);
+              final notice = Row(
                 children: [
-                  if (feed.active) ...[
-                    _ReplyHeader(
-                      type: feed.detail?['runAgentType'],
-                      model: feed.detail?['runModel'],
+                  if (busy && !MediaQuery.disableAnimationsOf(context))
+                    CupertinoActivityIndicator(radius: 7, color: tone)
+                  else
+                    Icon(
+                      busy
+                          ? CupertinoIcons.ellipsis
+                          : CupertinoIcons.info_circle,
+                      size: 16,
+                      color: tone,
                     ),
-                    const SizedBox(height: 7),
-                  ],
-                  if (feed.live.isNotEmpty) _Answer(feed.live),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Row(
-                      children: [
-                        if (feed.active && !waiting)
-                          const CupertinoActivityIndicator(radius: 7)
-                        else
-                          Icon(
-                            CupertinoIcons.info_circle,
-                            size: 16,
-                            color: PerchInk.accent.resolveFrom(context),
-                          ),
-                        const SizedBox(width: 7),
-                        Expanded(
-                          child: Text(
-                            label,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: PerchInk.muted.resolveFrom(context),
-                            ),
-                          ),
-                        ),
-                      ],
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: tone,
+                      ),
                     ),
                   ),
                 ],
+              );
+              return Reveal(
+                offset: 5,
+                child: feed.active
+                    ? _ReplyPanel(
+                        type: feed.detail?['runAgentType'],
+                        model: feed.detail?['runModel'],
+                        content: feed.live,
+                        notice: notice,
+                      )
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: notice,
+                      ),
               );
             }
             final pos = feed.messages.length - 1 - i + (tail ? 1 : 0);
@@ -387,15 +406,21 @@ class _AgentHubPageState extends State<AgentHubPage>
           Positioned(
             right: 16,
             bottom: 12,
-            child: PerchPanel(
-              child: _action(
-                CupertinoIcons.arrow_down,
-                '回到最新消息',
-                () => scroll.animateTo(
-                  0,
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                ),
+            child: Reveal(
+              offset: 5,
+              child: PerchPanel(
+                child: _action(CupertinoIcons.arrow_down, '回到最新消息', () {
+                  final duration = PerchMotion.duration(context);
+                  if (duration == Duration.zero) {
+                    scroll.jumpTo(0);
+                  } else {
+                    scroll.animateTo(
+                      0,
+                      duration: duration,
+                      curve: PerchMotion.settle,
+                    );
+                  }
+                }),
               ),
             ),
           ),
@@ -415,6 +440,10 @@ class _AgentHubPageState extends State<AgentHubPage>
               controller: input,
               readOnly: feed.writing,
               placeholder: '发消息给 Agent',
+              placeholderStyle: TextStyle(
+                fontSize: 16,
+                color: PerchInk.muted.resolveFrom(context),
+              ),
               decoration: null,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
               style: TextStyle(
@@ -433,17 +462,27 @@ class _AgentHubPageState extends State<AgentHubPage>
           ),
           ValueListenableBuilder(
             valueListenable: input,
-            builder: (_, value, _) => CupertinoButton(
-              padding: EdgeInsets.zero,
-              onPressed: !feed.canSend || value.text.trim().isEmpty
-                  ? null
-                  : () => feed.send(value.text),
-              child: const Icon(
-                CupertinoIcons.arrow_up_circle_fill,
-                size: 36,
-                semanticLabel: '发送消息',
-              ),
-            ),
+            builder: (_, value, _) {
+              final ready = feed.canSend && value.text.trim().isNotEmpty;
+              return PressFeedback(
+                child: CupertinoButton(
+                  padding: EdgeInsets.zero,
+                  onPressed: ready ? () => feed.send(value.text) : null,
+                  child: AnimatedScale(
+                    duration: PerchMotion.duration(context),
+                    curve: PerchMotion.spring,
+                    scale: ready ? 1 : .9,
+                    child: Icon(
+                      CupertinoIcons.arrow_up_circle_fill,
+                      color: (ready ? PerchInk.accent : PerchInk.muted)
+                          .resolveFrom(context),
+                      size: 36,
+                      semanticLabel: '发送消息',
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),
@@ -472,62 +511,92 @@ class _AgentHubPageState extends State<AgentHubPage>
   );
 }
 
-class _ReplyHeader extends StatelessWidget {
-  const _ReplyHeader({
+class _ReplyPanel extends StatelessWidget {
+  const _ReplyPanel({
     required this.type,
     required this.model,
+    required this.content,
     this.time,
-    this.content,
+    this.notice,
   });
-  final String? type, model, time, content;
+  final String? type, model, time;
+  final String content;
+  final Widget? notice;
 
   @override
   Widget build(BuildContext context) {
     final muted = PerchInk.muted.resolveFrom(context);
     final label = model?.trim() ?? '';
-    return Row(
-      children: [
-        AgentIcon(type),
-        const SizedBox(width: 9),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return PerchPanel(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
             children: [
-              Text(
-                agentName(type),
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: PerchInk.ink.resolveFrom(context),
+              AgentIcon(type),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      agentName(type),
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: PerchInk.ink.resolveFrom(context),
+                      ),
+                    ),
+                    Text(
+                      label.isNotEmpty
+                          ? label
+                          : time == null
+                          ? '正在确认模型'
+                          : '模型未记录',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: muted,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              Text(
-                label.isNotEmpty
-                    ? label
-                    : time == null
-                    ? '正在确认模型'
-                    : '模型未记录',
-                style: TextStyle(fontSize: 12, color: muted, height: 1.35),
-              ),
+              if (time != null) ...[
+                const SizedBox(width: 8),
+                Text(
+                  time!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: muted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                PressFeedback(
+                  child: CupertinoButton(
+                    padding: EdgeInsets.zero,
+                    sizeStyle: CupertinoButtonSize.small,
+                    onPressed: () =>
+                        Clipboard.setData(ClipboardData(text: content)),
+                    child: Icon(
+                      CupertinoIcons.doc_on_doc,
+                      color: muted,
+                      size: 16,
+                      semanticLabel: '复制回复',
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
-        ),
-        if (time != null) ...[
-          const SizedBox(width: 8),
-          Text(time!, style: TextStyle(fontSize: 12, color: muted)),
+          if (content.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            _Answer(content),
+          ],
+          if (notice != null) ...[const SizedBox(height: 12), notice!],
         ],
-        if (content != null)
-          CupertinoButton(
-            padding: EdgeInsets.zero,
-            sizeStyle: CupertinoButtonSize.small,
-            onPressed: () => Clipboard.setData(ClipboardData(text: content!)),
-            child: const Icon(
-              CupertinoIcons.doc_on_doc,
-              size: 16,
-              semanticLabel: '复制回复',
-            ),
-          ),
-      ],
+      ),
     );
   }
 }
@@ -541,56 +610,51 @@ class _Message extends StatelessWidget {
     final time = _time(data['createdAt']);
     final content = data['content'] as String;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 21),
-      child: Column(
-        crossAxisAlignment: user
-            ? CrossAxisAlignment.end
-            : CrossAxisAlignment.start,
-        children: [
-          if (user)
-            Text(
-              '我  $time',
-              style: TextStyle(
-                fontSize: 13,
-                color: PerchInk.muted.resolveFrom(context),
-              ),
+      padding: const EdgeInsets.only(bottom: 16),
+      child: user
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  '我  $time',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: PerchInk.muted.resolveFrom(context),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  constraints: BoxConstraints(
+                    maxWidth: MediaQuery.sizeOf(context).width * .80,
+                  ),
+                  decoration: BoxDecoration(
+                    color: PerchInk.accent
+                        .resolveFrom(context)
+                        .withValues(alpha: PerchInk.dark(context) ? .18 : .11),
+                    borderRadius: BorderRadius.circular(17),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 15,
+                    vertical: 11,
+                  ),
+                  child: Text(
+                    content,
+                    style: TextStyle(
+                      color: PerchInk.ink.resolveFrom(context),
+                      fontSize: 16,
+                      height: 1.48,
+                    ),
+                  ),
+                ),
+              ],
             )
-          else
-            _ReplyHeader(
+          : _ReplyPanel(
               type: data['agentType'],
               model: data['model'],
               time: time,
               content: content,
             ),
-          const SizedBox(height: 7),
-          if (user)
-            Container(
-              constraints: BoxConstraints(
-                maxWidth: MediaQuery.sizeOf(context).width * .80,
-              ),
-              decoration: BoxDecoration(
-                color: PerchInk.accent.resolveFrom(context),
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(18),
-                  topRight: Radius.circular(6),
-                  bottomLeft: Radius.circular(18),
-                  bottomRight: Radius.circular(18),
-                ),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
-              child: Text(
-                content,
-                style: TextStyle(
-                  color: PerchInk.surface.resolveFrom(context),
-                  fontSize: 16,
-                  height: 1.4,
-                ),
-              ),
-            )
-          else
-            _Answer(content),
-        ],
-      ),
     );
   }
 }
@@ -606,17 +670,17 @@ class _Answer extends StatelessWidget {
       data: text,
       styleSheetTheme: MarkdownStyleSheetBaseTheme.cupertino,
       styleSheet: MarkdownStyleSheet(
-        p: TextStyle(color: ink, fontSize: 16, height: 1.52),
+        p: TextStyle(color: ink, fontSize: 16, height: 1.56),
         strong: TextStyle(color: ink, fontWeight: FontWeight.w700),
         a: TextStyle(color: accent, decoration: TextDecoration.underline),
         code: TextStyle(
           color: ink,
           fontFamily: 'monospace',
           fontSize: 14,
-          backgroundColor: PerchInk.surface.resolveFrom(context),
+          backgroundColor: PerchInk.canvas.resolveFrom(context),
         ),
         codeblockDecoration: BoxDecoration(
-          color: PerchInk.surface.resolveFrom(context),
+          color: PerchInk.canvas.resolveFrom(context),
           borderRadius: BorderRadius.circular(12),
         ),
       ),
@@ -648,209 +712,255 @@ class _Drawer extends StatefulWidget {
 class _DrawerState extends State<_Drawer> {
   String query = '';
   final folded = <String>{};
+  Widget _project(RowData project, int count) {
+    final id = project['id'] as String;
+    final collapsed = folded.contains(id) && query.isEmpty;
+    final muted = PerchInk.muted.resolveFrom(context);
+    return Semantics(
+      key: ValueKey(('project', id)),
+      expanded: !collapsed,
+      child: PressFeedback(
+        child: CupertinoButton(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          onPressed: () => setState(() {
+            if (!folded.remove(id)) folded.add(id);
+          }),
+          child: Row(
+            children: [
+              Icon(CupertinoIcons.folder, size: 18, color: muted),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  project['name'],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: PerchInk.ink.resolveFrom(context),
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '$count',
+                style: TextStyle(
+                  color: muted,
+                  fontSize: 13,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(width: 8),
+              AnimatedRotation(
+                turns: collapsed ? 0 : .25,
+                duration: PerchMotion.duration(context),
+                curve: PerchMotion.spring,
+                child: Icon(
+                  CupertinoIcons.chevron_right,
+                  size: 13,
+                  color: muted,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _conversation(RowData item) {
+    final selected = item['id'] == widget.feed.selected;
+    final accent = PerchInk.accent.resolveFrom(context);
+    final muted = PerchInk.muted.resolveFrom(context);
+    final active = ['planning', 'implementing'].contains(item['status']);
+    return Semantics(
+      key: ValueKey(('conversation', item['id'])),
+      selected: selected,
+      child: PressFeedback(
+        child: CupertinoButton(
+          color: selected ? accent.withValues(alpha: .12) : null,
+          borderRadius: BorderRadius.circular(13),
+          padding: const EdgeInsets.fromLTRB(15, 10, 10, 10),
+          onPressed: () => Navigator.pop(context, item['id']),
+          child: Row(
+            children: [
+              Icon(
+                item['pinned'] == true
+                    ? CupertinoIcons.pin_fill
+                    : CupertinoIcons.chat_bubble,
+                size: 15,
+                color: selected ? accent : muted,
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  item['title'],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    color: selected
+                        ? accent
+                        : PerchInk.ink.resolveFrom(context),
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (active)
+                MediaQuery.disableAnimationsOf(context)
+                    ? Icon(
+                        CupertinoIcons.ellipsis,
+                        size: 16,
+                        color: accent,
+                        semanticLabel: '进行中',
+                      )
+                    : CupertinoActivityIndicator(radius: 7, color: accent)
+              else
+                Text(
+                  _time(item['updatedAt']),
+                  style: TextStyle(
+                    color: muted,
+                    fontSize: 12,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sessions() {
+    final groups = <String, List<RowData>>{};
+    for (final c in widget.feed.conversations) {
+      (groups[c['projectId']] ??= []).add(c);
+    }
+    final body = <Widget>[];
+    for (final p in widget.feed.projects) {
+      final id = p['id'] as String;
+      final visible = (groups[id] ?? [])
+          .where(
+            (c) => "${p['name']} ${c['title']}".toLowerCase().contains(query),
+          )
+          .toList();
+      if (visible.isEmpty) continue;
+      if (body.isNotEmpty) body.add(const SizedBox(height: 8));
+      body.add(_project(p, visible.length));
+      if (folded.contains(id) && query.isEmpty) continue;
+      body.addAll(visible.map(_conversation));
+    }
+    if (body.isEmpty) {
+      return Center(
+        child: Text(
+          query.isEmpty ? '暂无会话' : '没有匹配的会话',
+          style: TextStyle(
+            color: PerchInk.muted.resolveFrom(context),
+            fontSize: 15,
+          ),
+        ),
+      );
+    }
+    return ListView(
+      padding: EdgeInsets.zero,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      children: body,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final muted = PerchInk.muted.resolveFrom(context);
     final ink = PerchInk.ink.resolveFrom(context);
-    final accent = PerchInk.accent.resolveFrom(context);
     final feed = widget.feed;
     return Align(
       alignment: Alignment.centerLeft,
-      child: FractionallySizedBox(
-        widthFactor: .87,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 390),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: PerchInk.canvas.resolveFrom(context),
-              borderRadius: const BorderRadius.horizontal(
-                right: Radius.circular(24),
-              ),
-            ),
-            child: SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Column(
+      child: Container(
+        width: MediaQuery.sizeOf(context).width * .87,
+        constraints: const BoxConstraints(maxWidth: 390),
+        decoration: BoxDecoration(
+          color: PerchInk.canvas.resolveFrom(context),
+          borderRadius: const BorderRadius.horizontal(
+            right: Radius.circular(24),
+          ),
+        ),
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Column(
+              children: [
+                Row(
                   children: [
-                    Row(
+                    Expanded(
+                      child: Text(
+                        '会话',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w700,
+                          color: ink,
+                        ),
+                      ),
+                    ),
+                    PressFeedback(
+                      child: CupertinoButton(
+                        onPressed: () => Navigator.pop(context),
+                        padding: EdgeInsets.zero,
+                        child: Icon(
+                          CupertinoIcons.xmark_circle_fill,
+                          color: muted,
+                          semanticLabel: '关闭会话列表',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                CupertinoSearchTextField(
+                  placeholder: '搜索会话或项目',
+                  style: TextStyle(color: ink, fontSize: 15),
+                  placeholderStyle: TextStyle(color: muted, fontSize: 15),
+                  itemColor: muted,
+                  backgroundColor: PerchInk.surface.resolveFrom(context),
+                  borderRadius: BorderRadius.circular(14),
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 11,
+                    horizontal: 6,
+                  ),
+                  onChanged: (v) =>
+                      setState(() => query = v.trim().toLowerCase()),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: ListenableBuilder(
+                    listenable: feed,
+                    builder: (_, _) => Column(
                       children: [
                         Expanded(
-                          child: Text(
-                            '会话',
-                            style: TextStyle(
-                              fontSize: 26,
-                              fontWeight: FontWeight.bold,
-                              color: ink,
+                          child: PerchPanel(
+                            padding: const EdgeInsets.all(6),
+                            child: _sessions(),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: PressFeedback(
+                            child: CupertinoButton.filled(
+                              borderRadius: BorderRadius.circular(16),
+                              onPressed: feed.projects.isEmpty
+                                  ? null
+                                  : () => Navigator.pop(context, ''),
+                              child: const Text('新建会话'),
                             ),
                           ),
                         ),
-                        CupertinoButton(
-                          onPressed: () => Navigator.pop(context),
-                          padding: EdgeInsets.zero,
-                          child: const Icon(
-                            CupertinoIcons.xmark_circle_fill,
-                            semanticLabel: '关闭会话列表',
-                          ),
-                        ),
+                        const SizedBox(height: 10),
                       ],
                     ),
-                    CupertinoSearchTextField(
-                      placeholder: '搜索会话或项目',
-                      onChanged: (v) =>
-                          setState(() => query = v.trim().toLowerCase()),
-                    ),
-                    const SizedBox(height: 10),
-                    Expanded(
-                      child: ListenableBuilder(
-                        listenable: feed,
-                        builder: (_, _) {
-                          final groups = <String, List<RowData>>{};
-                          for (final c in feed.conversations) {
-                            (groups[c['projectId']] ??= []).add(c);
-                          }
-                          final body = <Widget>[];
-                          for (final p in feed.projects) {
-                            final id = p['id'] as String;
-                            final visible = (groups[id] ?? [])
-                                .where(
-                                  (c) => "${p['name']} ${c['title']}"
-                                      .toLowerCase()
-                                      .contains(query),
-                                )
-                                .toList();
-                            if (visible.isEmpty) continue;
-                            final collapsed =
-                                folded.contains(id) && query.isEmpty;
-                            body.add(
-                              CupertinoButton(
-                                padding: EdgeInsets.zero,
-                                onPressed: () => setState(() {
-                                  if (!folded.remove(id)) folded.add(id);
-                                }),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      collapsed
-                                          ? CupertinoIcons.chevron_right
-                                          : CupertinoIcons.chevron_down,
-                                      size: 13,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    const Icon(CupertinoIcons.folder, size: 18),
-                                    const SizedBox(width: 6),
-                                    Expanded(
-                                      child: Text(
-                                        p['name'],
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: ink,
-                                          fontSize: 15,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                    Text(
-                                      '${visible.length}',
-                                      style: TextStyle(
-                                        color: muted,
-                                        fontSize: 13,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                            if (collapsed) continue;
-                            for (final c in visible) {
-                              final selected = c['id'] == feed.selected;
-                              body.add(
-                                CupertinoButton(
-                                  color: selected
-                                      ? accent.withValues(alpha: .12)
-                                      : null,
-                                  borderRadius: BorderRadius.circular(12),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 10,
-                                  ),
-                                  onPressed: () =>
-                                      Navigator.pop(context, c['id']),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        c['pinned'] == true
-                                            ? CupertinoIcons.pin_fill
-                                            : CupertinoIcons.chat_bubble,
-                                        size: 16,
-                                        color: selected ? accent : muted,
-                                      ),
-                                      const SizedBox(width: 9),
-                                      Expanded(
-                                        child: Text(
-                                          c['title'],
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 15,
-                                            color: selected ? accent : ink,
-                                            fontWeight: selected
-                                                ? FontWeight.w600
-                                                : FontWeight.normal,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      if ([
-                                        'planning',
-                                        'implementing',
-                                      ].contains(c['status']))
-                                        const CupertinoActivityIndicator(
-                                          radius: 7,
-                                        )
-                                      else
-                                        Text(
-                                          _time(c['updatedAt']),
-                                          style: TextStyle(
-                                            color: muted,
-                                            fontSize: 12,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            }
-                          }
-                          if (body.isEmpty) {
-                            return Center(
-                              child: Text(
-                                query.isEmpty ? '暂无会话' : '没有匹配的会话',
-                                style: TextStyle(color: muted),
-                              ),
-                            );
-                          }
-                          return ListView(
-                            keyboardDismissBehavior:
-                                ScrollViewKeyboardDismissBehavior.onDrag,
-                            children: body,
-                          );
-                        },
-                      ),
-                    ),
-                    SizedBox(
-                      width: double.infinity,
-                      child: CupertinoButton.filled(
-                        onPressed: feed.projects.isEmpty
-                            ? null
-                            : () => Navigator.pop(context, ''),
-                        child: const Text('新建会话'),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
           ),
         ),

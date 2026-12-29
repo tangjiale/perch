@@ -498,6 +498,8 @@ pub fn run() {
             agent_hub::agent_hub_conversation_create,
             agent_hub::agent_hub_conversation_collab_save,
             agent_hub::agent_hub_conversation_get,
+            agent_hub::agent_hub_git_file_diff,
+            agent_hub::agent_hub_conversation_token_stats,
             agent_hub::agent_hub_conversation_pin_constraint,
             agent_hub::agent_hub_conversation_unpin_constraint,
             agent_hub::agent_hub_conversation_archive,
@@ -518,6 +520,8 @@ pub fn run() {
             agent_hub::agent_hub_cancel,
             agent_hub::agent_hub_permission_respond,
             agent_hub::agent_hub_save_attachment,
+            agent_hub::agent_hub_read_local_image,
+            agent_hub::agent_hub_compact,
             agent_hub::agent_hub_send,
             agent_hub::agent_hub_create_from_work_item
             ];

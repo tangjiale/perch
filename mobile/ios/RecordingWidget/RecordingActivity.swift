@@ -7,6 +7,7 @@ struct RecordingAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var start: Date
         var pausedAt: Date?
+        var markCount: Int = 0
     }
     let session: String
 }
@@ -26,7 +27,7 @@ struct RecordingCommand: LiveActivityIntent {
         self.command = command
     }
     @MainActor func perform() async throws -> some IntentResult {
-        guard ["pause", "resume", "stop"].contains(command) else { return .result() }
+        guard ["pause", "resume", "mark", "stop"].contains(command) else { return .result() }
         await Self.send?(session, command)
         return .result()
     }

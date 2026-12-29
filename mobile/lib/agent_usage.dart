@@ -62,6 +62,8 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
       }
       (groups[row.text('connectionId')] ??= []).add(row);
     }
+    // 兼容旧桌面返回的全部快照。按连接判断，保留入选连接的其他时间窗口。
+    groups.removeWhere((_, rows) => !rows.any((row) => row.usageValue != null));
     for (final rows in groups.values) {
       rows.sort((a, b) => a.rank.compareTo(b.rank));
     }
@@ -72,14 +74,21 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
   Widget build(BuildContext context) {
     final groups = _groups;
     return CupertinoPageScaffold(
+      backgroundColor: PerchInk.canvas.resolveFrom(context),
       navigationBar: CupertinoNavigationBar(
+        backgroundColor: PerchInk.canvas.resolveFrom(context),
+        border: null,
         middle: const Text('智能体用量'),
         trailing: _busy
-            ? const CupertinoActivityIndicator()
-            : CupertinoButton(
-                padding: EdgeInsets.zero,
-                onPressed: _load,
-                child: const Text('刷新'),
+            ? CupertinoActivityIndicator(
+                animating: !MediaQuery.disableAnimationsOf(context),
+              )
+            : PressFeedback(
+                child: CupertinoButton(
+                  padding: EdgeInsets.zero,
+                  onPressed: _load,
+                  child: const Text('刷新'),
+                ),
               ),
       ),
       child: SafeArea(
@@ -92,7 +101,7 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
                         ? '正在读取电脑端用量…'
                         : groups == null
                         ? '无法读取用量，请检查电脑连接后刷新。'
-                        : '电脑端暂无用量快照',
+                        : '暂无已连接且可读取用量的智能体',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       color: PerchInk.muted.resolveFrom(context),
@@ -104,7 +113,10 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
                 padding: const EdgeInsets.all(16),
                 itemCount: groups.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 14),
-                itemBuilder: (_, index) => _UsagePanel(groups[index]),
+                itemBuilder: (_, index) => _UsagePanel(
+                  groups[index],
+                  key: ValueKey(groups[index].first.text('connectionId')),
+                ),
               ),
       ),
     );
@@ -112,6 +124,15 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
 }
 
 extension _Usage on RowData {
+  num? get usageValue {
+    final raw = this['value'];
+    if (raw is! num || !raw.isFinite) return null;
+    return switch (this['status']) {
+      'unavailable' || 'auth_required' || 'error' => null,
+      _ => raw,
+    };
+  }
+
   String text(String key) =>
       this[key] is String ? (this[key] as String).trim() : '';
 
@@ -157,7 +178,7 @@ extension _Usage on RowData {
 String _date(DateTime time) => time.toLocal().toString().substring(0, 16);
 
 class _UsagePanel extends StatelessWidget {
-  const _UsagePanel(this.rows);
+  const _UsagePanel(this.rows, {super.key});
   final List<RowData> rows;
 
   @override
@@ -182,7 +203,7 @@ class _UsagePanel extends StatelessWidget {
                   style: TextStyle(
                     color: PerchInk.ink.resolveFrom(context),
                     fontSize: 18,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
@@ -190,11 +211,17 @@ class _UsagePanel extends StatelessWidget {
           ),
           for (final row in rows) _Metric(row),
           if (latest > 0) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
+            ColoredBox(
+              color: PerchInk.rule.resolveFrom(context),
+              child: const SizedBox(width: double.infinity, height: .5),
+            ),
+            const SizedBox(height: 10),
             Text(
               '电脑端最近更新 ${_date(DateTime.fromMillisecondsSinceEpoch(latest))}',
               style: TextStyle(
-                fontSize: 13,
+                fontSize: 12,
+                fontFeatures: const [FontFeature.tabularFigures()],
                 color: PerchInk.muted.resolveFrom(context),
               ),
             ),
@@ -212,11 +239,7 @@ class _Metric extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final kind = row['metricKind'], status = row['status'];
-    final raw = row['value'];
-    final value =
-        raw is num && raw.isFinite && (status == 'fresh' || status == 'stale')
-        ? raw
-        : null;
+    final value = row.usageValue;
     final unit = row.text('unit');
     final quota =
         kind == 'quota_used_percent' ||
@@ -242,7 +265,7 @@ class _Metric extends StatelessWidget {
                   ? PerchInk.coral
                   : used >= 70
                   ? PerchInk.orange
-                  : PerchInk.teal)
+                  : PerchInk.accent)
               .resolveFrom(context);
       amount = '${remaining ? "剩余" : "已用"} $percent%';
     } else {
@@ -255,7 +278,19 @@ class _Metric extends StatelessWidget {
         _ => '$value$unit',
       };
     }
+    final reading = Text(
+      status == 'stale' && value != null ? '$amount（已过期）' : amount,
+      key: ValueKey(amount),
+      style: TextStyle(
+        fontSize: value == null ? 15 : 17,
+        fontWeight: value == null ? FontWeight.w500 : FontWeight.w600,
+        fontFeatures: const [FontFeature.tabularFigures()],
+        color: tone,
+      ),
+    );
     return Padding(
+      // 切换窗口、指标或单位时，不沿用上一项的进度。
+      key: ValueKey((kind, row.text('windowKey'), unit, remaining)),
       padding: const EdgeInsets.only(top: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -264,46 +299,32 @@ class _Metric extends StatelessWidget {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: 8,
+            runSpacing: 4,
             children: [
               Text(
                 row.label,
                 style: TextStyle(
                   fontSize: 15,
+                  fontWeight: FontWeight.w500,
                   color: PerchInk.ink.resolveFrom(context),
                 ),
               ),
-              Text(
-                status == 'stale' && value != null ? '$amount（已过期）' : amount,
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: tone,
-                ),
-              ),
+              if (value == null) reading else NumberFeedback(child: reading),
             ],
           ),
           if (percent != null) ...[
-            const SizedBox(height: 7),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: ColoredBox(
-                color: PerchInk.rule.resolveFrom(context),
-                child: FractionallySizedBox(
-                  alignment: Alignment.centerLeft,
-                  widthFactor: percent / 100,
-                  child: ColoredBox(
-                    color: tone,
-                    child: const SizedBox(height: 6),
-                  ),
-                ),
-              ),
-            ),
+            const SizedBox(height: 8),
+            PerchProgress(percent / 100, tone),
           ],
           if (reset != null) ...[
             const SizedBox(height: 5),
             Text(
               '重置时间 ${_date(reset)}',
-              style: TextStyle(fontSize: 13, color: muted),
+              style: TextStyle(
+                fontSize: 12,
+                color: muted,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
             ),
           ],
         ],

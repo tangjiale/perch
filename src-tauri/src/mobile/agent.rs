@@ -38,30 +38,63 @@ fn index(db: &Store) -> Result<Value, String> {
 }
 
 fn usage(db: &Store) -> Result<Value, String> {
-    let snapshots = store::list_usage_snapshots(db)?;
-    let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
-    let mut query = conn
-        .prepare(
-            "SELECT display_name,agent_type FROM agent_hub_connections WHERE id=?1 AND enabled=1",
-        )
-        .map_err(|_| UNAVAILABLE)?;
-    let mut rows = vec![];
-    for s in snapshots {
-        let Some((name, kind)) = query
-            .query_row([&s.connection_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()
-            .map_err(|_| UNAVAILABLE)?
-        else {
-            continue;
+    use agent_hub::path_probe::{binary_name_for_agent, resolve_binary};
+
+    // 与 UsageBar 一致，按连接判断是否有有效值，保留入选连接的所有窗口。
+    let candidates =
+        {
+            let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
+            let mut query = conn
+                .prepare(
+                    "SELECT c.id,c.display_name,c.agent_type,c.kind,c.binary_path,
+                    s.metric_kind,s.window_key,s.window_label,s.value,s.unit,s.direction,
+                    s.reset_at,s.source_kind,s.confidence,s.status,s.observed_at
+             FROM agent_hub_connections c
+             JOIN agent_hub_usage_snapshots s ON s.connection_id=c.id
+             WHERE c.enabled=1 AND c.visible_in_bar=1
+               AND EXISTS (
+                 SELECT 1 FROM agent_hub_usage_snapshots v
+                 WHERE v.connection_id=c.id AND abs(v.value)<=?1
+                   AND v.status NOT IN ('unavailable','auth_required','error')
+               )
+             ORDER BY c.sort_order,c.id,s.window_key",
+                )
+                .map_err(|_| UNAVAILABLE)?;
+            let result = query.query_map([f64::MAX], |r| {
+            let id: String = r.get(0)?;
+            let agent: String = r.get(2)?;
+            let kind: String = r.get(3)?;
+            let path: Option<String> = r.get(4)?;
+            let row = json!({
+                "connectionId":id,"displayName":r.get::<_,String>(1)?,"agentType":agent,
+                "metricKind":r.get::<_,String>(5)?,"windowKey":r.get::<_,String>(6)?,
+                "windowLabel":r.get::<_,String>(7)?,"value":r.get::<_,Option<f64>>(8)?,
+                "unit":r.get::<_,String>(9)?,"direction":r.get::<_,String>(10)?,
+                "resetAt":r.get::<_,Option<String>>(11)?,"sourceKind":r.get::<_,String>(12)?,
+                "confidence":r.get::<_,String>(13)?,"status":r.get::<_,String>(14)?,
+                "observedAt":r.get::<_,i64>(15)?
+            });
+            Ok((id, agent, kind, path, row))
+        }).map_err(|_| UNAVAILABLE)?;
+            result
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| UNAVAILABLE)?
         };
-        rows.push(json!({
-            "connectionId":s.connection_id,"displayName":name,"agentType":kind,
-            "metricKind":s.metric_kind,"windowKey":s.window_key,"windowLabel":s.window_label,
-            "value":s.value,"unit":s.unit,"direction":s.direction,"resetAt":s.reset_at,
-            "sourceKind":s.source_kind,"confidence":s.confidence,"status":s.status,"observedAt":s.observed_at
-        }));
+    // 释放数据库锁后，每个执行器只探测一次路径。
+    let mut rows = Vec::new();
+    let mut previous = None;
+    let mut ready = false;
+    for (id, agent, kind, path, row) in candidates {
+        if previous.as_ref() != Some(&id) {
+            previous = Some(id);
+            ready = kind != "executor"
+                || binary_name_for_agent(&agent)
+                    .and_then(|name| resolve_binary(name, path.as_deref()))
+                    .is_some();
+        }
+        if ready {
+            rows.push(row);
+        }
     }
     Ok(Value::Array(rows))
 }
@@ -305,4 +338,62 @@ pub(super) fn dispatch<R: tauri::Runtime>(
         Ok(())
     })?;
     Ok(json!({"runId":run}))
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_usage_matches_status_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open_at(dir.path().join("usage")).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        for (id, status, value) in [
+            ("hidden", "fresh", Some(1.0)),
+            ("disabled", "fresh", Some(1.0)),
+            ("missing", "fresh", Some(1.0)),
+            ("empty", "fresh", None),
+            ("auth", "auth_required", Some(1.0)),
+            ("failed", "error", Some(1.0)),
+            ("invalid", "unavailable", Some(1.0)),
+            ("infinite", "fresh", Some(f64::INFINITY)),
+            ("quota", "fresh", Some(0.0)),
+            ("cli", "stale", Some(2.0)),
+            ("cli", "error", None),
+        ] {
+            let path = if matches!(id, "missing" | "quota") {
+                dir.path().join("missing")
+            } else {
+                exe.clone()
+            };
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_hub_connections
+                 (id,kind,agent_type,display_name,binary_path,enabled,visible_in_bar,sort_order,updated_at)
+                 VALUES(?1,?2,'claude',?1,?3,?4,?5,?6,0)",
+                params![id, if id == "quota" { "usage_only" } else { "executor" },
+                        path.to_str().unwrap(), id != "disabled", id != "hidden", id != "quota"],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO agent_hub_usage_snapshots
+                 (id,connection_id,metric_kind,window_key,window_label,value,status,observed_at)
+                 VALUES(?1||?2,?1,'quota_used_percent',?2,'5h',?3,?2,0)",
+                params![id, status, value],
+            )
+            .unwrap();
+        }
+    }
+    let result = usage(&db).unwrap();
+    let ids: Vec<_> = result
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["connectionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["quota", "cli", "cli"]);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE agent_hub_connections SET visible_in_bar=0", [])
+        .unwrap();
+    assert_eq!(usage(&db).unwrap(), json!([]));
 }

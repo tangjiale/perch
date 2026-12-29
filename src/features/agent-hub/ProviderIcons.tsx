@@ -5,6 +5,9 @@ import grokIcon from "./icons/grok.svg";
 import opencodeIcon from "./icons/opencode.svg";
 import deepseekIcon from "./icons/deepseek.svg";
 import glmIcon from "./icons/glm.svg";
+import kimiIcon from "./icons/kimi.svg";
+import minimaxIcon from "./icons/minimax.svg";
+import piIcon from "./icons/pi.svg";
 
 interface IconProps {
   agentType: string;
@@ -21,6 +24,9 @@ const PROVIDER_ICON_MAP: Record<string, string> = {
   opencode_go: opencodeIcon,
   dsh: deepseekIcon,
   deepseek_api: deepseekIcon,
+  kimi: kimiIcon,
+  pi: piIcon,
+  minimax: minimaxIcon,
   glm_coding_plan: glmIcon,
   zcode: glmIcon,
 };
@@ -70,7 +76,10 @@ export const AGENT_DISPLAY_NAMES: Record<string, string> = {
   grok: "Grok",
   opencode: "OpenCode",
   dsh: "DSH Harness",
+  kimi: "Kimi Code",
+  pi: "Pi",
   opencode_go: "OpenCode Go",
   glm_coding_plan: "GLM Coding Plan",
+  minimax: "MiniMax",
   deepseek_api: "DeepSeek API",
 };

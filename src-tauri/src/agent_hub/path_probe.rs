@@ -90,6 +90,9 @@ pub fn discover_search_paths() -> Vec<PathBuf> {
             push_unique(&mut out, &mut seen, home.join(".local/bin"));
             push_unique(&mut out, &mut seen, home.join(".opencode/bin"));
             push_unique(&mut out, &mut seen, home.join(".grok/bin"));
+            push_unique(&mut out, &mut seen, home.join(".kimi/bin"));
+            push_unique(&mut out, &mut seen, home.join(".kimi-code/bin"));
+            push_unique(&mut out, &mut seen, home.join(".npm-global/bin"));
             push_unique(&mut out, &mut seen, home.join(".volta/bin"));
             push_unique(&mut out, &mut seen, home.join(".fnm/aliases/default/bin"));
             push_unique(&mut out, &mut seen, home.join(".cargo/bin"));
@@ -113,6 +116,7 @@ pub fn discover_search_paths() -> Vec<PathBuf> {
         if let Some(home) = dirs::home_dir() {
             push_unique(&mut out, &mut seen, home.join(".local").join("bin"));
             push_unique(&mut out, &mut seen, home.join(".opencode").join("bin"));
+            push_unique(&mut out, &mut seen, home.join(".kimi").join("bin"));
             push_unique(&mut out, &mut seen, home.join(".cargo").join("bin"));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -214,6 +218,9 @@ pub fn binary_name_for_agent(agent_type: &str) -> Option<&'static str> {
         "dsh" => Some("dsh"),
         "antigravity" => Some("agy"),
         "grok" => Some("grok"),
+        "kimi" => Some("kimi"),
+        "pi" => Some("pi"),
+        "minimax" => Some("mmx"),
         "zcode" => Some("zcode"),
         _ => None,
     }

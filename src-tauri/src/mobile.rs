@@ -51,6 +51,9 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
+    // 仅用于用户批准后的去重，不作为身份认证或 Agent 授权依据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation: Option<String>,
     #[serde(default)]
     agent: bool,
     id: String,
@@ -124,6 +127,7 @@ struct PairCode {
 
 struct Pending {
     id: String,
+    installation: Option<String>,
     name: String,
     deadline: Instant,
     reply: oneshot::Sender<Value>,
@@ -247,9 +251,50 @@ impl Service {
         self.pending = None;
         Ok(())
     }
-    fn request(&mut self, code: &str, name: &str) -> Result<oneshot::Receiver<Value>, String> {
+    fn installation(value: &str) -> Option<String> {
+        (value.len() == 64 && value.bytes().all(|v| v.is_ascii_hexdigit())).then(|| digest(value))
+    }
+    fn probe(&mut self, token: &str, installation: &str) -> Result<Value, String> {
+        let hash = digest(token);
+        let index = self
+            .identity
+            .devices
+            .iter()
+            .position(|d| d.hash == hash)
+            .ok_or(UNAVAILABLE)?;
+        // 旧版已授权设备在首次有效重连时补登记。探测不得合并、替换其他设备。
+        if let Some(key) = Self::installation(installation) {
+            if self.identity.devices[index].installation.is_none()
+                && !self
+                    .identity
+                    .devices
+                    .iter()
+                    .any(|d| d.installation.as_ref() == Some(&key))
+            {
+                let mut next = self.identity.clone();
+                next.devices[index].installation = Some(key);
+                self.persist(next)?;
+            }
+        }
+        Ok(
+            json!({"machineName":self.identity.effective_name(), "deviceId":self.identity.devices[index].id}),
+        )
+    }
+    fn request(
+        &mut self,
+        code: &str,
+        name: &str,
+        installation: &str,
+    ) -> Result<oneshot::Receiver<Value>, String> {
         self.expire();
         let name = name.trim();
+        let installation = Self::installation(installation);
+        let replaces = installation.is_some()
+            && self
+                .identity
+                .devices
+                .iter()
+                .any(|d| d.installation == installation);
         if name.is_empty()
             || name.chars().count() > 64
             || name.chars().any(char::is_control)
@@ -257,7 +302,7 @@ impl Service {
                 .code
                 .as_ref()
                 .is_none_or(|current| current.value != code)
-            || self.identity.devices.len() >= 32
+            || (self.identity.devices.len() >= 32 && !replaces)
         {
             return Err("二维码无效、过期或设备数已达上限".into());
         }
@@ -265,6 +310,7 @@ impl Service {
         let (reply, rx) = oneshot::channel();
         self.pending = Some(Pending {
             id: random()?,
+            installation,
             name: name.into(),
             deadline: Instant::now() + PAIR_WAIT,
             reply,
@@ -281,8 +327,13 @@ impl Service {
             return Ok(());
         }
         let token = random()?;
+        let previous = self.identity.clone();
         let mut next = self.identity.clone();
+        if p.installation.is_some() {
+            next.devices.retain(|d| d.installation != p.installation);
+        }
         next.devices.push(Device {
+            installation: p.installation,
             agent: false,
             id: p.id.clone(),
             name: p.name,
@@ -291,10 +342,10 @@ impl Service {
         });
         self.persist(next)?;
         if p.reply
-            .send(json!({"token":token,"owner":self.identity.owner,"machineName":self.identity.effective_name()}))
+            .send(json!({"token":token,"owner":self.identity.owner,"deviceId":p.id,"machineName":self.identity.effective_name()}))
             .is_err()
         {
-            self.revoke(&p.id)?;
+            self.persist(previous)?;
             return Err("手机已断开，请重新扫码".into());
         }
         Ok(())

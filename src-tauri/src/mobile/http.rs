@@ -201,8 +201,12 @@ async fn handle<R: tauri::Runtime>(
         .unwrap_or("")
         .to_owned();
     let pair = path == "/pair";
-    if !pair && with_service(&app, &stop, |s, _| Ok(s.identity.authorized(&token))) != Ok(true) {
-        return error(S::UNAUTHORIZED, "请重新配对");
+    if !pair {
+        match with_service(&app, &stop, |s, _| Ok(s.identity.authorized(&token))) {
+            Ok(true) => {}
+            Ok(false) => return error(S::UNAUTHORIZED, "请重新配对"),
+            Err(_) => return error(S::SERVICE_UNAVAILABLE, UNAVAILABLE),
+        }
     }
     let limit = match path.as_str() {
         "/pair" => 2048,
@@ -226,6 +230,7 @@ async fn handle<R: tauri::Runtime>(
             s.request(
                 crate::data::text(&body, "code"),
                 crate::data::text(&body, "name"),
+                crate::data::text(&body, "installation"),
             )
         }) else {
             return error(S::FORBIDDEN, "二维码无效或已失效，请重新扫码");
@@ -241,28 +246,28 @@ async fn handle<R: tauri::Runtime>(
     }
     // 读完请求体后再次核验授权，并在持有工作空间锁期间登记，阻止还原竞态。
     let probe = path == "/list" && body["probe"] == true;
-    let Ok((active, generation, workspace, machine_name)) =
-        with_service(&app, &stop, |s, store| {
-            if !s.identity.authorized(&token) {
-                return Err(UNAVAILABLE.into());
-            }
-            if ACTIVE.fetch_add(1, Ordering::SeqCst) >= 4 {
-                drop(Active);
-                return Err("busy".into());
-            }
-            Ok((
-                Active,
-                s.generation.clone(),
-                store.workspace_id.clone(),
-                probe.then(|| s.identity.effective_name()),
-            ))
-        })
-    else {
+    let Ok((active, generation, workspace, probe_reply)) = with_service(&app, &stop, |s, store| {
+        if !s.identity.authorized(&token) {
+            return Err(UNAVAILABLE.into());
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) >= 4 {
+            drop(Active);
+            return Err("busy".into());
+        }
+        Ok((
+            Active,
+            s.generation.clone(),
+            store.workspace_id.clone(),
+            probe
+                .then(|| s.probe(&token, crate::data::text(&body, "installation")))
+                .transpose()?,
+        ))
+    }) else {
         return error(S::SERVICE_UNAVAILABLE, "服务繁忙或授权失效");
     };
     // 重连探测只校验通道和授权，不加载完整任务列表。
-    if let Some(name) = machine_name {
-        return reply(S::OK, json!({"machineName":name}));
+    if let Some(value) = probe_reply {
+        return reply(S::OK, value);
     }
     if path.starts_with("/agent/") {
         let result = tokio::task::spawn_blocking(move || {
@@ -418,6 +423,48 @@ mod tests {
         let status = auto.status(&[]);
         assert_eq!(status["machineName"], "");
         assert_eq!(status["systemName"], auto.identity.effective_name());
+    }
+
+    #[test]
+    fn approved_installation_replaces_only_its_own_token() {
+        let (_dir, app) = fixture();
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let mut service = Service::load(&store).unwrap();
+        service.listener = Some(CancellationToken::new());
+        service.identity.enabled = true;
+        let pair = |s: &mut Service, install: &str, accept| {
+            s.issue(None, &[]).unwrap();
+            let code = s.code.as_ref().unwrap().value.clone();
+            let mut reply = s.request(&code, "iPhone", install).unwrap();
+            let id = s.pending.as_ref().unwrap().id.clone();
+            s.decide(&id, accept).unwrap();
+            reply.try_recv().ok()
+        };
+        let first = pair(&mut service, "", true).unwrap();
+        let second = pair(&mut service, "", true).unwrap();
+        let token = first["token"].as_str().unwrap();
+        let install = random().unwrap();
+        service
+            .set_agent(first["deviceId"].as_str().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            service.probe(token, &install).unwrap()["deviceId"],
+            first["deviceId"]
+        );
+        assert!(service.identity.agent_allowed(token));
+        assert!(pair(&mut service, &install, false).is_none());
+        assert!(service.identity.authorized(token));
+        let renewed = pair(&mut service, &install, true).unwrap();
+        let mut saved = Service::load(&store).unwrap();
+        assert_eq!(saved.identity.devices.len(), 2);
+        assert!(!saved.identity.authorized(token));
+        assert!(saved.identity.authorized(second["token"].as_str().unwrap()));
+        let next = renewed["token"].as_str().unwrap();
+        assert!(saved.identity.authorized(next));
+        assert!(!saved.identity.agent_allowed(next));
+        assert!(!saved.status(&[]).to_string().contains(&install));
+        assert!(saved.probe("invalid", &install).is_err());
     }
 
     #[test]
@@ -778,7 +825,11 @@ echo '{"type":"result","result":"模拟回复"}'
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(probe, json!({"machineName":data["machineName"]}));
+        assert_eq!(data["deviceId"], id);
+        assert_eq!(
+            probe,
+            json!({"machineName":data["machineName"], "deviceId":id})
+        );
         with_service(app.handle(), &cancel, |s, _| s.rename("桌面新名称")).unwrap();
         let renamed = client
             .post(format!("{url}/list"))
@@ -790,7 +841,7 @@ echo '{"type":"result","result":"模拟回复"}'
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(renamed, json!({"machineName":"桌面新名称"}));
+        assert_eq!(renamed, json!({"machineName":"桌面新名称", "deviceId":id}));
         let saved = Service::load(&state.store.lock().unwrap()).unwrap();
         assert!(saved.identity.authorized(token));
         assert_eq!(saved.identity.owner, data["owner"]);
@@ -817,6 +868,21 @@ echo '{"type":"result","result":"模拟回复"}'
         assert_eq!(event["workspaceId"], info["workspaceId"]);
         assert_eq!(event["generationId"], info["generationId"]);
         assert_eq!(event["kind"], "meeting");
+        // 模拟工作空间切换时旧监听器尚有在途请求，不能将其当成撤销授权。
+        let generation = {
+            let mut guard = manager.0.lock().unwrap();
+            let s = guard.as_mut().unwrap();
+            std::mem::replace(&mut s.generation, PathBuf::from("other-generation"))
+        };
+        assert_eq!(
+            list().bearer_auth(token).send().await.unwrap().status(),
+            503
+        );
+        manager.0.lock().unwrap().as_mut().unwrap().generation = generation;
+        assert_eq!(
+            list().bearer_auth(token).send().await.unwrap().status(),
+            200
+        );
         with_service(app.handle(), &cancel, |s, _| s.revoke(&id)).unwrap();
         for kind in ["task", "bug"] {
             assert_eq!(

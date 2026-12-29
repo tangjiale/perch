@@ -81,7 +81,8 @@ class _Request extends Fake implements HttpClientRequest {
   }
 
   @override
-  void add(List<int> data) {}
+  void add(List<int> data) => body = jsonDecode(utf8.decode(data)) as RowData;
+  late final RowData body;
   @override
   Future<HttpClientResponse> close() => reply();
 }
@@ -126,6 +127,132 @@ void main() {
       return open(url);
     }),
   );
+
+  test('同一电脑换 IP 只探测原凭据，重启优先使用新地址并保留录音归属', () async {
+    final changed = jsonEncode({
+      ...parseQr(qr),
+      'urls': ['https://192.168.3.15:19483'],
+    });
+    await run(
+      (url) async => _Request(
+        () async => url.path == '/pair'
+            ? _Response(200)
+            : _Response(200, {'deviceId': 'b91fe128' * 8}),
+      ),
+      () async {
+        await host.pair(qr);
+        final original = host.pairingId;
+        expect(await host.refreshAddress(changed), isTrue);
+        expect(host.phoneCode, 'B91FE128');
+        final restored = Desktop();
+        await restored.init();
+        expect(restored.pairingId, original);
+        expect(restored.phoneCode, 'B91FE128');
+        await restored.connect();
+        expect(calls.map((url) => url.path), ['/pair', '/list', '/list']);
+        expect(calls.last.host, '192.168.3.15');
+      },
+    );
+  });
+
+  test('扫码更新地址时安全存储只读，仍可使用已验证的连接', () async {
+    await run((_) async => _Request(() async => _Response(200)), () async {
+      await host.pair(qr);
+      final original = host.pairingId;
+      final values = await Desktop.storage.readAll();
+      FlutterSecureStorage.setMockInitialValues(Map.unmodifiable(values));
+      await expectLater(
+        host.refreshAddress(qr),
+        throwsA(PairingIssue.addressStorage),
+      );
+      expect(host.connected, isTrue);
+      final restored = Desktop();
+      await restored.init();
+      expect(restored.pairingId, original);
+    });
+  });
+
+  test('暂时不可用不误判撤销，不重新发配对码，原授权仍可连接', () async {
+    var status = 503;
+    await run(
+      (url) async =>
+          _Request(() async => _Response(url.path == '/pair' ? 200 : status)),
+      () async {
+        await host.pair(qr);
+        final original = host.pairingId;
+        await host.connect();
+        expect(host.connected, isFalse);
+        expect(host.revoked, isFalse);
+        await expectLater(
+          host.refreshAddress(qr),
+          throwsA(PairingIssue.address),
+        );
+        expect(host.revoked, isFalse);
+        status = 200;
+        await host.connect();
+        expect(host.connected, isTrue);
+        expect(host.pairingId, original);
+        expect(calls.where((url) => url.path == '/pair'), hasLength(1));
+        status = 401;
+        expect(await host.refreshAddress(qr), isFalse);
+        expect(host.revoked, isTrue);
+      },
+    );
+  });
+
+  test('安装标识可跨重启和解绑，同名其他安装或其他电脑得到不同标识', () async {
+    final dir = await Directory.systemTemp.createTemp('perch-phone');
+    addTearDown(() => dir.delete(recursive: true));
+    final slot = File('${dir.path}/desktop-slot');
+    final requests = <_Request>[];
+    await run(
+      (url) async {
+        final request = _Request(() async => _Response(200));
+        requests.add(request);
+        return request;
+      },
+      () async {
+        await Desktop(bindingSlot: slot).pair(qr);
+        final restored = Desktop(bindingSlot: slot);
+        await restored.init();
+        await restored.connect();
+        await restored.forget();
+        await restored.pair(qr);
+        await restored.forget();
+        await restored.pair(jsonEncode({...parseQr(qr), 'pin': 'b' * 64}));
+        await Desktop(bindingSlot: File('${dir.path}/other')).pair(qr);
+        final ids = requests.map((r) => r.body['installation']).toList();
+        expect(ids.first, matches(RegExp(r'^[a-f0-9]{64}$')));
+        expect(ids.take(3), everyElement(ids.first));
+        expect(ids.toSet(), hasLength(3));
+        expect(requests[1].body['probe'], isTrue);
+        expect(requests[1].body.containsKey('code'), isFalse);
+      },
+    );
+  });
+
+  test('异证书不探测原令牌，换绑被拒绝后原凭据可重载', () async {
+    final other = jsonEncode({...parseQr(qr), 'pin': 'b' * 64});
+    var allowed = true;
+    await run(
+      (url) async => _Request(() async => _Response(allowed ? 200 : 403)),
+      () async {
+        await host.pair(qr);
+        final original = host.pairingId;
+        allowed = false;
+        expect(await host.refreshAddress(other), isFalse);
+        expect(calls, hasLength(1));
+        await expectLater(
+          host.pair(other, replace: true),
+          throwsA(PairingIssue.declined),
+        );
+        expect(host.connected, isTrue);
+        final restored = Desktop();
+        await restored.init();
+        expect(restored.pairingId, original);
+      },
+    );
+  });
 
   test('首个局域网地址握手不匹配时可改走 Tailscale 配对', () async {
     var sent = 0;

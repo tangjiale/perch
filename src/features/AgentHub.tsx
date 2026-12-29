@@ -14,7 +14,12 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Coins,
   Copy,
+  CornerDownLeft,
+  CornerDownRight,
   Eye,
   FileText,
   Folder,
@@ -24,52 +29,83 @@ import {
   GitBranch,
   Hand,
   Image as ImageIcon,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
   PanelRight,
   Pencil,
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Reply,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Square,
   Terminal,
   Trash2,
   Upload,
   X,
+  XCircle,
 } from "lucide-react";
 import { api, native } from "../lib/api";
 import { subscribeNative } from "../lib/native-listener";
 import {
   DEFAULT_USAGE_PREFERENCES,
+  aggregateRunToolSteps,
+  classifyMarkdownImageSrc,
   computeConversationContextUsage,
+  computeFallbackConversationTokenStats,
   detectMessageHandoff,
+  enqueueQueuedMessage,
   extractFolderName,
+  extractInteractiveQuestions,
+  extractLatestThinkingHeadline,
+  extractQueuedMessage,
+  extractToolDetailPreview,
+  formatCompactTokens,
   formatFileSize,
   formatMessageTimestamp,
+  formatReplyTokenSummary,
+  formatUserInputTokenSummary,
   formatWorkDuration,
+  moveQueuedMessageUp,
   normalizeProjectFolders,
+  prependQueuedMessage,
+  removeQueuedMessage,
   resolveDefaultExecModelSelection,
   resolveDefaultModelSelection,
+  shiftQueuedMessage,
   sortPinnedItems,
   type AgentHubAttachment,
+  type AgentHubCompactingState,
   type AgentHubConnection,
   type AgentHubConversation,
   type AgentHubConversationDetail,
+  type AgentHubConversationTokenStats,
   type AgentHubEvent,
   type AgentHubMessage,
   type AgentHubModel,
   type AgentHubProject,
+  type AgentHubQueuedMessage,
   type AgentHubRun,
   type AgentHubStreamEvent,
   type AgentHubUsagePreferences,
   type AgentHubUsageSnapshot,
 } from "../lib/agent-hub";
 import Modal from "../components/Modal";
+import ImageViewer from "../components/ImageViewer";
 import ModelAgentPicker from "./agent-hub/ModelAgentPicker";
+import InteractiveChoiceCard from "./agent-hub/InteractiveChoiceCard";
 import UsageBar from "./agent-hub/UsageBar";
 import { AGENT_DISPLAY_NAMES, ProviderIcon } from "./agent-hub/ProviderIcons";
+import {
+  GitDiffModal,
+  GitFileTree,
+  buildGitFileTree,
+  collectGitDirPaths,
+} from "./agent-hub/GitChangesPanel";
 import "./agent-hub/agent-hub.css";
 
 interface Props {
@@ -126,10 +162,168 @@ function OrcaCodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
-function OrcaMarkdown({ content }: { content: string }) {
+const LOCAL_IMAGE_CACHE_MAX = 80;
+const localImageCache = new Map<string, string>();
+
+function setLocalImageCache(key: string, dataUrl: string) {
+  if (localImageCache.size >= LOCAL_IMAGE_CACHE_MAX) {
+    const oldestKey = localImageCache.keys().next().value;
+    if (oldestKey) localImageCache.delete(oldestKey);
+  }
+  localImageCache.set(key, dataUrl);
+}
+
+function imageNameFromRef(raw: string): string {
+  const clean = raw.split(/[?#]/)[0] || raw;
+  const parts = clean.split(/[/\\]/).filter(Boolean);
+  const last = parts[parts.length - 1] || clean;
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
+function OrcaImage({
+  src,
+  alt,
+  conversationId,
+  onPreview,
+}: {
+  src?: string;
+  alt?: string;
+  conversationId?: string;
+  onPreview?: (dataUrl: string, alt: string) => void;
+}) {
+  const refInfo = useMemo(() => classifyMarkdownImageSrc(src), [src]);
+  const cacheKey =
+    refInfo.kind === "local" && conversationId
+      ? `${conversationId}::${refInfo.path}`
+      : "";
+  const [resolved, setResolved] = useState<string>(() => {
+    if (refInfo.kind === "data") return refInfo.src;
+    if (cacheKey) return localImageCache.get(cacheKey) || "";
+    return "";
+  });
+  const [errorMsg, setErrorMsg] = useState<string>("");
+
+  useEffect(() => {
+    if (refInfo.kind === "data") {
+      setResolved(refInfo.src);
+      setErrorMsg("");
+      return;
+    }
+    if (refInfo.kind !== "local" || !conversationId) {
+      setResolved("");
+      setErrorMsg("");
+      return;
+    }
+    if (!native) {
+      setResolved("");
+      setErrorMsg("预览模式不支持读取本地图片");
+      return;
+    }
+    const cached = localImageCache.get(cacheKey);
+    if (cached) {
+      setResolved(cached);
+      setErrorMsg("");
+      return;
+    }
+    let cancelled = false;
+    setResolved("");
+    setErrorMsg("");
+    void api
+      .agentHubReadLocalImage(conversationId, refInfo.path)
+      .then((dataUrl) => {
+        if (cancelled) return;
+        setLocalImageCache(cacheKey, dataUrl);
+        setResolved(dataUrl);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setErrorMsg(String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refInfo, conversationId, cacheKey]);
+
+  const label = (alt || "").trim() || (refInfo.kind === "local" ? imageNameFromRef(refInfo.path) : "图片");
+
+  if (refInfo.kind === "remote") {
+    return (
+      <a
+        href={refInfo.url}
+        className="ah-md-img-remote"
+        target="_blank"
+        rel="noreferrer noopener"
+        title={`在系统浏览器中打开外部图片：${refInfo.url}`}
+      >
+        <ImageIcon size={13} />
+        <span>{label}</span>
+      </a>
+    );
+  }
+
+  if (refInfo.kind === "invalid") {
+    return null;
+  }
+
+  if (errorMsg) {
+    return (
+      <span className="ah-md-img-fallback" title={`${refInfo.kind === "local" ? refInfo.path : ""}\n${errorMsg}`}>
+        <ImageIcon size={13} />
+        <span>{label}（{errorMsg}）</span>
+      </span>
+    );
+  }
+
+  if (!resolved) {
+    return (
+      <span className="ah-md-img-loading">
+        <Loader2 size={13} className="ah-spin" />
+        <span>正在加载图片 {label}…</span>
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={resolved}
+      alt={label}
+      className="ah-md-img"
+      loading="lazy"
+      title="点击放大查看"
+      onClick={() => onPreview?.(resolved, label)}
+    />
+  );
+}
+
+function orcaUrlTransform(url: string, key: string): string {
+  const trimmed = url.trim();
+  if (key === "src") {
+    const info = classifyMarkdownImageSrc(trimmed);
+    if (info.kind === "data") return info.src;
+    if (info.kind === "remote") return info.url;
+    if (info.kind === "local") return info.path;
+    return "";
+  }
+  return safeExternalHref(trimmed) || "";
+}
+
+function OrcaMarkdown({
+  content,
+  conversationId,
+  onPreviewImage,
+}: {
+  content: string;
+  conversationId?: string;
+  onPreviewImage?: (src: string, alt: string) => void;
+}) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
+      urlTransform={orcaUrlTransform}
       components={{
         pre: ({ children }) => <OrcaCodeBlock>{children}</OrcaCodeBlock>,
         a: ({ href, children }) => {
@@ -141,6 +335,14 @@ function OrcaMarkdown({ content }: { content: string }) {
             </a>
           );
         },
+        img: ({ src, alt }) => (
+          <OrcaImage
+            src={typeof src === "string" ? src : undefined}
+            alt={typeof alt === "string" ? alt : undefined}
+            conversationId={conversationId}
+            onPreview={onPreviewImage}
+          />
+        ),
       }}
     >
       {content}
@@ -235,6 +437,29 @@ export default function AgentHub({ notify }: Props) {
   const [selectedId, setSelectedId] = useState<string>(params.get("c") || "");
   const [detail, setDetail] = useState<AgentHubConversationDetail | null>(null);
   const [showInspector, setShowInspector] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<"changes" | "info">("changes");
+  const [diffModalPath, setDiffModalPath] = useState<string | null>(null);
+  const [collapsedGitDirs, setCollapsedGitDirs] = useState<Set<string>>(() => new Set());
+  const [refreshingGit, setRefreshingGit] = useState(false);
+
+  useEffect(() => {
+    setDiffModalPath(null);
+    setCollapsedGitDirs(new Set());
+  }, [selectedId]);
+
+  const gitFiles = useMemo(() => detail?.git.files ?? [], [detail?.git.files]);
+  const gitTree = useMemo(() => buildGitFileTree(gitFiles), [gitFiles]);
+  const gitDirPaths = useMemo(() => collectGitDirPaths(gitTree), [gitTree]);
+  const gitTotalAdd = useMemo(
+    () => detail?.git.totalAdditions ?? gitFiles.reduce((s, f) => s + f.additions, 0),
+    [detail?.git.totalAdditions, gitFiles],
+  );
+  const gitTotalDel = useMemo(
+    () => detail?.git.totalDeletions ?? gitFiles.reduce((s, f) => s + f.deletions, 0),
+    [detail?.git.totalDeletions, gitFiles],
+  );
+  const gitAllCollapsed =
+    gitDirPaths.length > 0 && gitDirPaths.every((p) => collapsedGitDirs.has(p));
 
   const [input, setInput] = useState("");
   const [mode, setMode] = useState("direct");
@@ -250,8 +475,30 @@ export default function AgentHub({ notify }: Props) {
   const [autoHandoff, setAutoHandoff] = useState(false);
 
   const [streamingText, setStreamingText] = useState("");
+  const [streamingThinking, setStreamingThinking] = useState("");
+  const [liveActivity, setLiveActivity] = useState<string | null>(null);
+  const [liveCompacting, setLiveCompacting] =
+    useState<AgentHubCompactingState | null>(null);
+  const [expandedCompactionMsgIds, setExpandedCompactionMsgIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [liveToolEventsByRun, setLiveToolEventsByRun] = useState<
+    Record<string, AgentHubEvent[]>
+  >({});
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRunStartedAt, setActiveRunStartedAt] = useState<number | null>(null);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
   const [pendingPerm, setPendingPerm] = useState<PendingPermission | null>(null);
+  const [queuedByConv, setQueuedByConv] = useState<
+    Record<string, AgentHubQueuedMessage[]>
+  >({});
+  const [insertingConvIds, setInsertingConvIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [openQueueMenuId, setOpenQueueMenuId] = useState<string | null>(null);
+  const [dismissedPromptMsgIds, setDismissedPromptMsgIds] = useState<
+    Record<string, boolean>
+  >({});
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
@@ -290,14 +537,29 @@ export default function AgentHub({ notify }: Props) {
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [convTokenStats, setConvTokenStats] =
+    useState<AgentHubConversationTokenStats | null>(null);
+  const [loadingTokenStats, setLoadingTokenStats] = useState(false);
+  const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
+  const tokenStatsRequestRef = useRef(0);
   const [expandedRunTools, setExpandedRunTools] = useState<Record<string, boolean>>({});
+  const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
+  const [liveProgressExpanded, setLiveProgressExpanded] = useState(false);
   const [handledPlanMsgIds, setHandledPlanMsgIds] = useState<
     Record<string, "handed_off" | "approved">
   >({});
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [previewImage, setPreviewImage] = useState<{
+    src: string;
+    alt: string;
+  } | null>(null);
   const [liveElapsedSec, setLiveElapsedSec] = useState(0);
   const contextHoverTimerRef = useRef<number | null>(null);
-  const timelineEndRef = useRef<HTMLDivElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const timelineInnerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const connectionIdRef = useRef(connectionId);
@@ -318,6 +580,11 @@ export default function AgentHub({ notify }: Props) {
   const runIdRef = useRef<string | null | undefined>(undefined);
   const lastSeq = useRef(0);
   const earlyDeltasRef = useRef<{ runId: string; seq: number; text: string }[]>([]);
+  const lastThinkingSeq = useRef(0);
+  const earlyThinkingRef = useRef<{ runId: string; seq: number; text: string }[]>([]);
+  const queuedByConvRef = useRef<Record<string, AgentHubQueuedMessage[]>>({});
+  const pendingInsertByConvRef = useRef<Record<string, AgentHubQueuedMessage>>({});
+  const manualStoppedRunIdsRef = useRef<Set<string>>(new Set());
   const usagePrefsRef = useRef(usagePrefs);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
@@ -428,7 +695,9 @@ export default function AgentHub({ notify }: Props) {
     setProjects(projs);
     setConnections(conns);
     setUsage(snaps);
+    usagePrefsRef.current = prefs;
     setUsagePrefs(prefs);
+    setPermMode(prefs.defaultPermissionMode || "default");
     const activeConvs = convs.filter((c) => !c.archived);
     const preferred =
       params.get("c") ||
@@ -480,6 +749,27 @@ export default function AgentHub({ notify }: Props) {
     }
   }
 
+  async function loadConversationTokenStats(id: string) {
+    if (!native || !id) {
+      setConvTokenStats(null);
+      return;
+    }
+    const reqId = ++tokenStatsRequestRef.current;
+    setLoadingTokenStats(true);
+    try {
+      const stats = await api.agentHubConversationTokenStats(id);
+      if (reqId === tokenStatsRequestRef.current && id === selectedIdRef.current) {
+        setConvTokenStats(stats);
+      }
+    } catch {
+      // 拉取失败时保持 fallback 计算值
+    } finally {
+      if (reqId === tokenStatsRequestRef.current) {
+        setLoadingTokenStats(false);
+      }
+    }
+  }
+
   async function loadDetail(id: string) {
     if (!native || !id || id !== selectedIdRef.current) return false;
     const request = ++detailRequestRef.current;
@@ -497,12 +787,41 @@ export default function AgentHub({ notify }: Props) {
         lastSeq.current = restored.seq;
         setStreamingText(runId ? restored.text : "");
       }
+      if (
+        runId !== runIdRef.current ||
+        (runId && (d.liveThinkingSeq ?? 0) > lastThinkingSeq.current)
+      ) {
+        const restoredThinking = restoreLiveText(
+          d.liveThinking || "",
+          d.liveThinkingSeq ?? 0,
+          earlyThinkingRef.current.filter((chunk) => chunk.runId === runId),
+        );
+        lastThinkingSeq.current = restoredThinking.seq;
+        setStreamingThinking(runId ? restoredThinking.text : "");
+      }
+      if (!runId) {
+        setLiveActivity(null);
+        setLiveCompacting(null);
+        setActiveRunStartedAt(null);
+      } else {
+        if (d.liveActivity) {
+          setLiveActivity((prev) => prev || d.liveActivity || null);
+        }
+        setLiveCompacting(d.liveCompacting || null);
+      }
+      if (runId) {
+        const runRow = d.runs.find((r) => r.id === runId);
+        if (runRow?.startedAt) {
+          setActiveRunStartedAt(runRow.startedAt);
+        }
+      }
       earlyDeltasRef.current = [];
+      earlyThinkingRef.current = [];
       runIdRef.current = runId;
       setDetail(d);
       setActiveRunId(runId);
+      void loadConversationTokenStats(id);
       setMode(d.conversation.mode || "direct");
-      setPermMode(d.conversation.permissionMode || "default");
       if (d.conversation.activeConnectionId) {
         connectionIdRef.current = d.conversation.activeConnectionId;
         setConnectionId(d.conversation.activeConnectionId);
@@ -563,7 +882,9 @@ export default function AgentHub({ notify }: Props) {
       "agent-hub-usage-prefs-updated",
       ({ payload }) => {
         if (payload && typeof payload.showInGlobalStatusbar === "boolean") {
+          usagePrefsRef.current = payload;
           setUsagePrefs(payload);
+          setPermMode(payload.defaultPermissionMode || "default");
         }
       },
     );
@@ -627,9 +948,18 @@ export default function AgentHub({ notify }: Props) {
     runIdRef.current = undefined;
     lastSeq.current = 0;
     earlyDeltasRef.current = [];
+    lastThinkingSeq.current = 0;
+    earlyThinkingRef.current = [];
     setDetail(null);
+    setConvTokenStats(null);
+    setTokenPopoverOpen(false);
     setActiveRunId(null);
+    setActiveRunStartedAt(null);
     setStreamingText("");
+    setStreamingThinking("");
+    setLiveActivity(null);
+    setLiveCompacting(null);
+    setLiveProgressExpanded(false);
     setPendingPerm(null);
     setAttachments((prev) => {
       revokeAttachmentPreviews(prev);
@@ -653,6 +983,26 @@ export default function AgentHub({ notify }: Props) {
     void refreshConversations().catch((e) => notify(String(e)));
   });
 
+  const updateQueuedByConv = (
+    updater: (
+      prev: Record<string, AgentHubQueuedMessage[]>,
+    ) => Record<string, AgentHubQueuedMessage[]>,
+  ) => {
+    const next = updater(queuedByConvRef.current);
+    queuedByConvRef.current = next;
+    setQueuedByConv(next);
+  };
+
+  const setConvInserting = (convId: string, flag: boolean) => {
+    setInsertingConvIds((prev) => {
+      if (flag) return { ...prev, [convId]: true };
+      if (!prev[convId]) return prev;
+      const copy = { ...prev };
+      delete copy[convId];
+      return copy;
+    });
+  };
+
   const onStreamEvent = useEffectEvent((payload: AgentHubStreamEvent) => {
     const { conversationId, eventType, runId } = payload;
     const finished =
@@ -660,15 +1010,75 @@ export default function AgentHub({ notify }: Props) {
       eventType === "run.failed" ||
       eventType === "run.cancelled";
     if (eventType === "run.started" || finished) onConversationsChanged();
+
+    const completedStage = finished ? String(payload.payload.stage || "") : "";
+    const completedPlan =
+      finished && typeof payload.payload.planText === "string"
+        ? payload.payload.planText
+        : "";
+    const shouldAutoHandoff =
+      eventType === "run.completed" &&
+      detail?.conversation.id === conversationId &&
+      completedStage === "planning" &&
+      completedPlan.trim().length > 0 &&
+      modeRef.current === "plan_and_implement" &&
+      autoHandoffRef.current &&
+      Boolean(payload.runId) &&
+      !autoHandoffRunIdsRef.current.has(String(payload.runId));
+
+    // 先处理跨会话的「插入」与「队列等候」调度，避免切换会话后漏发排队消息
+    let dispatchedInsert = false;
+    if (finished) {
+      const pendingInsert = pendingInsertByConvRef.current[conversationId];
+      if (pendingInsert) {
+        delete pendingInsertByConvRef.current[conversationId];
+        setConvInserting(conversationId, false);
+        if (runId) manualStoppedRunIdsRef.current.delete(runId);
+        dispatchedInsert = true;
+        void dispatchQueuedMessage(pendingInsert);
+      } else if (
+        eventType === "run.cancelled" &&
+        runId &&
+        manualStoppedRunIdsRef.current.has(runId)
+      ) {
+        manualStoppedRunIdsRef.current.delete(runId);
+      } else if (eventType === "run.completed" && !shouldAutoHandoff) {
+        const shifted = shiftQueuedMessage(queuedByConvRef.current, conversationId);
+        if (shifted.item) {
+          queuedByConvRef.current = shifted.next;
+          setQueuedByConv(shifted.next);
+          void dispatchQueuedMessage(shifted.item);
+        }
+      }
+    }
+
     if (conversationId !== selectedId) return;
 
     if (eventType === "run.started") {
       runIdRef.current = runId || null;
       lastSeq.current = 0;
       earlyDeltasRef.current = [];
+      lastThinkingSeq.current = 0;
+      earlyThinkingRef.current = [];
       setActiveRunId(runId || null);
+      setActiveRunStartedAt(payload.timestamp || Date.now());
       setStreamingText("");
+      setStreamingThinking("");
+      setLiveActivity("正在连接 Agent…");
+      setLiveCompacting(
+        payload.payload.stage === "compacting"
+          ? {
+              agentType: String(payload.payload.agentType || ""),
+              ruleLabel: contextUsage.compactionRule.ruleLabel,
+              trigger: "manual",
+              startedAt: payload.timestamp || Date.now(),
+            }
+          : null,
+      );
+      setLiveProgressExpanded(false);
       setPendingPerm(null);
+      isNearBottomRef.current = true;
+      scrollTimelineToBottom(true);
       // 先显示已入库的发言，避免等待详情中的 Git 快照。
       const msg = payload.payload.userMessage as AgentHubMessage | undefined;
       if (msg?.conversationId === conversationId && msg.role === "user") {
@@ -693,6 +1103,99 @@ export default function AgentHub({ notify }: Props) {
         lastSeq.current = payload.seq;
         setStreamingText((prev) => prev + text);
       }
+    } else if (eventType === "thinking.delta") {
+      const text = String(payload.payload.text || "");
+      if (runIdRef.current === undefined && runId) {
+        earlyThinkingRef.current.push({ runId, seq: payload.seq, text });
+      } else if (payload.seq > lastThinkingSeq.current) {
+        lastThinkingSeq.current = payload.seq;
+        setStreamingThinking((prev) => prev + text);
+      }
+    } else if (eventType === "activity.updated") {
+      const summary = String(payload.payload.summary || "").trim();
+      if (summary) setLiveActivity(summary);
+    } else if (eventType === "context.compacting") {
+      setLiveCompacting({
+        agentType:
+          typeof payload.payload.agentType === "string"
+            ? payload.payload.agentType
+            : undefined,
+        ruleLabel:
+          typeof payload.payload.ruleLabel === "string"
+            ? payload.payload.ruleLabel
+            : undefined,
+        trigger:
+          typeof payload.payload.trigger === "string"
+            ? payload.payload.trigger
+            : undefined,
+        source:
+          typeof payload.payload.source === "string"
+            ? payload.payload.source
+            : undefined,
+        preTokens:
+          typeof payload.payload.preTokens === "number"
+            ? payload.payload.preTokens
+            : undefined,
+        startedAt:
+          typeof payload.payload.startedAt === "number"
+            ? payload.payload.startedAt
+            : payload.timestamp || Date.now(),
+      });
+      const ruleText =
+        typeof payload.payload.ruleLabel === "string"
+          ? payload.payload.ruleLabel
+          : "上下文压缩";
+      setLiveActivity(`正在按 ${ruleText} 压缩上下文…`);
+    } else if (eventType === "context.compacted") {
+      setLiveCompacting(null);
+      const compactEv: AgentHubEvent = {
+        id: `live-compact-${runId || "x"}-${payload.seq}-${payload.timestamp}`,
+        conversationId,
+        runId: runId || null,
+        seq: payload.seq,
+        eventType: "context.compacted",
+        payload: payload.payload,
+        createdAt: payload.timestamp || Date.now(),
+      };
+      setDetail((prev) =>
+        prev && prev.conversation.id === conversationId
+          ? { ...prev, events: [...prev.events, compactEv] }
+          : prev,
+      );
+      if (runId && payload.payload.trigger === "auto") {
+        notify(
+          `已自动压缩上下文（${String(payload.payload.ruleLabel || "按 Agent 规则")}）`,
+        );
+      }
+    } else if (
+      eventType === "tool.started" ||
+      eventType === "tool.updated" ||
+      eventType === "tool.completed" ||
+      eventType === "tool.failed"
+    ) {
+      if (runId) {
+        const liveEv: AgentHubEvent = {
+          id: `live-${runId}-${eventType}-${payload.seq}-${payload.timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+          conversationId,
+          runId,
+          seq: payload.seq,
+          eventType,
+          payload: payload.payload,
+          createdAt: payload.timestamp || Date.now(),
+        };
+        setLiveToolEventsByRun((prev) => ({
+          ...prev,
+          [runId]: [...(prev[runId] || []), liveEv],
+        }));
+      }
+      const toolName = String(payload.payload.name || "").trim();
+      if (toolName) {
+        if (eventType === "tool.completed" || eventType === "tool.failed") {
+          setLiveActivity("正在整理结果并继续思考…");
+        } else {
+          setLiveActivity(toolName);
+        }
+      }
     } else if (eventType === "permission.requested") {
       setPendingPerm({
         requestId: String(payload.payload.requestId || ""),
@@ -705,28 +1208,28 @@ export default function AgentHub({ notify }: Props) {
       runIdRef.current = null;
       lastSeq.current = 0;
       earlyDeltasRef.current = [];
+      lastThinkingSeq.current = 0;
+      earlyThinkingRef.current = [];
       setActiveRunId(null);
+      setActiveRunStartedAt(null);
       setStreamingText("");
+      setStreamingThinking("");
+      setLiveActivity(null);
+      setLiveCompacting(null);
       setPendingPerm(null);
+      if (runId) {
+        setLiveToolEventsByRun((prev) => {
+          if (!prev[runId]) return prev;
+          const copy = { ...prev };
+          delete copy[runId];
+          return copy;
+        });
+      }
       if (payload.eventType === "run.failed" && payload.payload.errorMessage) {
         notify(String(payload.payload.errorMessage));
       }
-      const completedStage = String(payload.payload.stage || "");
-      const completedPlan =
-        typeof payload.payload.planText === "string"
-          ? payload.payload.planText
-          : "";
-      const shouldAutoHandoff =
-        payload.eventType === "run.completed" &&
-        detail?.conversation.id === conversationId &&
-        completedStage === "planning" &&
-        completedPlan.trim().length > 0 &&
-        modeRef.current === "plan_and_implement" &&
-        autoHandoffRef.current &&
-        Boolean(payload.runId) &&
-        !autoHandoffRunIdsRef.current.has(String(payload.runId));
       void loadDetail(conversationId).then((loaded) => {
-        if (loaded && shouldAutoHandoff && payload.runId) {
+        if (loaded && !dispatchedInsert && shouldAutoHandoff && payload.runId) {
           autoHandoffRunIdsRef.current.add(String(payload.runId));
           void approveAndRunExecutor(completedPlan, { auto: true });
         }
@@ -750,9 +1253,85 @@ export default function AgentHub({ notify }: Props) {
     };
   }, []);
 
+  function scrollTimelineToBottom(force = false) {
+    if (!force && !isNearBottomRef.current) return;
+    const apply = () => {
+      const el = timelineRef.current;
+      if (!el) return;
+      if (force) {
+        isNearBottomRef.current = true;
+      } else if (!isNearBottomRef.current) {
+        return;
+      }
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    };
+    apply();
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      apply();
+    });
+  }
+
+  function handleTimelineScroll() {
+    const el = timelineRef.current;
+    if (!el) return;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (gap <= 80) {
+      isNearBottomRef.current = true;
+    } else if (el.scrollTop < lastScrollTopRef.current - 4) {
+      isNearBottomRef.current = false;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }
+
+  const liveToolCount = activeRunId
+    ? (liveToolEventsByRun[activeRunId]?.length ?? 0)
+    : 0;
+
   useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ block: "end" });
-  }, [detail?.messages.length, streamingText]);
+    isNearBottomRef.current = true;
+    scrollTimelineToBottom(true);
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [selectedId, detail?.conversation.id]);
+
+  useEffect(() => {
+    scrollTimelineToBottom(false);
+  }, [
+    detail?.conversation.id,
+    detail?.messages.length,
+    detail?.runs.length,
+    streamingText,
+    streamingThinking,
+    liveActivity,
+    liveToolCount,
+    pendingPerm?.requestId,
+    activeRunId,
+    input,
+  ]);
+
+  useEffect(() => {
+    const container = timelineRef.current;
+    const inner = timelineInnerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (isNearBottomRef.current) {
+        container.scrollTop = container.scrollHeight;
+        lastScrollTopRef.current = container.scrollTop;
+      }
+    });
+    ro.observe(container);
+    if (inner) ro.observe(inner);
+    return () => ro.disconnect();
+  }, [detail?.conversation.id]);
 
   function openCreateProjectModal() {
     setEditingProjectId(null);
@@ -1090,6 +1669,8 @@ export default function AgentHub({ notify }: Props) {
       setInput("");
       setAttachments([]);
     }
+    isNearBottomRef.current = true;
+    scrollTimelineToBottom(true);
     const effectiveStage =
       overrideStage ??
       (modeRef.current === "direct" ? "implementing" : "planning");
@@ -1128,12 +1709,203 @@ export default function AgentHub({ notify }: Props) {
     }
   }
 
+  async function dispatchQueuedMessage(item: AgentHubQueuedMessage) {
+    try {
+      const payloadAtts = item.attachments.map(
+        ({ previewUrl: _preview, ...rest }) => rest,
+      );
+      const request = detailRequestRef.current;
+      const runId = await api.agentHubSend({
+        conversationId: item.conversationId,
+        clientRequestId: crypto.randomUUID(),
+        content: item.content,
+        mode: item.mode,
+        permissionMode: item.permissionMode,
+        connectionId: item.connectionId,
+        modelId: item.modelId,
+        effort: item.effort,
+        fastMode: item.fastMode,
+        stage: item.stage,
+        attachments: payloadAtts,
+      });
+      revokeAttachmentPreviews(item.attachments);
+      if (
+        item.conversationId === selectedIdRef.current &&
+        request === detailRequestRef.current
+      ) {
+        setActiveRunId(runId);
+        setActiveRunStartedAt(Date.now());
+      }
+    } catch (e) {
+      updateQueuedByConv((prev) => prependQueuedMessage(prev, item));
+      notify(`排队消息发送失败：${String(e)}`);
+    }
+  }
+
+  function enqueueDraftMessage() {
+    const convId = detail?.conversation.id;
+    if (!convId) return;
+    const text = input.trim();
+    if (!text && attachments.length === 0) return;
+    const effectiveStage =
+      modeRef.current === "direct" ? "implementing" : "planning";
+    const item: AgentHubQueuedMessage = {
+      id: crypto.randomUUID(),
+      conversationId: convId,
+      content: text,
+      attachments: [...attachments],
+      mode: modeRef.current,
+      permissionMode: permMode,
+      connectionId,
+      modelId: modelId || undefined,
+      effort: effort || undefined,
+      fastMode,
+      stage: effectiveStage,
+      createdAt: Date.now(),
+    };
+    updateQueuedByConv((prev) => enqueueQueuedMessage(prev, item));
+    setInput("");
+    setAttachments([]);
+    notify("已加入发送队列，当前完成后自动发送（可点「插入」立即发送）");
+  }
+
+  async function handleCompactContext(focus?: string) {
+    if (!native || !detail || activeRunId) return;
+    if (detail.messages.length < 2) {
+      notify("当前对话消息较少，无需压缩上下文");
+      return;
+    }
+    setContextPopoverOpen(false);
+    try {
+      const runId = await api.agentHubCompact({
+        conversationId: detail.conversation.id,
+        connectionId,
+        modelId: modelId || undefined,
+        focus: focus?.trim() || undefined,
+        trigger: "manual",
+      });
+      if (detail.conversation.id === selectedIdRef.current) {
+        setActiveRunId(runId);
+        setActiveRunStartedAt(Date.now());
+        setLiveCompacting({
+          agentType: activeConnection?.agentType,
+          ruleLabel: contextUsage.compactionRule.ruleLabel,
+          trigger: "manual",
+          startedAt: Date.now(),
+        });
+      }
+      notify(`正在按 ${contextUsage.compactionRule.ruleLabel} 压缩上下文…`);
+    } catch (e) {
+      notify(`压缩上下文失败：${String(e)}`);
+    }
+  }
+
+  function handleComposerSubmit() {
+    if (uploadingAttachment) return;
+    if (!activeRunId && attachments.length === 0) {
+      const trimmed = input.trim();
+      if (trimmed === "/compact" || trimmed.startsWith("/compact ")) {
+        const focus = trimmed.slice("/compact".length).trim();
+        setInput("");
+        void handleCompactContext(focus || undefined);
+        return;
+      }
+    }
+    if (activeRunId) {
+      enqueueDraftMessage();
+    } else {
+      void sendMessage();
+    }
+  }
+
+  async function insertQueuedMessage(item: AgentHubQueuedMessage) {
+    const convId = item.conversationId;
+    if (insertingConvIds[convId]) return;
+    const { item: extracted, next } = extractQueuedMessage(
+      queuedByConvRef.current,
+      convId,
+      item.id,
+    );
+    if (!extracted) return;
+    queuedByConvRef.current = next;
+    setQueuedByConv(next);
+
+    if (!activeRunId || convId !== selectedIdRef.current) {
+      await dispatchQueuedMessage(extracted);
+      return;
+    }
+    pendingInsertByConvRef.current[convId] = extracted;
+    setConvInserting(convId, true);
+    try {
+      const cancelled = await api.agentHubCancel(activeRunId);
+      if (!cancelled) {
+        delete pendingInsertByConvRef.current[convId];
+        setConvInserting(convId, false);
+        await dispatchQueuedMessage(extracted);
+      } else {
+        notify("正在中断当前输出并插入新消息…");
+      }
+    } catch (e) {
+      delete pendingInsertByConvRef.current[convId];
+      setConvInserting(convId, false);
+      updateQueuedByConv((prev) => prependQueuedMessage(prev, extracted));
+      notify(`插入失败：${String(e)}`);
+    }
+  }
+
+  function editQueuedItem(item: AgentHubQueuedMessage) {
+    updateQueuedByConv((prev) =>
+      removeQueuedMessage(prev, item.conversationId, item.id),
+    );
+    setInput((prev) =>
+      prev.trim() ? `${item.content}\n${prev}` : item.content,
+    );
+    if (item.attachments.length > 0) {
+      setAttachments((prev) => [...prev, ...item.attachments]);
+    }
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }
+
+  function removeQueuedItem(item: AgentHubQueuedMessage) {
+    revokeAttachmentPreviews(item.attachments);
+    updateQueuedByConv((prev) =>
+      removeQueuedMessage(prev, item.conversationId, item.id),
+    );
+  }
+
+  function clearConversationQueue(convId: string) {
+    const list = queuedByConvRef.current[convId] || [];
+    for (const item of list) {
+      revokeAttachmentPreviews(item.attachments);
+    }
+    updateQueuedByConv((prev) => {
+      if (!prev[convId]) return prev;
+      const copy = { ...prev };
+      delete copy[convId];
+      return copy;
+    });
+  }
+
   async function stopRun() {
     if (!activeRunId) return;
+    const convId = selectedIdRef.current;
+    manualStoppedRunIdsRef.current.add(activeRunId);
+    if (convId && pendingInsertByConvRef.current[convId]) {
+      const item = pendingInsertByConvRef.current[convId];
+      delete pendingInsertByConvRef.current[convId];
+      setConvInserting(convId, false);
+      updateQueuedByConv((prev) => prependQueuedMessage(prev, item));
+    }
     try {
       await api.agentHubCancel(activeRunId);
-      notify("正在停止当前 Agent 进程…");
+      const hasQueue = Boolean(convId && (queuedByConvRef.current[convId]?.length ?? 0) > 0);
+      notify(
+        hasQueue
+          ? "正在停止当前 Agent 进程…队列消息已暂停自动发送"
+          : "正在停止当前 Agent 进程…",
+      );
     } catch (e) {
+      manualStoppedRunIdsRef.current.delete(activeRunId);
       notify(String(e));
     }
   }
@@ -1306,6 +2078,9 @@ export default function AgentHub({ notify }: Props) {
     setDeletingTarget(true);
     try {
       if (deleteConfirm.kind === "conversation") {
+        clearConversationQueue(deleteConfirm.conv.id);
+        delete pendingInsertByConvRef.current[deleteConfirm.conv.id];
+        setConvInserting(deleteConfirm.conv.id, false);
         await api.agentHubConversationDelete(deleteConfirm.conv.id);
         const list = await refreshConversations();
         if (selectedId === deleteConfirm.conv.id) {
@@ -1420,11 +2195,56 @@ export default function AgentHub({ notify }: Props) {
     return map;
   }, [detail?.runs]);
 
+  const userMessageRunMap = useMemo(() => {
+    const map = new Map<string, AgentHubRun>();
+    const msgs = detail?.messages || [];
+    const nonCompactRuns = (detail?.runs || [])
+      .filter((r) => r.stage !== "compacting")
+      .sort((a, b) => a.startedAt - b.startedAt);
+
+    for (let i = 0; i < msgs.length; i += 1) {
+      const msg = msgs[i];
+      if (msg.role !== "user") continue;
+      if (msg.runId && runsById.has(msg.runId)) {
+        map.set(msg.id, runsById.get(msg.runId)!);
+        continue;
+      }
+      // 历史用户消息无 runId 时，优先匹配下一条用户消息之前的首条助手回复所属 run
+      let matched: AgentHubRun | undefined;
+      for (let j = i + 1; j < msgs.length; j += 1) {
+        const next = msgs[j];
+        if (next.role === "user") break;
+        if (next.role === "assistant" && next.runId && runsById.has(next.runId)) {
+          matched = runsById.get(next.runId);
+          break;
+        }
+      }
+      if (!matched) {
+        const nextUserTs = (() => {
+          for (let j = i + 1; j < msgs.length; j += 1) {
+            if (msgs[j].role === "user") return msgs[j].createdAt;
+          }
+          return Number.POSITIVE_INFINITY;
+        })();
+        matched = nonCompactRuns.find(
+          (r) =>
+            r.startedAt >= msg.createdAt - 5_000 &&
+            r.startedAt <= nextUserTs + 2_000,
+        );
+      }
+      if (matched) map.set(msg.id, matched);
+    }
+    return map;
+  }, [detail?.messages, detail?.runs, runsById]);
+
   const toolsByRunId = useMemo(() => {
     const map = new Map<string, AgentHubEvent[]>();
     for (const ev of detail?.events || []) {
       if (
-        (ev.eventType === "tool.started" || ev.eventType === "tool.completed") &&
+        (ev.eventType === "tool.started" ||
+          ev.eventType === "tool.updated" ||
+          ev.eventType === "tool.completed" ||
+          ev.eventType === "tool.failed") &&
         ev.runId
       ) {
         const list = map.get(ev.runId) || [];
@@ -1432,7 +2252,22 @@ export default function AgentHub({ notify }: Props) {
         map.set(ev.runId, list);
       }
     }
+    for (const [rid, liveList] of Object.entries(liveToolEventsByRun)) {
+      if (!liveList.length) continue;
+      const base = map.get(rid) || [];
+      map.set(rid, [...base, ...liveList]);
+    }
     return map;
+  }, [detail?.events, liveToolEventsByRun]);
+
+  const compactedRunIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ev of detail?.events || []) {
+      if (ev.eventType === "context.compacted" && ev.runId) {
+        set.add(ev.runId);
+      }
+    }
+    return set;
   }, [detail?.events]);
 
   const modelDisplayMap = useMemo(() => {
@@ -1444,20 +2279,41 @@ export default function AgentHub({ notify }: Props) {
   }, [models]);
 
   const activeRun = activeRunId ? runsById.get(activeRunId) : undefined;
+  const activeQueue = detail ? queuedByConv[detail.conversation.id] || [] : [];
+  const isInsertingActive = Boolean(
+    detail && insertingConvIds[detail.conversation.id],
+  );
+
+  const activeInteractivePrompt = useMemo(() => {
+    if (!detail || detail.messages.length === 0) return null;
+    const latest = detail.messages[detail.messages.length - 1];
+    if (latest.role !== "assistant") return null;
+    const runEvents = latest.runId ? toolsByRunId.get(latest.runId) : undefined;
+    return extractInteractiveQuestions({ latestMessage: latest, runEvents });
+  }, [detail, toolsByRunId]);
+
+  const showInteractiveCard = Boolean(
+    !activeRunId &&
+      activeQueue.length === 0 &&
+      activeInteractivePrompt &&
+      !dismissedPromptMsgIds[activeInteractivePrompt.sourceMessageId],
+  );
 
   useEffect(() => {
     if (!activeRunId) {
       setLiveElapsedSec(0);
       return;
     }
-    const startMs = activeRun?.startedAt ?? Date.now();
+    const startMs = activeRun?.startedAt ?? activeRunStartedAt ?? Date.now();
     const update = () => {
-      setLiveElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      const now = Date.now();
+      setNowTickMs(now);
+      setLiveElapsedSec(Math.max(0, Math.floor((now - startMs) / 1000)));
     };
     update();
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
-  }, [activeRunId, activeRun?.startedAt]);
+  }, [activeRunId, activeRun?.startedAt, activeRunStartedAt]);
 
   function copyMessageText(msgId: string, text: string, tip?: string) {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -1490,6 +2346,14 @@ export default function AgentHub({ notify }: Props) {
     () => connections.find((c) => c.id === connectionId),
     [connections, connectionId],
   );
+
+  const displayConvTokenStats = useMemo(() => {
+    if (!detail) return null;
+    if (convTokenStats && convTokenStats.conversationId === detail.conversation.id) {
+      return convTokenStats;
+    }
+    return computeFallbackConversationTokenStats(detail, connections);
+  }, [detail, convTokenStats, connections]);
 
   const contextUsage = useMemo(
     () =>
@@ -1795,7 +2659,8 @@ export default function AgentHub({ notify }: Props) {
           ) : (
             <>
               <header className="ah-pane-head ah-conv-header">
-                <div className="ah-conv-header-left">
+                <div className="ah-conv-header-row">
+                  <div className="ah-conv-header-left">
                   <h2 title={detail.conversation.title}>{detail.conversation.title}</h2>
                   {detail.git.isGit && detail.git.branch && (
                     <span className="ah-tag">
@@ -1811,9 +2676,170 @@ export default function AgentHub({ notify }: Props) {
                       已绑定 · seq {activeBinding.acknowledgedSeq}
                     </span>
                   )}
+                  {displayConvTokenStats && displayConvTokenStats.totalTokens > 0 && (
+                    <Popover.Root
+                      open={tokenPopoverOpen}
+                      onOpenChange={setTokenPopoverOpen}
+                    >
+                      <Popover.Trigger asChild>
+                        <button
+                          type="button"
+                          className={`ah-header-token-pill${tokenPopoverOpen ? " active" : ""}`}
+                          aria-label={`当前会话总计消耗 ${displayConvTokenStats.totalTokens.toLocaleString()} tokens`}
+                          title="点击查看各 Agent 原生会话总 Token 消耗明细"
+                        >
+                          <Coins size={11} aria-hidden="true" />
+                          <span>
+                            总计 {formatCompactTokens(displayConvTokenStats.totalTokens)}
+                          </span>
+                          {displayConvTokenStats.agentCount > 1 && (
+                            <span className="ah-header-token-agents">
+                              · {displayConvTokenStats.agentCount} Agent
+                            </span>
+                          )}
+                        </button>
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Content
+                          className="ah-header-token-popover"
+                          side="bottom"
+                          align="start"
+                          sideOffset={8}
+                        >
+                          <div className="ah-token-pop-head">
+                            <strong>会话实际总消耗</strong>
+                            <button
+                              type="button"
+                              className="ah-choice-icon-btn"
+                              disabled={!native || loadingTokenStats}
+                              title="重新从各 Agent 原生会话拉取最新用量"
+                              aria-label="刷新会话 token 统计"
+                              onClick={() =>
+                                void loadConversationTokenStats(detail.conversation.id)
+                              }
+                            >
+                              <RefreshCw
+                                size={12}
+                                className={loadingTokenStats ? "ah-spin" : undefined}
+                              />
+                            </button>
+                          </div>
+
+                          <div className="ah-token-pop-total">
+                            <span className="ah-token-pop-num">
+                              {displayConvTokenStats.totalTokens.toLocaleString()} tokens
+                            </span>
+                            {displayConvTokenStats.totalCostUsd ? (
+                              <span className="ah-token-pop-cost">
+                                ${displayConvTokenStats.totalCostUsd.toFixed(4)}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="ah-token-pop-sub">
+                            <span>
+                              输入 {formatCompactTokens(displayConvTokenStats.totalInputTokens)}
+                            </span>
+                            {displayConvTokenStats.totalCachedTokens !== null &&
+                              displayConvTokenStats.totalCachedTokens !== undefined && (
+                                <span>
+                                  · 缓存{" "}
+                                  {formatCompactTokens(
+                                    displayConvTokenStats.totalCachedTokens,
+                                  )}
+                                  {displayConvTokenStats.totalInputTokens > 0
+                                    ? ` (${Math.min(
+                                        100,
+                                        Math.round(
+                                          (displayConvTokenStats.totalCachedTokens /
+                                            displayConvTokenStats.totalInputTokens) *
+                                            100,
+                                        ),
+                                      )}%)`
+                                    : ""}
+                                </span>
+                              )}
+                            <span>
+                              · 输出{" "}
+                              {formatCompactTokens(displayConvTokenStats.totalOutputTokens)}
+                            </span>
+                          </div>
+
+                          {displayConvTokenStats.handoffOverheadTokens > 0 && (
+                            <div className="ah-token-handoff-note">
+                              跨 Agent 切换携带上下文约{" "}
+                              {formatCompactTokens(
+                                displayConvTokenStats.handoffOverheadTokens,
+                              )}{" "}
+                              tokens（已按各原生会话实际计入总消耗）
+                            </div>
+                          )}
+
+                          <div className="ah-token-agent-list">
+                            {displayConvTokenStats.byAgent.map((agent) => {
+                              const sourceLabel =
+                                agent.source === "native_session"
+                                  ? "原生会话"
+                                  : agent.source === "run_usage"
+                                    ? "运行统计"
+                                    : "估算";
+                              const hitRate =
+                                agent.cachedInputTokens !== null &&
+                                agent.cachedInputTokens !== undefined &&
+                                agent.inputTokens > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round(
+                                        (agent.cachedInputTokens / agent.inputTokens) * 100,
+                                      ),
+                                    )
+                                  : null;
+                              return (
+                                <div
+                                  key={`${agent.connectionId}::${agent.agentType}`}
+                                  className="ah-token-agent-row"
+                                >
+                                  <div className="ah-token-agent-top">
+                                    <span className="ah-token-agent-name">
+                                      <ProviderIcon agentType={agent.agentType} size={13} />
+                                      <span>{agent.displayName}</span>
+                                      <span
+                                        className={`ah-token-source-chip src-${agent.source}`}
+                                      >
+                                        {sourceLabel}
+                                      </span>
+                                    </span>
+                                    <strong className="ah-token-agent-val">
+                                      {formatCompactTokens(agent.totalTokens)}
+                                    </strong>
+                                  </div>
+                                  <div className="ah-token-agent-meta">
+                                    <span>输入 {formatCompactTokens(agent.inputTokens)}</span>
+                                    {agent.cachedInputTokens !== null &&
+                                      agent.cachedInputTokens !== undefined && (
+                                        <span>
+                                          缓存 {formatCompactTokens(agent.cachedInputTokens)}
+                                          {hitRate !== null ? ` (${hitRate}%)` : ""}
+                                        </span>
+                                      )}
+                                    <span>输出 {formatCompactTokens(agent.outputTokens)}</span>
+                                    {agent.latestContextTokens > 0 && (
+                                      <span>
+                                        上下文 {formatCompactTokens(agent.latestContextTokens)}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </Popover.Content>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  )}
                 </div>
 
-                <div className="ah-collab-bar">
+                <div className="ah-conv-header-right">
                   <div className="ah-mode-segment" role="group" aria-label="协作模式">
                     {MODE_OPTIONS.map((opt) => (
                       <button
@@ -1827,82 +2853,88 @@ export default function AgentHub({ notify }: Props) {
                     ))}
                   </div>
 
-                  {mode === "plan_and_implement" && (
-                    <>
-                      <ModelAgentPicker
-                        variant="inline"
-                        roleBadge="执行"
-                        side="bottom"
-                        connections={connections}
-                        models={models}
-                        selectedConnectionId={execConnectionId}
-                        selectedModelId={execModelId}
-                        effort={execEffort}
-                        fastMode={execFastMode}
-                        disabled={Boolean(activeRunId)}
-                        refreshing={refreshingModels}
-                        onSelect={(next) =>
+                  <div className="ah-conv-header-actions">
+                    <button
+                      type="button"
+                      className="ah-icon-btn"
+                      title="归档会话"
+                      onClick={() => {
+                        void api
+                          .agentHubArchiveConversation(detail.conversation.id, true)
+                          .then(() => bootstrap())
+                          .catch((e) => notify(String(e)));
+                      }}
+                    >
+                      <Archive size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ah-icon-btn"
+                      title={showInspector ? "收起任务详情" : "展开任务详情"}
+                      onClick={() => setShowInspector((v) => !v)}
+                    >
+                      <PanelRight size={16} />
+                    </button>
+                  </div>
+                </div>
+                </div>
+
+                {mode === "plan_and_implement" && (
+                  <div className="ah-collab-bar" aria-label="规划并实现配置">
+                    <span className="ah-collab-bar-label">执行阶段</span>
+                    <ModelAgentPicker
+                      variant="inline"
+                      roleBadge="执行"
+                      side="bottom"
+                      connections={connections}
+                      models={models}
+                      selectedConnectionId={execConnectionId}
+                      selectedModelId={execModelId}
+                      effort={execEffort}
+                      fastMode={execFastMode}
+                      disabled={Boolean(activeRunId)}
+                      refreshing={refreshingModels}
+                      onSelect={(next) =>
+                        void persistCollabPatch({
+                          execConnectionId: next.connectionId,
+                          execModelId: next.modelId,
+                          execEffort: next.effort ?? execEffort,
+                          execFastMode: next.fastMode ?? false,
+                        })
+                      }
+                      onEffortChange={(nextEffort) =>
+                        void persistCollabPatch({ execEffort: nextEffort })
+                      }
+                      onFastChange={(nextFast) =>
+                        void persistCollabPatch({ execFastMode: nextFast })
+                      }
+                      onRefresh={() => void loadModels(true)}
+                    />
+                    <label
+                      className="ah-auto-handoff-toggle"
+                      title="开启后，规划模型输出方案将自动批准并交接给执行模型开始实现"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoHandoff}
+                        onChange={(e) =>
                           void persistCollabPatch({
-                            execConnectionId: next.connectionId,
-                            execModelId: next.modelId,
-                            execEffort: next.effort ?? execEffort,
-                            execFastMode: next.fastMode ?? false,
+                            autoHandoff: e.target.checked,
                           })
                         }
-                        onEffortChange={(nextEffort) =>
-                          void persistCollabPatch({ execEffort: nextEffort })
-                        }
-                        onFastChange={(nextFast) =>
-                          void persistCollabPatch({ execFastMode: nextFast })
-                        }
-                        onRefresh={() => void loadModels(true)}
                       />
-                      <label
-                        className="ah-auto-handoff-toggle"
-                        title="开启后，规划模型输出方案将自动批准并交接给执行模型开始实现"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={autoHandoff}
-                          onChange={(e) =>
-                            void persistCollabPatch({
-                              autoHandoff: e.target.checked,
-                            })
-                          }
-                        />
-                        <span>自动交接</span>
-                      </label>
-                    </>
-                  )}
-                </div>
-
-                <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="ah-icon-btn"
-                    title="归档会话"
-                    onClick={() => {
-                      void api
-                        .agentHubArchiveConversation(detail.conversation.id, true)
-                        .then(() => bootstrap())
-                        .catch((e) => notify(String(e)));
-                    }}
-                  >
-                    <Archive size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ah-icon-btn"
-                    title={showInspector ? "收起任务详情" : "展开任务详情"}
-                    onClick={() => setShowInspector((v) => !v)}
-                  >
-                    <PanelRight size={16} />
-                  </button>
-                </div>
+                      <span>自动交接</span>
+                    </label>
+                  </div>
+                )}
               </header>
 
-              <div className="ah-timeline">
-                <div className="ah-timeline-inner">
+              <div
+                className="ah-timeline"
+                ref={timelineRef}
+                onScroll={handleTimelineScroll}
+              >
+                <div className="ah-timeline-inner" ref={timelineInnerRef}>
                   {(() => {
                     let prevAssistantMsg: AgentHubMessage | null = null;
                     let prevAssistantRun: AgentHubRun | null = null;
@@ -1916,19 +2948,63 @@ export default function AgentHub({ notify }: Props) {
                                 (m.metadata.attachments as AgentHubAttachment[]).length > 0 && (
                                   <div className="ah-msg-attachments">
                                     {(m.metadata.attachments as AgentHubAttachment[]).map(
-                                      (att, idx) => (
-                                        <span key={att.id || idx} className="ah-msg-att-chip">
-                                          {att.isImage ? (
+                                      (att, idx) =>
+                                        att.isImage ? (
+                                          <button
+                                            key={att.id || idx}
+                                            type="button"
+                                            className="ah-msg-att-chip is-clickable"
+                                            title="点击放大查看图片"
+                                            onClick={() => {
+                                              if (att.previewUrl) {
+                                                setPreviewImage({
+                                                  src: att.previewUrl,
+                                                  alt: att.name,
+                                                });
+                                                return;
+                                              }
+                                              if (!native || !detail) return;
+                                              const key = `${detail.conversation.id}::${att.path}`;
+                                              const cached = localImageCache.get(key);
+                                              if (cached) {
+                                                setPreviewImage({
+                                                  src: cached,
+                                                  alt: att.name,
+                                                });
+                                                return;
+                                              }
+                                              void api
+                                                .agentHubReadLocalImage(
+                                                  detail.conversation.id,
+                                                  att.path,
+                                                )
+                                                .then((dataUrl) => {
+                                                  setLocalImageCache(key, dataUrl);
+                                                  setPreviewImage({
+                                                    src: dataUrl,
+                                                    alt: att.name,
+                                                  });
+                                                })
+                                                .catch((e) =>
+                                                  notify(`无法预览图片：${String(e)}`),
+                                                );
+                                            }}
+                                          >
                                             <ImageIcon size={12} />
-                                          ) : (
+                                            <span className="ah-attach-name">{att.name}</span>
+                                            <span className="muted">
+                                              {formatFileSize(att.size)}
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <span key={att.id || idx} className="ah-msg-att-chip">
                                             <FileText size={12} />
-                                          )}
-                                          <span className="ah-attach-name">{att.name}</span>
-                                          <span className="muted">
-                                            {formatFileSize(att.size)}
+                                            <span className="ah-attach-name">{att.name}</span>
+                                            <span className="muted">
+                                              {formatFileSize(att.size)}
+                                            </span>
                                           </span>
-                                        </span>
-                                      ),
+                                        ),
                                     )}
                                   </div>
                                 )}
@@ -1966,16 +3042,110 @@ export default function AgentHub({ notify }: Props) {
                                 <Pin size={13} />
                               </button>
                               {timeText && <span className="ah-msg-time">{timeText}</span>}
+                              {(() => {
+                                const userRun = userMessageRunMap.get(m.id);
+                                const inputSummary = formatUserInputTokenSummary(
+                                  userRun?.usage,
+                                  userRun?.agentType,
+                                );
+                                if (!inputSummary) return null;
+                                return (
+                                  <span
+                                    className="ah-msg-tokens"
+                                    title={inputSummary.tooltip}
+                                  >
+                                    {timeText
+                                      ? `· ${inputSummary.label}`
+                                      : inputSummary.label}
+                                  </span>
+                                );
+                              })()}
                             </div>
                           </div>
                         );
                       }
 
                       if (m.role === "system") {
+                        if (m.messageKind === "compaction") {
+                          const meta = (m.metadata || {}) as Record<string, unknown>;
+                          const ruleLabel =
+                            typeof meta.ruleLabel === "string" && meta.ruleLabel.trim()
+                              ? meta.ruleLabel.trim()
+                              : "上下文压缩";
+                          const preTokens =
+                            typeof meta.preTokens === "number" && meta.preTokens > 0
+                              ? meta.preTokens
+                              : null;
+                          const postTokens =
+                            typeof meta.postTokens === "number" && meta.postTokens > 0
+                              ? meta.postTokens
+                              : null;
+                          const expanded = Boolean(expandedCompactionMsgIds[m.id]);
+                          const tokenRange =
+                            preTokens && postTokens && postTokens < preTokens
+                              ? `${formatCompactTokens(preTokens)} → ${formatCompactTokens(postTokens)}`
+                              : postTokens
+                                ? `摘要约 ${formatCompactTokens(postTokens)}`
+                                : preTokens
+                                  ? `压缩前约 ${formatCompactTokens(preTokens)}`
+                                  : "";
+                          const dividerTitle =
+                            preTokens && postTokens && postTokens >= preTokens
+                              ? `已重置旧会话并生成摘要（原会话文本约 ${formatCompactTokens(preTokens)} tokens，摘要约 ${formatCompactTokens(postTokens)} tokens）`
+                              : undefined;
+                          return (
+                            <div key={m.id} className="ah-msg-row role-system">
+                              <div className="ah-compaction-divider">
+                                <button
+                                  type="button"
+                                  className="ah-compaction-divider-btn"
+                                  title={dividerTitle}
+                                  aria-expanded={expanded}
+                                  onClick={() =>
+                                    setExpandedCompactionMsgIds((prev) => ({
+                                      ...prev,
+                                      [m.id]: !prev[m.id],
+                                    }))
+                                  }
+                                >
+                                  <Minimize2 size={12} aria-hidden="true" />
+                                  <span>上下文已压缩 · {ruleLabel}</span>
+                                  {tokenRange && (
+                                    <span className="ah-compaction-range">
+                                      {tokenRange}
+                                    </span>
+                                  )}
+                                  {expanded ? (
+                                    <ChevronDown size={12} />
+                                  ) : (
+                                    <ChevronRight size={12} />
+                                  )}
+                                </button>
+                                {expanded && (
+                                  <div className="ah-compaction-summary">
+                                    <OrcaMarkdown
+                                      content={m.content}
+                                      conversationId={detail.conversation.id}
+                                      onPreviewImage={(src, alt) =>
+                                        setPreviewImage({ src, alt })
+                                      }
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
                         return (
                           <div key={m.id} className="ah-msg-row role-system">
                             <div className="ah-system-note">
-                              <OrcaMarkdown content={m.content} />
+                              <OrcaMarkdown
+                                content={m.content}
+                                conversationId={detail.conversation.id}
+                                onPreviewImage={(src, alt) =>
+                                  setPreviewImage({ src, alt })
+                                }
+                              />
                             </div>
                           </div>
                         );
@@ -1999,6 +3169,13 @@ export default function AgentHub({ notify }: Props) {
                         m.agentType ||
                         "Agent";
                       const runTools = m.runId ? toolsByRunId.get(m.runId) || [] : [];
+                      const runSteps = aggregateRunToolSteps(runTools);
+                      const savedThinking =
+                        typeof m.metadata?.thinking === "string"
+                          ? m.metadata.thinking.trim()
+                          : "";
+                      const hasExpandableProgress =
+                        runSteps.length > 0 || savedThinking.length > 0;
                       const toolsOpen = Boolean(m.runId && expandedRunTools[m.runId]);
                       const timeText = formatMessageTimestamp(m.createdAt);
                       const modelRaw =
@@ -2038,7 +3215,7 @@ export default function AgentHub({ notify }: Props) {
                                 size={14}
                               />
                             </span>
-                            {runTools.length > 0 && m.runId ? (
+                            {hasExpandableProgress && m.runId ? (
                               <button
                                 type="button"
                                 className="ah-work-summary-btn"
@@ -2056,7 +3233,9 @@ export default function AgentHub({ notify }: Props) {
                                     : authorName}
                                 </span>
                                 <span className="ah-work-steps-count">
-                                  · {runTools.length} 步
+                                  {runSteps.length > 0
+                                    ? `· ${runSteps.length} 步`
+                                    : "· 思考过程"}
                                 </span>
                                 {toolsOpen ? (
                                   <ChevronDown size={13} />
@@ -2082,26 +3261,79 @@ export default function AgentHub({ notify }: Props) {
                                 <span className="ah-tag stage-exec">协作实现</span>
                               )
                             )}
+                            {m.runId && compactedRunIds.has(m.runId) && (
+                              <span className="ah-compacted-badge">
+                                <Minimize2 size={10} />
+                                <span>已自动压缩</span>
+                              </span>
+                            )}
                           </div>
 
-                          {toolsOpen && runTools.length > 0 && (
+                          {toolsOpen && hasExpandableProgress && (
                             <div className="ah-run-tools-panel">
-                              {runTools.map((ev) => (
-                                <div key={ev.id} className="ah-run-tool-line">
-                                  <Terminal size={11} />
-                                  <span className="ah-run-tool-name">
-                                    {String(ev.payload.name || ev.eventType)}
-                                  </span>
-                                  <span className="ah-run-tool-phase">
-                                    {ev.eventType === "tool.completed" ? "完成" : "执行中"}
-                                  </span>
-                                </div>
-                              ))}
+                              {savedThinking && (
+                                <div className="ah-thinking-box">{savedThinking}</div>
+                              )}
+                              {runSteps.map((step) => {
+                                const stepKey = `${m.runId || m.id}:${step.id}`;
+                                const stepExpanded = Boolean(expandedStepIds[stepKey]);
+                                const preview = extractToolDetailPreview(step.detail);
+                                const stepDur =
+                                  step.endedAt && step.endedAt > step.startedAt
+                                    ? formatWorkDuration(step.endedAt - step.startedAt)
+                                    : null;
+                                return (
+                                  <div key={step.id} className="ah-step-item">
+                                    <button
+                                      type="button"
+                                      className="ah-step-toggle"
+                                      disabled={!preview}
+                                      aria-expanded={preview ? stepExpanded : undefined}
+                                      onClick={() => {
+                                        if (!preview) return;
+                                        setExpandedStepIds((prev) => ({
+                                          ...prev,
+                                          [stepKey]: !prev[stepKey],
+                                        }));
+                                      }}
+                                    >
+                                      {step.phase === "completed" ? (
+                                        <CheckCircle2 size={12} className="ah-step-icon-ok" />
+                                      ) : step.phase === "failed" ? (
+                                        <XCircle size={12} className="ah-step-icon-fail" />
+                                      ) : (
+                                        <Terminal size={12} />
+                                      )}
+                                      <span className="ah-run-tool-name">{step.name}</span>
+                                      <span className="ah-run-tool-phase">
+                                        {step.phase === "failed"
+                                          ? "失败"
+                                          : stepDur || "完成"}
+                                      </span>
+                                      {preview &&
+                                        (stepExpanded ? (
+                                          <ChevronDown size={11} />
+                                        ) : (
+                                          <ChevronRight size={11} />
+                                        ))}
+                                    </button>
+                                    {stepExpanded && preview && (
+                                      <pre className="ah-step-detail-pre">{preview}</pre>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
 
                           <div className="ah-assistant-body">
-                            <OrcaMarkdown content={m.content} />
+                            <OrcaMarkdown
+                              content={m.content}
+                              conversationId={detail.conversation.id}
+                              onPreviewImage={(src, alt) =>
+                                setPreviewImage({ src, alt })
+                              }
+                            />
                           </div>
 
                           {m.messageKind === "plan" && (() => {
@@ -2238,6 +3470,28 @@ export default function AgentHub({ notify }: Props) {
                               <Upload size={14} />
                             </button>
                             {timeText && <span className="ah-msg-time">{timeText}</span>}
+                            {(() => {
+                              const msgUsage =
+                                m.metadata?.usage && typeof m.metadata.usage === "object"
+                                  ? (m.metadata.usage as Record<string, unknown>)
+                                  : null;
+                              const tokenSummary = formatReplyTokenSummary({
+                                runUsage: currentRun?.usage,
+                                messageUsage: msgUsage,
+                                agentType: currentRun?.agentType || m.agentType,
+                                content: m.content,
+                                thinking: savedThinking,
+                              });
+                              if (!tokenSummary) return null;
+                              return (
+                                <span
+                                  className="ah-msg-tokens"
+                                  title={tokenSummary.tooltip}
+                                >
+                                  {timeText ? `· ${tokenSummary.label}` : tokenSummary.label}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </article>
                       );
@@ -2260,46 +3514,126 @@ export default function AgentHub({ notify }: Props) {
                     const activeTools = activeRunId
                       ? toolsByRunId.get(activeRunId) || []
                       : [];
-                    const activeToolsOpen = Boolean(
-                      activeRunId && expandedRunTools[activeRunId],
+                    const activeSteps = aggregateRunToolSteps(activeTools);
+                    const runningStep =
+                      [...activeSteps].reverse().find((s) => s.phase === "running") ||
+                      null;
+                    const thinkingHeadline = extractLatestThinkingHeadline(
+                      streamingThinking,
                     );
+                    const currentProgressLabel = runningStep
+                      ? runningStep.name
+                      : thinkingHeadline
+                        ? thinkingHeadline
+                        : liveActivity || "正在等待 Agent 响应…";
+                    const currentStepElapsed = runningStep
+                      ? formatWorkDuration(Math.max(0, nowTickMs - runningStep.startedAt))
+                      : null;
+                    const hasLiveDetails =
+                      activeSteps.length > 0 || streamingThinking.trim().length > 0;
+                    const showShimmerLabel = !runningStep && !streamingText;
 
                     return (
                       <>
                         {rendered}
-                        {pendingPerm && (
-                          <div className="ah-permission-card" role="alertdialog">
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              <ShieldAlert size={16} />
-                              <span>{pendingPerm.title}</span>
+                        {pendingPerm && (() => {
+                          const det = pendingPerm.detail || {};
+                          const cmdText = Array.isArray(det.command)
+                            ? det.command.join(" ")
+                            : typeof det.command === "string"
+                              ? det.command
+                              : "";
+                          const serverName =
+                            typeof det.serverName === "string" ? det.serverName : "";
+                          const toolName =
+                            typeof det.toolName === "string" && det.toolName.trim()
+                              ? det.toolName.trim()
+                              : "";
+                          const filePath =
+                            typeof det.file_path === "string" && det.file_path.trim()
+                              ? det.file_path.trim()
+                              : typeof det.path === "string" && det.path.trim()
+                                ? det.path.trim()
+                                : "";
+                          const kindLabel =
+                            typeof det.kind === "string" && det.kind.trim()
+                              ? det.kind.trim()
+                              : "";
+                          const extraLines = [
+                            toolName ? `工具：${toolName}` : "",
+                            kindLabel ? `类型：${kindLabel}` : "",
+                            cmdText ? `命令：${cmdText}` : "",
+                            filePath ? `路径：${filePath}` : "",
+                            typeof det.message === "string" && det.message.trim()
+                              ? det.message.trim()
+                              : "",
+                            typeof det.reason === "string" && det.reason.trim()
+                              ? `原因：${det.reason.trim()}`
+                              : "",
+                            serverName ? `插件：${serverName}` : "",
+                            typeof det.grantRoot === "string" && det.grantRoot.trim()
+                              ? `授权目录：${det.grantRoot.trim()}`
+                              : "",
+                            typeof det.cwd === "string" && det.cwd.trim()
+                              ? `工作目录：${det.cwd.trim()}`
+                              : "",
+                          ].filter(Boolean);
+                          return (
+                            <div className="ah-permission-card" role="alertdialog">
+                              <div className="ah-permission-main">
+                                <div className="ah-permission-title">
+                                  <ShieldAlert size={16} />
+                                  <span>{pendingPerm.title}</span>
+                                </div>
+                                {extraLines.length > 0 && (
+                                  <div className="ah-permission-detail">
+                                    {extraLines.map((line, idx) => (
+                                      <div key={idx} className="ah-permission-detail-line">
+                                        {line}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="ah-permission-actions">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void api.agentHubPermissionRespond(
+                                      pendingPerm.requestId,
+                                      "deny",
+                                    )
+                                  }
+                                >
+                                  拒绝
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void api.agentHubPermissionRespond(
+                                      pendingPerm.requestId,
+                                      "allow_session",
+                                    )
+                                  }
+                                >
+                                  本会话允许
+                                </button>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  onClick={() =>
+                                    void api.agentHubPermissionRespond(
+                                      pendingPerm.requestId,
+                                      "allow_once",
+                                    )
+                                  }
+                                >
+                                  允许一次
+                                </button>
+                              </div>
                             </div>
-                            <div style={{ display: "flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void api.agentHubPermissionRespond(
-                                    pendingPerm.requestId,
-                                    "deny",
-                                  )
-                                }
-                              >
-                                拒绝
-                              </button>
-                              <button
-                                type="button"
-                                className="primary"
-                                onClick={() =>
-                                  void api.agentHubPermissionRespond(
-                                    pendingPerm.requestId,
-                                    "allow_once",
-                                  )
-                                }
-                              >
-                                允许一次
-                              </button>
-                            </div>
-                          </div>
-                        )}
+                          );
+                        })()}
                         {(activeRunId || streamingText) && (
                           <article className="ah-msg-row role-assistant is-live">
                             {activeHandoff && (
@@ -2329,26 +3663,23 @@ export default function AgentHub({ notify }: Props) {
                                 />
                               </span>
                               <span className="ah-live-dot" aria-hidden="true" />
-                              {activeTools.length > 0 && activeRunId ? (
+                              {hasLiveDetails ? (
                                 <button
                                   type="button"
                                   className="ah-work-summary-btn"
-                                  aria-expanded={activeToolsOpen}
-                                  onClick={() =>
-                                    setExpandedRunTools((prev) => ({
-                                      ...prev,
-                                      [activeRunId]: !prev[activeRunId],
-                                    }))
-                                  }
+                                  aria-expanded={liveProgressExpanded}
+                                  onClick={() => setLiveProgressExpanded((v) => !v)}
                                 >
                                   <span>
                                     工作中 ·{" "}
                                     {formatWorkDuration(liveElapsedSec * 1000) || "0 秒"}
                                   </span>
                                   <span className="ah-work-steps-count">
-                                    · {activeTools.length} 步
+                                    {activeSteps.length > 0
+                                      ? `· ${activeSteps.length} 步`
+                                      : "· 思考中"}
                                   </span>
-                                  {activeToolsOpen ? (
+                                  {liveProgressExpanded ? (
                                     <ChevronDown size={13} />
                                   ) : (
                                     <ChevronRight size={13} />
@@ -2361,24 +3692,146 @@ export default function AgentHub({ notify }: Props) {
                                 </span>
                               )}
                             </div>
-                            {activeToolsOpen && activeTools.length > 0 && (
+
+                            {liveCompacting && (
+                              <div className="ah-compacting-banner" role="status">
+                                <Loader2 size={13} className="ah-spin" />
+                                <span className="ah-compacting-text chat-thinking-label">
+                                  正在按{" "}
+                                  {liveCompacting.ruleLabel ||
+                                    contextUsage.compactionRule.ruleLabel}{" "}
+                                  压缩上下文…
+                                </span>
+                                {liveCompacting.preTokens &&
+                                  liveCompacting.preTokens > 0 && (
+                                    <span className="ah-compacting-meta">
+                                      当前约{" "}
+                                      {formatCompactTokens(
+                                        liveCompacting.preTokens,
+                                      )}
+                                    </span>
+                                  )}
+                                <span className="ah-compacting-meta">
+                                  {formatWorkDuration(
+                                    Math.max(
+                                      0,
+                                      nowTickMs -
+                                        (liveCompacting.startedAt ??
+                                          activeRunStartedAt ??
+                                          nowTickMs),
+                                    ),
+                                  ) || "0 秒"}
+                                </span>
+                              </div>
+                            )}
+
+                            {activeRunId && !liveCompacting && (
+                              <button
+                                type="button"
+                                className="ah-progress-row"
+                                aria-expanded={hasLiveDetails ? liveProgressExpanded : undefined}
+                                onClick={() => {
+                                  if (hasLiveDetails) {
+                                    setLiveProgressExpanded((v) => !v);
+                                  }
+                                }}
+                              >
+                                {runningStep ? (
+                                  <Loader2 size={12} className="ah-spin" />
+                                ) : (
+                                  <Terminal size={12} style={{ opacity: 0.72, flexShrink: 0 }} />
+                                )}
+                                <span
+                                  className={`ah-progress-label${showShimmerLabel ? " chat-thinking-label" : ""}`}
+                                  title={currentProgressLabel}
+                                >
+                                  {currentProgressLabel}
+                                </span>
+                                {currentStepElapsed && (
+                                  <span className="ah-progress-elapsed">
+                                    {currentStepElapsed}
+                                  </span>
+                                )}
+                                {hasLiveDetails &&
+                                  (liveProgressExpanded ? (
+                                    <ChevronDown size={13} />
+                                  ) : (
+                                    <ChevronRight size={13} />
+                                  ))}
+                              </button>
+                            )}
+
+                            {liveProgressExpanded && hasLiveDetails && (
                               <div className="ah-run-tools-panel">
-                                {activeTools.map((ev) => (
-                                  <div key={ev.id} className="ah-run-tool-line">
-                                    <Terminal size={11} />
-                                    <span className="ah-run-tool-name">
-                                      {String(ev.payload.name || ev.eventType)}
-                                    </span>
-                                    <span className="ah-run-tool-phase">
-                                      {ev.eventType === "tool.completed" ? "完成" : "执行中"}
-                                    </span>
+                                {streamingThinking.trim() && (
+                                  <div className="ah-thinking-box">
+                                    {streamingThinking}
                                   </div>
-                                ))}
+                                )}
+                                {activeSteps.map((step) => {
+                                  const stepKey = `${activeRunId || "live"}:${step.id}`;
+                                  const stepExpanded = Boolean(expandedStepIds[stepKey]);
+                                  const preview = extractToolDetailPreview(step.detail);
+                                  const stepDur =
+                                    step.phase === "running"
+                                      ? formatWorkDuration(
+                                          Math.max(0, nowTickMs - step.startedAt),
+                                        )
+                                      : step.endedAt && step.endedAt > step.startedAt
+                                        ? formatWorkDuration(step.endedAt - step.startedAt)
+                                        : null;
+                                  return (
+                                    <div key={step.id} className="ah-step-item">
+                                      <button
+                                        type="button"
+                                        className="ah-step-toggle"
+                                        disabled={!preview}
+                                        aria-expanded={preview ? stepExpanded : undefined}
+                                        onClick={() => {
+                                          if (!preview) return;
+                                          setExpandedStepIds((prev) => ({
+                                            ...prev,
+                                            [stepKey]: !prev[stepKey],
+                                          }));
+                                        }}
+                                      >
+                                        {step.phase === "running" ? (
+                                          <Loader2 size={12} className="ah-spin" />
+                                        ) : step.phase === "completed" ? (
+                                          <CheckCircle2 size={12} className="ah-step-icon-ok" />
+                                        ) : (
+                                          <XCircle size={12} className="ah-step-icon-fail" />
+                                        )}
+                                        <span className="ah-run-tool-name">{step.name}</span>
+                                        <span className="ah-run-tool-phase">
+                                          {step.phase === "failed"
+                                            ? "失败"
+                                            : stepDur || (step.phase === "running" ? "执行中" : "完成")}
+                                        </span>
+                                        {preview &&
+                                          (stepExpanded ? (
+                                            <ChevronDown size={11} />
+                                          ) : (
+                                            <ChevronRight size={11} />
+                                          ))}
+                                      </button>
+                                      {stepExpanded && preview && (
+                                        <pre className="ah-step-detail-pre">{preview}</pre>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
                             {streamingText && (
                               <div className="ah-assistant-body">
-                                <OrcaMarkdown content={streamingText} />
+                                <OrcaMarkdown
+                                  content={streamingText}
+                                  conversationId={detail.conversation.id}
+                                  onPreviewImage={(src, alt) =>
+                                    setPreviewImage({ src, alt })
+                                  }
+                                />
                               </div>
                             )}
                           </article>
@@ -2386,11 +3839,161 @@ export default function AgentHub({ notify }: Props) {
                       </>
                     );
                   })()}
-                  <div ref={timelineEndRef} />
                 </div>
               </div>
 
               <div className="ah-composer">
+                {showInteractiveCard && activeInteractivePrompt && (
+                  <InteractiveChoiceCard
+                    prompt={activeInteractivePrompt}
+                    disabled={uploadingAttachment}
+                    onDismiss={() =>
+                      setDismissedPromptMsgIds((prev) => ({
+                        ...prev,
+                        [activeInteractivePrompt.sourceMessageId]: true,
+                      }))
+                    }
+                    onSubmit={(replyText) => {
+                      setDismissedPromptMsgIds((prev) => ({
+                        ...prev,
+                        [activeInteractivePrompt.sourceMessageId]: true,
+                      }));
+                      void sendMessage(undefined, replyText);
+                    }}
+                  />
+                )}
+                {activeQueue.length > 0 && (
+                  <div className="ah-queue-tray" aria-label="排队待发送消息">
+                    {activeQueue.map((item, idx) => (
+                      <div key={item.id} className="ah-queue-item">
+                        <CornerDownRight
+                          size={13}
+                          className="ah-queue-lead-icon"
+                          aria-hidden="true"
+                        />
+                        <span
+                          className="ah-queue-text"
+                          title={item.content || "（仅附件消息）"}
+                        >
+                          {item.content || "（仅附件消息）"}
+                        </span>
+                        {item.attachments.length > 0 && (
+                          <span className="ah-queue-att-badge">
+                            <FileText size={10} />
+                            {item.attachments.length}
+                          </span>
+                        )}
+                        {!activeRunId && !isInsertingActive && idx === 0 && (
+                          <span className="ah-queue-paused-tag">已暂停</span>
+                        )}
+                        <div className="ah-queue-actions">
+                          <button
+                            type="button"
+                            className="ah-queue-insert-btn"
+                            disabled={isInsertingActive}
+                            title={
+                              activeRunId
+                                ? "立即中断当前输出并发送这条消息"
+                                : "立即发送这条消息"
+                            }
+                            onClick={() => void insertQueuedMessage(item)}
+                          >
+                            <CornerDownLeft size={12} />
+                            <span>
+                              {isInsertingActive
+                                ? "插入中…"
+                                : activeRunId
+                                  ? "插入"
+                                  : "发送"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ah-queue-icon-btn danger"
+                            disabled={isInsertingActive}
+                            title="删除此条排队消息"
+                            aria-label="删除排队消息"
+                            onClick={() => removeQueuedItem(item)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                          <Popover.Root
+                            open={openQueueMenuId === item.id}
+                            onOpenChange={(open) =>
+                              setOpenQueueMenuId(open ? item.id : null)
+                            }
+                          >
+                            <Popover.Trigger asChild>
+                              <button
+                                type="button"
+                                className="ah-queue-icon-btn"
+                                disabled={isInsertingActive}
+                                title="更多操作"
+                                aria-label="排队消息更多操作"
+                              >
+                                <MoreHorizontal size={14} />
+                              </button>
+                            </Popover.Trigger>
+                            <Popover.Portal>
+                              <Popover.Content
+                                className="ah-queue-popover"
+                                side="top"
+                                align="end"
+                                sideOffset={6}
+                              >
+                                <button
+                                  type="button"
+                                  className="ah-queue-menu-item"
+                                  onClick={() => {
+                                    setOpenQueueMenuId(null);
+                                    editQueuedItem(item);
+                                  }}
+                                >
+                                  <Pencil size={12} />
+                                  <span>放回输入框编辑</span>
+                                </button>
+                                {idx > 0 && (
+                                  <button
+                                    type="button"
+                                    className="ah-queue-menu-item"
+                                    onClick={() => {
+                                      setOpenQueueMenuId(null);
+                                      updateQueuedByConv((prev) =>
+                                        moveQueuedMessageUp(
+                                          prev,
+                                          item.conversationId,
+                                          item.id,
+                                        ),
+                                      );
+                                    }}
+                                  >
+                                    <ArrowUp size={12} />
+                                    <span>上移一位</span>
+                                  </button>
+                                )}
+                                {activeQueue.length > 1 && (
+                                  <button
+                                    type="button"
+                                    className="ah-queue-menu-item danger"
+                                    onClick={() => {
+                                      setOpenQueueMenuId(null);
+                                      clearConversationQueue(
+                                        detail.conversation.id,
+                                      );
+                                    }}
+                                  >
+                                    <Trash2 size={12} />
+                                    <span>清空队列</span>
+                                  </button>
+                                )}
+                              </Popover.Content>
+                            </Popover.Portal>
+                          </Popover.Root>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -2476,7 +4079,11 @@ export default function AgentHub({ notify }: Props) {
                   <textarea
                     ref={textareaRef}
                     rows={1}
-                    placeholder="有问题尽管问，Enter 发送，Shift+Enter 换行，支持粘贴图片或拖拽文件…"
+                    placeholder={
+                      activeRunId
+                        ? "Agent 正在输出，输入内容按 Enter 加入队列等候（可随时点击「插入」立即发送）…"
+                        : "有问题尽管问，Enter 发送，Shift+Enter 换行，支持粘贴图片或拖拽文件…"
+                    }
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onPaste={(e) => {
@@ -2496,7 +4103,7 @@ export default function AgentHub({ notify }: Props) {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
-                        void sendMessage();
+                        handleComposerSubmit();
                       }
                     }}
                   />
@@ -2506,7 +4113,7 @@ export default function AgentHub({ notify }: Props) {
                       <button
                         type="button"
                         className="ah-composer-icon-btn"
-                        disabled={uploadingAttachment || Boolean(activeRunId)}
+                        disabled={uploadingAttachment}
                         title="上传文件或图片（也支持直接粘贴图片或拖拽）"
                         aria-label="上传文件或图片"
                         onClick={() => void attachFromDialog()}
@@ -2519,14 +4126,31 @@ export default function AgentHub({ notify }: Props) {
                         onOpenChange={setPermPopoverOpen}
                       >
                         <Popover.Trigger asChild>
-                          <button
-                            type="button"
-                            className={`ah-composer-icon-btn${permPopoverOpen ? " active" : ""}`}
-                            title="执行权限与协作模式"
-                            aria-label="执行权限与协作模式"
-                          >
-                            <SlidersHorizontal size={15} />
-                          </button>
+                          {(() => {
+                            const activePerm =
+                              PERM_MENU_ITEMS.find((p) => p.value === permMode) ||
+                              PERM_MENU_ITEMS[0];
+                            const TriggerIcon =
+                              activePerm.value === "default"
+                                ? Hand
+                                : activePerm.value === "acceptEdits"
+                                  ? ShieldCheck
+                                  : activePerm.value === "bypassPermissions"
+                                    ? ShieldAlert
+                                    : Eye;
+                            return (
+                              <button
+                                type="button"
+                                className={`ah-perm-trigger${permPopoverOpen ? " active" : ""}${activePerm.danger ? " is-danger" : ""}`}
+                                title="切换执行权限与协作模式"
+                                aria-label={`当前权限：${activePerm.label}，点击切换`}
+                              >
+                                <TriggerIcon size={13} />
+                                <span>{activePerm.label}</span>
+                                <ChevronDown size={11} />
+                              </button>
+                            );
+                          })()}
                         </Popover.Trigger>
                         <Popover.Portal>
                           <Popover.Content
@@ -2556,6 +4180,17 @@ export default function AgentHub({ notify }: Props) {
                                     onClick={() => {
                                       setPermMode(item.value);
                                       setPermPopoverOpen(false);
+                                      const nextPrefs: AgentHubUsagePreferences = {
+                                        ...usagePrefsRef.current,
+                                        defaultPermissionMode: item.value,
+                                      };
+                                      usagePrefsRef.current = nextPrefs;
+                                      setUsagePrefs(nextPrefs);
+                                      if (native) {
+                                        void api
+                                          .agentHubUsagePreferencesSave(nextPrefs)
+                                          .catch(() => {});
+                                      }
                                     }}
                                   >
                                     <span className="ah-perm-item-main">
@@ -2589,18 +4224,9 @@ export default function AgentHub({ notify }: Props) {
                         </Popover.Portal>
                       </Popover.Root>
 
-                      {(permMode !== "default" || mode !== "direct") && (
+                      {mode !== "direct" && (
                         <span className="ah-composer-mode-hint">
-                          {[
-                            mode !== "direct"
-                              ? MODE_OPTIONS.find((m) => m.value === mode)?.label
-                              : "",
-                            permMode !== "default"
-                              ? PERM_MENU_ITEMS.find((p) => p.value === permMode)?.label
-                              : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
+                          {MODE_OPTIONS.find((m) => m.value === mode)?.label}
                         </span>
                       )}
                     </div>
@@ -2634,7 +4260,7 @@ export default function AgentHub({ notify }: Props) {
                         <Popover.Trigger asChild>
                           <button
                             type="button"
-                            className={`ah-context-ring-btn ${contextPopoverOpen ? "active" : ""}`}
+                            className={`ah-context-ring-btn ${contextPopoverOpen ? "active" : ""}${liveCompacting ? " is-compacting" : ""}`}
                             aria-label={`当前会话上下文 ${contextUsage.usedText}/${contextUsage.maxText} (${contextUsage.percent}%)`}
                             onMouseEnter={openContextPopoverHover}
                             onMouseLeave={closeContextPopoverHover}
@@ -2692,23 +4318,73 @@ export default function AgentHub({ notify }: Props) {
                                 className={`ah-context-bar-fill ${contextToneClass}`}
                                 style={{ width: `${contextUsage.percent}%` }}
                               />
+                              <span
+                                className="ah-context-threshold-mark"
+                                style={{
+                                  left: `${contextUsage.compactionRule.thresholdPercent}%`,
+                                }}
+                                title={`自动压缩阈值约 ${contextUsage.compactionRule.thresholdPercent}%`}
+                              />
                             </div>
                             <span className="ah-context-note">
                               {contextUsage.sourceNote}
                             </span>
+                            <div className="ah-context-rule-row">
+                              <span className="ah-context-rule-label">
+                                {contextUsage.compactionRule.ruleLabel}
+                              </span>
+                              <span className="ah-context-rule-meta">
+                                约 {contextUsage.compactionRule.thresholdPercent}%（
+                                {formatCompactTokens(
+                                  contextUsage.compactionRule.thresholdTokens,
+                                )}
+                                ）触发
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="ah-context-compact-btn"
+                              disabled={
+                                !native ||
+                                Boolean(activeRunId) ||
+                                (detail?.messages.length ?? 0) < 2
+                              }
+                              onClick={() => void handleCompactContext()}
+                            >
+                              <Minimize2 size={12} />
+                              <span>
+                                {liveCompacting
+                                  ? "正在压缩上下文…"
+                                  : "立即压缩上下文"}
+                              </span>
+                            </button>
                           </Popover.Content>
                         </Popover.Portal>
                       </Popover.Root>
                       {activeRunId ? (
-                        <button
-                          type="button"
-                          className="ah-send-circle stop"
-                          onClick={() => void stopRun()}
-                          title="停止当前运行"
-                          aria-label="停止当前运行"
-                        >
-                          <Square size={12} fill="currentColor" />
-                        </button>
+                        <>
+                          {(input.trim().length > 0 || attachments.length > 0) && (
+                            <button
+                              type="button"
+                              className="ah-send-circle"
+                              disabled={uploadingAttachment}
+                              onClick={handleComposerSubmit}
+                              title="加入队列等候（Enter）"
+                              aria-label="加入发送队列"
+                            >
+                              <ArrowUp size={16} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ah-send-circle stop"
+                            onClick={() => void stopRun()}
+                            title="停止当前运行（不会自动发送队列消息）"
+                            aria-label="停止当前运行"
+                          >
+                            <Square size={12} fill="currentColor" />
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -2717,7 +4393,7 @@ export default function AgentHub({ notify }: Props) {
                             (!input.trim() && attachments.length === 0) ||
                             uploadingAttachment
                           }
-                          onClick={() => void sendMessage()}
+                          onClick={handleComposerSubmit}
                           title="发送（Enter）"
                           aria-label="发送消息"
                         >
@@ -2732,132 +4408,246 @@ export default function AgentHub({ notify }: Props) {
           )}
         </section>
 
-        {/* 右栏：可折叠任务信息与接力链 */}
+        {/* 右栏：可折叠变更文件树与任务信息 */}
         {showInspector && detail && (
-          <aside className="ah-inspector" aria-label="任务信息">
-            <div className="ah-pane-head">
-              <h3>任务信息</h3>
+          <aside className="ah-inspector" aria-label="变更与任务信息">
+            <div className="ah-inspector-tabs" role="tablist" aria-label="右侧栏视图">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === "changes"}
+                className={`ah-inspector-tab${inspectorTab === "changes" ? " active" : ""}`}
+                onClick={() => setInspectorTab("changes")}
+              >
+                <span>变更</span>
+                {detail.git.isGit && gitFiles.length > 0 && (
+                  <span className="ah-inspector-tab-count">{gitFiles.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === "info"}
+                className={`ah-inspector-tab${inspectorTab === "info" ? " active" : ""}`}
+                onClick={() => setInspectorTab("info")}
+              >
+                <span>任务</span>
+                {(detail.conversation.pinnedConstraints.length > 0 ||
+                  Boolean(detail.conversation.acceptedPlanMd)) && (
+                  <span className="ah-inspector-tab-dot" aria-hidden="true" />
+                )}
+              </button>
             </div>
-            <div className="ah-inspector-scroll">
-              <div className="ah-inspector-section">
-                <h4>硬约束（L1 必带）</h4>
-                {detail.conversation.pinnedConstraints.length === 0 ? (
-                  <p className="muted" style={{ fontSize: 12 }}>
-                    点击消息下方的「钉选为约束」后，跨工具接力将强制带上。
-                  </p>
-                ) : (
-                  detail.conversation.pinnedConstraints.map((c) => (
-                    <div
-                      key={c.id}
-                      className="ah-inspector-box"
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        gap: 6,
-                        marginBottom: 6,
-                      }}
-                    >
-                      <span>{c.text}</span>
-                      <button
-                        type="button"
-                        className="ah-icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        onClick={() =>
-                          void api
-                            .agentHubUnpinConstraint(detail.conversation.id, c.id)
-                            .then(() => loadDetail(detail.conversation.id))
-                        }
-                      >
-                        <PinOff size={12} />
-                      </button>
+
+            {inspectorTab === "changes" ? (
+              <div className="ah-git-pane">
+                {detail.git.isGit ? (
+                  <>
+                    <div className="ah-git-pane-head">
+                      <div className="ah-git-pane-branch" title={`HEAD: ${detail.git.head || "-"}`}>
+                        <GitBranch size={12} />
+                        <span>{detail.git.branch || "-"}</span>
+                        {detail.git.head && (
+                          <code className="ah-git-pane-sha">{detail.git.head}</code>
+                        )}
+                      </div>
+                      <div className="ah-git-pane-actions">
+                        {gitDirPaths.length > 0 && (
+                          <button
+                            type="button"
+                            className="ah-icon-btn ah-git-icon-btn"
+                            title={gitAllCollapsed ? "展开全部目录" : "折叠全部目录"}
+                            onClick={() =>
+                              setCollapsedGitDirs(
+                                gitAllCollapsed ? new Set() : new Set(gitDirPaths),
+                              )
+                            }
+                          >
+                            {gitAllCollapsed ? (
+                              <ChevronsUpDown size={13} />
+                            ) : (
+                              <ChevronsDownUp size={13} />
+                            )}
+                          </button>
+                        )}
+                        {gitFiles.length > 0 && (
+                          <button
+                            type="button"
+                            className="ah-icon-btn ah-git-icon-btn"
+                            title="大屏查看代码变更"
+                            onClick={() => setDiffModalPath(gitFiles[0].path)}
+                          >
+                            <Maximize2 size={12} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ah-icon-btn ah-git-icon-btn"
+                          title="刷新 Git 变更"
+                          disabled={refreshingGit}
+                          onClick={() => {
+                            setRefreshingGit(true);
+                            void loadDetail(detail.conversation.id).finally(() =>
+                              setRefreshingGit(false),
+                            );
+                          }}
+                        >
+                          <RefreshCw
+                            size={12}
+                            className={refreshingGit ? "ah-spin" : undefined}
+                          />
+                        </button>
+                      </div>
                     </div>
-                  ))
+
+                    <div className="ah-git-pane-stats">
+                      <span>{gitFiles.length} 个变更文件</span>
+                      <span className="ah-git-pane-stats-nums">
+                        <span className="ah-git-stat-add">+{gitTotalAdd}</span>
+                        <span className="ah-git-stat-del">-{gitTotalDel}</span>
+                      </span>
+                    </div>
+
+                    <div className="ah-inspector-scroll ah-git-tree-scroll">
+                      {gitFiles.length === 0 ? (
+                        <div className="ah-git-empty">当前工作区干净，暂无未提交变更</div>
+                      ) : (
+                        <GitFileTree
+                          nodes={gitTree}
+                          collapsedDirs={collapsedGitDirs}
+                          selectedPath={diffModalPath}
+                          onToggleDir={(dirPath) =>
+                            setCollapsedGitDirs((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(dirPath)) next.delete(dirPath);
+                              else next.add(dirPath);
+                              return next;
+                            })
+                          }
+                          onSelectFile={(path) => setDiffModalPath(path)}
+                        />
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="ah-git-empty">非 Git 仓库目录</div>
                 )}
               </div>
-
-              {detail.conversation.acceptedPlanMd && (
+            ) : (
+              <div className="ah-inspector-scroll">
                 <div className="ah-inspector-section">
-                  <h4>已批准方案（v{detail.conversation.acceptedPlanVersion}）</h4>
-                  <div className="ah-inspector-box">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {detail.conversation.acceptedPlanMd}
-                    </ReactMarkdown>
-                  </div>
-                </div>
-              )}
-
-              <div className="ah-inspector-section">
-                <h4>Git 现场</h4>
-                <div className="ah-inspector-box">
-                  {detail.git.isGit ? (
-                    <>
-                      <div>
-                        分支：{detail.git.branch || "-"} · HEAD：{detail.git.head || "-"}
-                      </div>
-                      {detail.git.diffStat && (
-                        <pre style={{ margin: "6px 0 0", fontSize: 11, whiteSpace: "pre-wrap" }}>
-                          {detail.git.diffStat}
-                        </pre>
-                      )}
-                    </>
+                  <h4>硬约束（L1 必带）</h4>
+                  {detail.conversation.pinnedConstraints.length === 0 ? (
+                    <p className="muted" style={{ fontSize: 12 }}>
+                      点击消息下方的「钉选为约束」后，跨工具接力将强制带上。
+                    </p>
                   ) : (
-                    <span className="muted">非 Git 仓库目录</span>
+                    detail.conversation.pinnedConstraints.map((c) => (
+                      <div
+                        key={c.id}
+                        className="ah-inspector-box"
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <span>{c.text}</span>
+                        <button
+                          type="button"
+                          className="ah-icon-btn"
+                          style={{ width: 20, height: 20 }}
+                          onClick={() =>
+                            void api
+                              .agentHubUnpinConstraint(detail.conversation.id, c.id)
+                              .then(() => loadDetail(detail.conversation.id))
+                          }
+                        >
+                          <PinOff size={12} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {detail.conversation.acceptedPlanMd && (
+                  <div className="ah-inspector-section">
+                    <h4>已批准方案（v{detail.conversation.acceptedPlanVersion}）</h4>
+                    <div className="ah-inspector-box">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {detail.conversation.acceptedPlanMd}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
+                )}
+
+                {(detail.project.workspaceRoots?.length ?? 0) > 1 && (
+                  <div className="ah-inspector-section">
+                    <h4>源文件夹（{detail.project.workspaceRoots.length}）</h4>
+                    <div className="ah-inspector-box ah-inspector-folders">
+                      {detail.project.workspaceRoots.map((dir, idx) => (
+                        <div
+                          key={dir}
+                          className="ah-inspector-folder-row"
+                          title={dir}
+                        >
+                          <Folder size={12} />
+                          <span className="ah-inspector-folder-name">
+                            {extractFolderName(dir) || dir}
+                          </span>
+                          <span className="ah-folder-badge">
+                            {idx === 0 ? "主目录" : "附加"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="ah-inspector-section">
+                  <h4>原生会话接力链</h4>
+                  {detail.bindings.length === 0 ? (
+                    <p className="muted" style={{ fontSize: 12 }}>
+                      尚未建立原生会话绑定
+                    </p>
+                  ) : (
+                    detail.bindings.map((b) => (
+                      <div
+                        key={b.id}
+                        className="ah-inspector-box"
+                        style={{ marginBottom: 6 }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <ProviderIcon agentType={b.connectionId} size={13} />
+                          <strong>{b.connectionId}</strong>
+                          <span className="ah-tag">gen {b.generation}</span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                          ID: {b.nativeSessionId.slice(0, 18)}… · 水位 {b.acknowledgedSeq}
+                        </div>
+                      </div>
+                    ))
                   )}
                 </div>
               </div>
-
-              {(detail.project.workspaceRoots?.length ?? 0) > 1 && (
-                <div className="ah-inspector-section">
-                  <h4>源文件夹（{detail.project.workspaceRoots.length}）</h4>
-                  <div className="ah-inspector-box ah-inspector-folders">
-                    {detail.project.workspaceRoots.map((dir, idx) => (
-                      <div
-                        key={dir}
-                        className="ah-inspector-folder-row"
-                        title={dir}
-                      >
-                        <Folder size={12} />
-                        <span className="ah-inspector-folder-name">
-                          {extractFolderName(dir) || dir}
-                        </span>
-                        <span className="ah-folder-badge">
-                          {idx === 0 ? "主目录" : "附加"}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="ah-inspector-section">
-                <h4>原生会话接力链</h4>
-                {detail.bindings.length === 0 ? (
-                  <p className="muted" style={{ fontSize: 12 }}>
-                    尚未建立原生会话绑定
-                  </p>
-                ) : (
-                  detail.bindings.map((b) => (
-                    <div
-                      key={b.id}
-                      className="ah-inspector-box"
-                      style={{ marginBottom: 6 }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <ProviderIcon agentType={b.connectionId} size={13} />
-                        <strong>{b.connectionId}</strong>
-                        <span className="ah-tag">gen {b.generation}</span>
-                      </div>
-                      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-                        ID: {b.nativeSessionId.slice(0, 18)}… · 水位 {b.acknowledgedSeq}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
+            )}
           </aside>
         )}
       </div>
+
+      {diffModalPath && detail && (
+        <GitDiffModal
+          conversationId={detail.conversation.id}
+          git={detail.git}
+          selectedPath={diffModalPath}
+          onSelectPath={(path) => setDiffModalPath(path)}
+          onRefreshGit={async () => {
+            await loadDetail(detail.conversation.id);
+          }}
+          onClose={() => setDiffModalPath(null)}
+        />
+      )}
 
       {/* 底部紧凑用量条（若已固定到全局状态栏则不在页内重复渲染） */}
       {!usagePrefs.showInGlobalStatusbar && (
@@ -3355,6 +5145,14 @@ export default function AgentHub({ notify }: Props) {
           })(),
           document.body,
         )}
+      {previewImage && (
+        <ImageViewer
+          src={previewImage.src}
+          title={previewImage.alt || "图片预览"}
+          alt={previewImage.alt || "图片放大预览"}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
     </div>
   );
 }

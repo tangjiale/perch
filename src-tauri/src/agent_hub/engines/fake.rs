@@ -14,6 +14,8 @@ pub fn run_fake_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engin
         .unwrap_or_else(|| format!("fake-{}-{}", req.agent_type, uuid::Uuid::now_v7()));
     res.native_session_id = Some(sid.clone());
     cb.on_native_session(&sid);
+    cb.on_activity("正在思考…");
+    cb.on_thinking("先检查工作区与输入上下文。");
     cb.on_tool(
         "started",
         "fake_inspect",
@@ -38,6 +40,7 @@ pub fn run_fake_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engin
         Some("fake:tool:done:1"),
     );
     res.final_text = reply;
+    res.thinking_text = "先检查工作区与输入上下文。".into();
     res.actual_model = req.model_id.clone().or_else(|| Some("fake-model".into()));
     res.usage_json = Some(json!({"inputTokens": 120, "outputTokens": 48}));
     res

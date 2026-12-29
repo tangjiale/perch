@@ -22,6 +22,10 @@ struct InnerState {
     by_run: HashMap<String, ActiveRunHandle>,
     // 仅保留正在生成的正文，用于切换会话及移动端重连。完成后以消息表为准。
     live_text: HashMap<String, (i64, String)>,
+    // 仅保留正在生成的思考流与当前活动摘要，完成后以消息/事件表为准。
+    live_thinking: HashMap<String, (i64, String)>,
+    live_activity: HashMap<String, String>,
+    live_compacting: HashMap<String, serde_json::Value>,
     /// 内存单写者工作树锁：canonical_root -> run_id
     workspace_writers: HashMap<PathBuf, String>,
     /// 一次性权限审批等待通道：request_id -> Sender<decision>
@@ -53,6 +57,49 @@ impl AgentHubManager {
         (Some(handle.run_id.clone()), seq, text)
     }
 
+    pub fn append_thinking(&self, run: &str, delta: &str) -> i64 {
+        let Ok(mut guard) = self.inner.lock() else { return 0 };
+        if !guard.by_run.contains_key(run) { return 0; }
+        let (seq, text) = guard.live_thinking.entry(run.to_owned()).or_default();
+        *seq += 1;
+        if text.len() + delta.len() <= 256 * 1024 {
+            text.push_str(delta);
+        }
+        *seq
+    }
+
+    pub fn set_activity(&self, run: &str, summary: &str) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        if !guard.by_run.contains_key(run) { return; }
+        guard.live_activity.insert(run.to_owned(), summary.to_owned());
+    }
+
+    pub fn live_progress_snapshot(&self, conversation: &str) -> (i64, String, Option<String>) {
+        let Ok(guard) = self.inner.lock() else { return Default::default() };
+        let Some(handle) = guard.by_conversation.get(conversation) else { return Default::default() };
+        let (seq, thinking) = guard.live_thinking.get(&handle.run_id).cloned().unwrap_or_default();
+        let activity = guard.live_activity.get(&handle.run_id).cloned();
+        (seq, thinking, activity)
+    }
+
+    pub fn set_compacting(&self, run: &str, state: Option<serde_json::Value>) {
+        let Ok(mut guard) = self.inner.lock() else { return };
+        if !guard.by_run.contains_key(run) {
+            return;
+        }
+        if let Some(val) = state {
+            guard.live_compacting.insert(run.to_owned(), val);
+        } else {
+            guard.live_compacting.remove(run);
+        }
+    }
+
+    pub fn live_compacting_snapshot(&self, conversation: &str) -> Option<serde_json::Value> {
+        let guard = self.inner.lock().ok()?;
+        let handle = guard.by_conversation.get(conversation)?;
+        guard.live_compacting.get(&handle.run_id).cloned()
+    }
+
     pub fn try_register_run(
         &self,
         handle: ActiveRunHandle,
@@ -82,6 +129,9 @@ impl AgentHubManager {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(handle) = guard.by_run.remove(run_id) {
                 guard.live_text.remove(run_id);
+                guard.live_thinking.remove(run_id);
+                guard.live_activity.remove(run_id);
+                guard.live_compacting.remove(run_id);
                 guard.by_conversation.remove(&handle.conversation_id);
                 if let Some(ref key) = handle.workspace_lock_key {
                     if guard.workspace_writers.get(key).map(String::as_str) == Some(run_id) {

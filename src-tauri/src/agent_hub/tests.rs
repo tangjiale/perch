@@ -31,6 +31,8 @@ impl EngineCallbacks for RecordingCallbacks {
     fn on_delta(&self, text: &str) {
         self.deltas.lock().unwrap().push(text.to_string());
     }
+    fn on_thinking(&self, _text: &str) {}
+    fn on_activity(&self, _summary: &str) {}
     fn on_tool(&self, phase: &str, name: &str, _detail: &serde_json::Value, _dedup: Option<&str>) {
         self.tools.lock().unwrap().push(format!("{phase}:{name}"));
     }
@@ -62,9 +64,14 @@ fn schema_22_backup_excludes_agent_hub_events_and_restarts_mark_uncertain() {
     assert!(conns.iter().any(|c| c.id == "codex" && c.kind == "executor"));
     assert!(conns.iter().any(|c| c.id == "claude" && c.kind == "executor"));
     assert!(conns.iter().any(|c| c.id == "grok" && c.kind == "executor"));
+    assert!(conns.iter().any(|c| c.id == "kimi" && c.kind == "executor"));
+    assert!(conns.iter().any(|c| c.id == "pi" && c.kind == "executor"));
     assert!(conns
         .iter()
         .any(|c| c.id == "glm_coding_plan" && c.kind == "usage_only"));
+    assert!(conns
+        .iter()
+        .any(|c| c.id == "minimax" && c.kind == "usage_only" && c.host_connection_id.as_deref() == Some("claude")));
     assert!(conns
         .iter()
         .any(|c| c.id == "deepseek_api" && c.host_connection_id.as_deref() == Some("dsh")));
@@ -96,11 +103,13 @@ fn schema_22_backup_excludes_agent_hub_events_and_restarts_mark_uncertain() {
             default_exec_effort: Some("low".into()),
             default_exec_fast_mode: true,
             default_auto_handoff: false,
+            default_permission_mode: "invalid_mode".into(),
         },
     )
     .unwrap();
     assert!(saved_prefs.show_in_global_statusbar);
     assert_eq!(saved_prefs.auto_refresh_minutes, 15);
+    assert_eq!(saved_prefs.default_permission_mode, "default");
     assert_eq!(saved_prefs.default_connection_id, None);
     assert_eq!(saved_prefs.default_model_id, None);
     assert!(!saved_prefs.default_fast_mode);
@@ -121,10 +130,12 @@ fn schema_22_backup_excludes_agent_hub_events_and_restarts_mark_uncertain() {
             default_exec_effort: Some("medium".into()),
             default_exec_fast_mode: false,
             default_auto_handoff: true,
+            default_permission_mode: "bypassPermissions".into(),
         },
     )
     .unwrap();
     assert_eq!(saved_prefs2.auto_refresh_minutes, 30);
+    assert_eq!(saved_prefs2.default_permission_mode, "bypassPermissions");
     assert_eq!(saved_prefs2.default_connection_id.as_deref(), Some("codex"));
     assert_eq!(saved_prefs2.default_model_id.as_deref(), Some("gpt-6.3-astra"));
     assert!(saved_prefs2.default_fast_mode);
@@ -135,6 +146,7 @@ fn schema_22_backup_excludes_agent_hub_events_and_restarts_mark_uncertain() {
 
     let proj = store::upsert_project(&store, ws.path().to_str().unwrap(), Some("demo"), None).unwrap();
     let conv = store::create_conversation(&store, &proj.id, "功能开发", Some("实现收藏"), Some("direct"), Some("codex"), None, Some("high"), Some(true), Some("claude"), Some("claude-sonnet-4"), Some("medium"), Some(false), Some(true)).unwrap();
+    assert_eq!(conv.permission_mode, "bypassPermissions");
     assert_eq!(conv.active_effort.as_deref(), Some("high"));
     assert!(conv.active_fast_mode);
     assert_eq!(conv.exec_connection_id.as_deref(), Some("claude"));
@@ -492,6 +504,9 @@ fn context_handoff_resume_and_secret_masking_work_deterministically() {
         head: Some("abc1234".into()),
         status_short: "M src/main.tsx".into(),
         diff_stat: "1 file changed".into(),
+        files: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
     };
     let constraints = vec![AgentHubConstraint {
         id: "c1".into(),
@@ -541,6 +556,8 @@ fn context_handoff_resume_and_secret_masking_work_deterministically() {
         &history,
         "开始实现，密钥 sk-1234567890abcdefghijklmnop",
         "claude",
+        "claude",
+        Some("claude-sonnet-4-6"),
         0,
         false,
         "implementing",
@@ -567,6 +584,8 @@ fn context_handoff_resume_and_secret_masking_work_deterministically() {
         &history,
         "补充单测",
         "codex",
+        "codex",
+        Some("gpt-6.3-astra"),
         2,
         true,
         "implementing",
@@ -824,4 +843,1099 @@ fn models_cache_roundtrip_in_settings_store() {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "gpt-6.3-astra");
     assert!(loaded[0].supports_fast);
+}
+
+#[test]
+fn tool_label_and_reasoning_headline_helpers_format_cleanly() {
+    use super::engines::{extract_reasoning_headline, extract_tool_call_id, format_tool_label};
+
+    assert_eq!(
+        format_tool_label(
+            "command_execution",
+            &json!({"id": "c1", "command": "/bin/zsh -lc 'git status --short'"})
+        ),
+        "执行命令: git status --short"
+    );
+    assert_eq!(
+        format_tool_label(
+            "file_change",
+            &json!({"changes": [{"path": "/repo/src/a.ts"}, {"path": "/repo/src/b.ts"}]})
+        ),
+        "修改 2 个文件: a.ts, b.ts"
+    );
+    assert_eq!(
+        format_tool_label("Read", &json!({"input": {"file_path": "/repo/README.md"}})),
+        "读取文件: README.md"
+    );
+    assert_eq!(
+        format_tool_label(
+            "mcp_tool_call",
+            &json!({"server": "perch", "tool": "zentao_get_bug"})
+        ),
+        "MCP: perch/zentao_get_bug"
+    );
+    assert_eq!(
+        format_tool_label(
+            "todo_list",
+            &json!({"items": [{"completed": true}, {"completed": false}]})
+        ),
+        "更新任务清单 (1/2)"
+    );
+    assert_eq!(
+        extract_tool_call_id(&json!({"tool_use_id": "tu-1"})).as_deref(),
+        Some("tu-1")
+    );
+    assert_eq!(
+        extract_reasoning_headline("First paragraph\n\n**Checking git status**\nMore detail")
+            .as_deref(),
+        Some("Checking git status")
+    );
+    assert_eq!(
+        extract_reasoning_headline("正在核对后端引擎事件流").as_deref(),
+        Some("正在核对后端引擎事件流")
+    );
+}
+
+#[test]
+fn runtime_live_progress_snapshot_tracks_and_clears_thinking_and_activity() {
+    use super::runtime::{ActiveRunHandle, AgentHubManager};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::Arc;
+
+    let mgr = AgentHubManager::default();
+    let handle = ActiveRunHandle {
+        run_id: "r-prog".into(),
+        conversation_id: "c-prog".into(),
+        workspace_lock_key: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pid: Arc::new(AtomicU32::new(0)),
+    };
+    mgr.try_register_run(handle).unwrap();
+    assert_eq!(mgr.append_thinking("r-prog", "第一步"), 1);
+    assert_eq!(mgr.append_thinking("r-prog", "，检查代码"), 2);
+    mgr.set_activity("r-prog", "执行命令: cargo test");
+
+    let (seq, thinking, activity) = mgr.live_progress_snapshot("c-prog");
+    assert_eq!(seq, 2);
+    assert_eq!(thinking, "第一步，检查代码");
+    assert_eq!(activity.as_deref(), Some("执行命令: cargo test"));
+
+    mgr.release_run("r-prog");
+    let (seq2, thinking2, activity2) = mgr.live_progress_snapshot("c-prog");
+    assert_eq!(seq2, 0);
+    assert!(thinking2.is_empty());
+    assert!(activity2.is_none());
+}
+
+#[test]
+fn compaction_rules_checkpoint_handoff_and_supersede_bindings() {
+    use super::context::CompactionRule;
+    use super::runtime::{ActiveRunHandle, AgentHubManager};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::Arc;
+
+    // 1) 不同 Agent 拥有差异化的压缩规则与预算
+    let codex_rule = CompactionRule::for_agent("codex", Some("gpt-6.3-astra"));
+    let agy_rule = CompactionRule::for_agent("antigravity", Some("gemini-4-pro"));
+    let dsh_rule = CompactionRule::for_agent("dsh", Some("deepseek-v4-pro"));
+    let claude_rule = CompactionRule::for_agent("claude", Some("claude-sonnet-4-6"));
+    assert_eq!(codex_rule.auto_threshold_percent, 90);
+    assert_eq!(agy_rule.auto_threshold_percent, 50);
+    assert!(dsh_rule.handoff_budget_chars < codex_rule.handoff_budget_chars);
+    assert!(claude_rule.native_slash_compact);
+
+    // 2) 非 resume 交接路径优先注入最新 compaction 摘要，仅带其后对话
+    let git = AgentHubGitSnapshot {
+        is_git: false,
+        branch: None,
+        head: None,
+        status_short: String::new(),
+        diff_stat: String::new(),
+        files: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
+    };
+    let history = vec![
+        AgentHubMessage {
+            id: "m1".into(),
+            conversation_id: "c1".into(),
+            seq: 1,
+            role: "user".into(),
+            connection_id: None,
+            agent_type: None,
+            run_id: None,
+            content: "很久以前的旧消息".into(),
+            message_kind: "text".into(),
+            metadata: json!({}),
+            created_at: 1,
+        },
+        AgentHubMessage {
+            id: "m2".into(),
+            conversation_id: "c1".into(),
+            seq: 2,
+            role: "system".into(),
+            connection_id: Some("codex".into()),
+            agent_type: Some("codex".into()),
+            run_id: None,
+            content: "摘要：已完成数据库表与接口".into(),
+            message_kind: "compaction".into(),
+            metadata: json!({ "preTokens": 120000, "postTokens": 1200 }),
+            created_at: 2,
+        },
+        AgentHubMessage {
+            id: "m3".into(),
+            conversation_id: "c1".into(),
+            seq: 3,
+            role: "user".into(),
+            connection_id: None,
+            agent_type: None,
+            run_id: None,
+            content: "继续补齐前端UI".into(),
+            message_kind: "text".into(),
+            metadata: json!({}),
+            created_at: 3,
+        },
+    ];
+    let env = build_dispatch_prompt(
+        "c1",
+        "完善压缩能力",
+        &[],
+        None,
+        0,
+        &git,
+        &[],
+        &history,
+        "开始验证",
+        "dsh",
+        "dsh",
+        Some("deepseek-v4-pro"),
+        0,
+        false,
+        "implementing",
+    );
+    assert!(env.prompt.contains("上下文压缩摘要（seq 2）"));
+    assert!(env.prompt.contains("继续补齐前端UI"));
+    assert!(!env.prompt.contains("很久以前的旧消息"));
+    assert_eq!(env.handoff_json["hasCompactionSummary"], json!(true));
+    assert_eq!(env.handoff_json["compactionRule"], json!("DeepSeek 紧凑压缩"));
+
+    // 3) live_compacting 快照写入与释放清理
+    let mgr = AgentHubManager::default();
+    mgr.try_register_run(ActiveRunHandle {
+        run_id: "r-cmp".into(),
+        conversation_id: "c-cmp".into(),
+        workspace_lock_key: None,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pid: Arc::new(AtomicU32::new(0)),
+    })
+    .unwrap();
+    mgr.set_compacting("r-cmp", Some(json!({ "ruleLabel": "Codex 自动压缩" })));
+    assert_eq!(
+        mgr.live_compacting_snapshot("c-cmp")
+            .and_then(|v| v.get("ruleLabel").and_then(|x| x.as_str()).map(str::to_string))
+            .as_deref(),
+        Some("Codex 自动压缩")
+    );
+    mgr.release_run("r-cmp");
+    assert!(mgr.live_compacting_snapshot("c-cmp").is_none());
+
+    // 4) supersede_active_bindings 将旧绑定置为 superseded
+    let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let store = Store::open_at(dir.path().to_path_buf()).unwrap();
+    let proj = store::upsert_project(&store, &ws.path().to_string_lossy(), Some("test"), None).unwrap();
+    let conv = store::create_conversation(&store, &proj.id, "c", None, None, None, None, None, None, None, None, None, None, None).unwrap();
+    store::upsert_native_binding(&store, &conv.id, "codex", &conv.workspace_path, "sid-old", None, 1, 1).unwrap();
+    assert!(store::get_active_binding(&store, &conv.id, "codex", &conv.workspace_path).unwrap().is_some());
+    assert_eq!(store::supersede_active_bindings(&store, &conv.id).unwrap(), 1);
+    assert!(store::get_active_binding(&store, &conv.id, "codex", &conv.workspace_path).unwrap().is_none());
+}
+
+#[test]
+fn local_image_mime_and_path_helpers_enforce_raster_safety() {
+    use super::{detect_raster_image_mime, normalize_local_image_ref};
+
+    assert_eq!(
+        detect_raster_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+        Some("image/png")
+    );
+    assert_eq!(detect_raster_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+    assert_eq!(detect_raster_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+    assert_eq!(detect_raster_image_mime(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
+    assert_eq!(detect_raster_image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"), None);
+    assert_eq!(detect_raster_image_mime(b"plain text"), None);
+
+    assert_eq!(
+        normalize_local_image_ref("file:///tmp/my%20shot.png").as_deref(),
+        Some("/tmp/my shot.png")
+    );
+    assert_eq!(
+        normalize_local_image_ref("./docs/preview.png?v=1").as_deref(),
+        Some("./docs/preview.png")
+    );
+    assert!(normalize_local_image_ref("https://example.com/a.png").is_none());
+    assert!(normalize_local_image_ref("javascript:alert(1)").is_none());
+    assert!(normalize_local_image_ref("data:image/svg+xml;base64,abc").is_none());
+}
+
+#[test]
+fn compaction_token_estimation_and_dynamic_prompt_budget_behave_consistently() {
+    use super::context::{build_compaction_prompt, estimate_text_tokens};
+    use super::extract_run_context_tokens_from_usage;
+
+    // 1) 与前端一致的 CJK / ASCII 估算
+    assert_eq!(estimate_text_tokens(""), 0);
+    assert_eq!(estimate_text_tokens("你好世界"), 3); // ceil(4 * 0.7)
+    assert_eq!(estimate_text_tokens("hello"), 2); // ceil(5 * 0.28)
+
+    // 2) Codex 去重 vs Claude 累加
+    assert_eq!(
+        extract_run_context_tokens_from_usage(
+            &json!({"input_tokens": 200_000, "cached_input_tokens": 80_000, "output_tokens": 18_400}),
+            "codex"
+        ),
+        Some(218_400)
+    );
+    assert_eq!(
+        extract_run_context_tokens_from_usage(
+            &json!({"input_tokens": 1_200, "cache_read_input_tokens": 80_000, "output_tokens": 500}),
+            "claude"
+        ),
+        Some(81_700)
+    );
+
+    // 3) 短对话压缩提示词带动态字数上限与禁止套模板要求
+    let prompt = build_compaction_prompt("", &[], None, &[], None);
+    assert!(prompt.contains("目标不超过 200 字"));
+    assert!(prompt.contains("禁止套空洞模板"));
+}
+
+#[test]
+fn session_token_parsers_and_multi_agent_aggregation_avoid_double_counting() {
+    use super::session_tokens::{
+        compute_conversation_token_stats, parse_claude_session_jsonl, parse_codex_session_jsonl,
+        parse_grok_session_usage_json, parse_opencode_session_export_json,
+    };
+
+    // Codex JSONL
+    let codex_jsonl = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000,"cached_input_tokens":8000,"output_tokens":500,"total_tokens":12500},"last_token_usage":{"input_tokens":6000,"cached_input_tokens":4000,"output_tokens":200,"total_tokens":6200}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30000,"cached_input_tokens":22000,"output_tokens":1200,"total_tokens":31200},"last_token_usage":{"input_tokens":18000,"cached_input_tokens":14000,"output_tokens":700,"total_tokens":18700}}}}"#;
+    let codex = parse_codex_session_jsonl(codex_jsonl).unwrap();
+    assert_eq!(codex.total_tokens, 31_200);
+    assert_eq!(codex.input_tokens, 30_000);
+    assert_eq!(codex.cached_input_tokens, Some(22_000));
+    assert_eq!(codex.latest_context_tokens, 18_700);
+
+    // Claude JSONL: 同 message.id 流式分片应去重取最大
+    let claude_jsonl = r#"{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":10}}}
+{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":200}}}
+{"type":"assistant","message":{"id":"msg_2","usage":{"input_tokens":50,"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"output_tokens":150}}}"#;
+    let claude = parse_claude_session_jsonl(claude_jsonl).unwrap();
+    assert_eq!(claude.input_tokens, 3_450); // (100+1000) + (50+2000+300)
+    assert_eq!(claude.cached_input_tokens, Some(3_000));
+    assert_eq!(claude.output_tokens, 350);
+    assert_eq!(claude.total_tokens, 3_800);
+
+    // OpenCode export JSON
+    let oc = parse_opencode_session_export_json(&json!({
+        "messages": [
+            {"info": {"tokens": {"input": 500, "output": 100, "reasoning": 50, "cache": {"read": 2000, "write": 100}}, "cost": 0.02}},
+            {"info": {"tokens": {"input": 300, "output": 80, "reasoning": 0, "cache": {"read": 2500, "write": 0}}, "cost": 0.01}}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(oc.input_tokens, 5_400);
+    assert_eq!(oc.cached_input_tokens, Some(4_500));
+    assert_eq!(oc.output_tokens, 180);
+    assert_eq!(oc.thought_tokens, 50);
+    assert_eq!(oc.total_tokens, 5_630);
+
+    // Grok usage JSON
+    let grok = parse_grok_session_usage_json(&json!({
+        "totals": {"input_tokens": 10000, "cached_input_tokens": 7000, "output_tokens": 400, "cost_usd": 0.05}
+    }))
+    .unwrap();
+    assert_eq!(grok.total_tokens, 10_400);
+    assert_eq!(grok.cached_input_tokens, Some(7_000));
+
+    // 多 Agent 切换：已拉取 native_session 的 binding 不重复叠加所属 runs，未覆盖 agent 使用 run.usage
+    let bindings = vec![AgentHubNativeBinding {
+        id: "b-codex".into(),
+        conversation_id: "c1".into(),
+        connection_id: "codex".into(),
+        workspace_path: "/ws".into(),
+        generation: 1,
+        native_session_id: "sid-codex".into(),
+        status: "active".into(),
+        accepted_seq: 1,
+        acknowledged_seq: 2,
+        model_id: None,
+        last_seen_at: 200,
+    }];
+    let runs = vec![
+        AgentHubRun {
+            id: "r1".into(),
+            conversation_id: "c1".into(),
+            binding_id: Some("b-codex".into()),
+            connection_id: "codex".into(),
+            agent_type: "codex".into(),
+            native_turn_id: None,
+            dispatch_key: "d1".into(),
+            stage: "planning".into(),
+            status: "succeeded".into(),
+            requested_model: None,
+            actual_model: None,
+            effort: None,
+            fast_mode: false,
+            handoff: None,
+            git_head: None,
+            diff_stat: None,
+            usage: Some(json!({"input_tokens": 30000, "output_tokens": 1200})),
+            error_code: None,
+            error_message: None,
+            started_at: 100,
+            ended_at: Some(200),
+        },
+        AgentHubRun {
+            id: "r2".into(),
+            conversation_id: "c1".into(),
+            binding_id: None,
+            connection_id: "claude".into(),
+            agent_type: "claude".into(),
+            native_turn_id: None,
+            dispatch_key: "d2".into(),
+            stage: "implementing".into(),
+            status: "succeeded".into(),
+            requested_model: None,
+            actual_model: None,
+            effort: None,
+            fast_mode: false,
+            handoff: Some(json!({"mode": "handoff", "estimatedTokens": 3200})),
+            git_head: None,
+            diff_stat: None,
+            usage: Some(json!({"input_tokens": 1000, "cache_read_input_tokens": 4000, "output_tokens": 500})),
+            error_code: None,
+            error_message: None,
+            started_at: 300,
+            ended_at: Some(400),
+        },
+    ];
+
+    let stats = compute_conversation_token_stats(
+        "c1",
+        &bindings,
+        &runs,
+        &[],
+        &[],
+        |b, _| (b.id == "b-codex").then(|| codex.clone()),
+    );
+    assert_eq!(stats.agent_count, 2);
+    assert_eq!(stats.total_tokens, 31_200 + 5_500);
+    assert_eq!(stats.handoff_overhead_tokens, 3_200);
+    assert_eq!(stats.by_agent[0].source, "native_session");
+    assert_eq!(stats.by_agent[1].source, "run_usage");
+}
+
+#[test]
+fn kimi_minimax_and_pi_parsers_and_rules_work() {
+    use super::context::CompactionRule;
+    use super::engines::pi;
+    use super::path_probe::binary_name_for_agent;
+    use super::session_tokens::parse_pi_session_jsonl;
+
+    // 1. CLI 二进制映射
+    assert_eq!(binary_name_for_agent("kimi"), Some("kimi"));
+    assert_eq!(binary_name_for_agent("pi"), Some("pi"));
+    assert_eq!(binary_name_for_agent("minimax"), Some("mmx"));
+
+    // 2. Kimi config.toml 解析
+    let toml_sample = r#"
+default_model = "kimi-code/k3"
+
+[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.ai/coding/v1"
+api_key = "sk-kimi-demo"
+
+[models."kimi-code/k3"]
+provider = "managed:kimi-code"
+model = "k3"
+display_name = "Kimi K3"
+
+[models."kimi-code/kimi-for-coding"]
+provider = "managed:kimi-code"
+model = "kimi-for-coding"
+"#;
+    let (kimi_cfg_models, kimi_key, kimi_base) = acp::parse_kimi_config_toml("kimi", toml_sample);
+    assert_eq!(kimi_key.as_deref(), Some("sk-kimi-demo"));
+    assert_eq!(kimi_base.as_deref(), Some("https://api.kimi.ai/coding/v1"));
+    assert_eq!(kimi_cfg_models.len(), 2);
+    assert_eq!(kimi_cfg_models[0].id, "kimi-code/k3");
+    assert_eq!(kimi_cfg_models[0].display_name, "Kimi K3");
+    assert!(kimi_cfg_models[0].is_default);
+    assert_eq!(kimi_cfg_models[1].display_name, "kimi-for-coding");
+
+    // 3. Kimi /models 与 /usages JSON 解析
+    let kimi_models_json = json!({
+        "data": [
+            {"id": "kimi-for-coding", "display_name": "Kimi For Coding", "context_length": 262144},
+            {"id": "k3", "display_name": "Kimi K3", "context_length": 1048576}
+        ]
+    });
+    let kimi_models = acp::parse_kimi_models_json("kimi", &kimi_models_json);
+    assert_eq!(kimi_models.len(), 2);
+    assert_eq!(kimi_models[0].description.as_deref(), Some("上下文 262k"));
+    assert_eq!(kimi_models[1].description.as_deref(), Some("上下文 1M"));
+
+    let kimi_usage_json = json!({
+        "user": {"email": "dev@example.com", "membership": {"level": "Pro"}},
+        "usage": {"limit": 1000, "used": 250, "resetTime": "2027-01-03T00:00:00Z"},
+        "limits": [
+            {
+                "window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"},
+                "detail": {"limit": 100, "remaining": 80, "resetTime": "2026-12-29T05:00:00Z"}
+            }
+        ]
+    });
+    let (kimi_label, kimi_snaps) = acp::parse_kimi_usage_json("kimi", &kimi_usage_json);
+    assert_eq!(kimi_label.as_deref(), Some("dev@example.com (Pro)"));
+    assert_eq!(kimi_snaps.len(), 2);
+    assert_eq!(kimi_snaps[0].window_label, "5h");
+    assert_eq!(kimi_snaps[0].value, Some(20.0));
+    assert_eq!(kimi_snaps[1].window_label, "每周");
+    assert_eq!(kimi_snaps[1].value, Some(25.0));
+
+    // 3b. Moonshot 开放平台 config.toml（support_efforts / max_context_size）与余额 JSON
+    let moonshot_toml = r#"
+default_model = "moonshot-cn/kimi-k3.1-pro"
+
+[providers.moonshot-cn]
+base_url = "https://api.moonshot.cn/v1"
+type = "kimi"
+api_key = "sk-moonshot-demo"
+
+[models."moonshot-cn/kimi-k3.1-pro"]
+provider = "moonshot-cn"
+model = "kimi-k3.1-pro"
+max_context_size = 1048576
+support_efforts = [ "low", "high", "max" ]
+"#;
+    let (ms_models, ms_key, ms_base) = acp::parse_kimi_config_toml("kimi", moonshot_toml);
+    assert_eq!(ms_key.as_deref(), Some("sk-moonshot-demo"));
+    assert_eq!(ms_base.as_deref(), Some("https://api.moonshot.cn/v1"));
+    assert_eq!(ms_models.len(), 1);
+    assert_eq!(ms_models[0].effort_levels, vec!["low", "high", "max"]);
+    assert_eq!(ms_models[0].description.as_deref(), Some("上下文 1M"));
+
+    let ms_bal_cny = json!({
+        "code": 0,
+        "status": true,
+        "data": { "available_balance": 49.58, "voucher_balance": 46.58, "cash_balance": 3.0 }
+    });
+    let bal_snaps = acp::parse_moonshot_balance_json("kimi", &ms_bal_cny, "CNY");
+    assert_eq!(bal_snaps.len(), 1);
+    assert_eq!(bal_snaps[0].metric_kind, "balance");
+    assert_eq!(bal_snaps[0].unit, "¥");
+    assert_eq!(bal_snaps[0].value, Some(49.58));
+
+    let bal_usd = acp::parse_moonshot_balance_json("kimi", &ms_bal_cny, "USD");
+    assert_eq!(bal_usd[0].unit, "US$");
+    assert_eq!(bal_usd[0].window_key, "USD");
+
+    // 4. MiniMax coding_plan/remains 语义：usage_count 为剩余次数
+    let mm_remains = json!({
+        "base_resp": {"status_code": 0, "status_msg": "success"},
+        "model_remains": [
+            {
+                "model_name": "MiniMax-M2.7",
+                "current_interval_total_count": 1500,
+                "current_interval_usage_count": 1407,
+                "end_time": 1773914400000i64,
+                "current_weekly_total_count": 10000,
+                "current_weekly_usage_count": 7500,
+                "weekly_remains_time": 86400000
+            },
+            {
+                "model_name": "MiniMax-M2.5",
+                "current_interval_total_count": 1500,
+                "current_interval_usage_count": 1500
+            }
+        ]
+    });
+    let mm_snaps = acp::parse_minimax_quota_json("minimax", &mm_remains);
+    assert_eq!(mm_snaps.len(), 2);
+    assert_eq!(mm_snaps[0].window_label, "5h");
+    assert_eq!(mm_snaps[0].value, Some(6.0));
+    assert_eq!(mm_snaps[1].window_label, "每周");
+    assert_eq!(mm_snaps[1].value, Some(25.0));
+
+    // mmx 显式百分比兼容
+    let mmx_json = json!({
+        "windows": [
+            {"label": "5h Rolling", "used_percent": 32},
+            {"label": "Weekly", "remaining_percent": 60}
+        ]
+    });
+    let mmx_snaps = acp::parse_minimax_quota_json("minimax", &mmx_json);
+    assert_eq!(mmx_snaps.len(), 2);
+    assert_eq!(mmx_snaps[0].window_label, "5h");
+    assert_eq!(mmx_snaps[0].value, Some(32.0));
+    assert_eq!(mmx_snaps[1].window_label, "每周");
+    assert_eq!(mmx_snaps[1].value, Some(40.0));
+
+    // 5. Pi RPC 模型/思考档位/用量/JSONL 解析
+    assert_eq!(pi::map_effort_to_pi_level(Some("none")), Some("off"));
+    assert_eq!(pi::map_effort_to_pi_level(Some("xhigh")), Some("xhigh"));
+    assert_eq!(pi::map_effort_to_pi_level(None), None);
+    assert_eq!(
+        pi::split_pi_model_id("anthropic/claude-sonnet-4"),
+        (Some("anthropic"), "claude-sonnet-4")
+    );
+    assert_eq!(pi::split_pi_model_id("plain-model"), (None, "plain-model"));
+
+    let pi_models_resp = json!({
+        "type": "response",
+        "command": "get_available_models",
+        "success": true,
+        "data": {
+            "models": [
+                {
+                    "provider": "anthropic",
+                    "id": "claude-sonnet-4-5",
+                    "name": "Claude Sonnet 4.5",
+                    "reasoning": true,
+                    "contextWindow": 200000
+                },
+                {
+                    "provider": "openai",
+                    "id": "gpt-4.1-mini",
+                    "name": "GPT-4.1 Mini",
+                    "reasoning": false
+                }
+            ]
+        }
+    });
+    let pi_models = pi::parse_pi_models_response("pi", &pi_models_resp);
+    assert_eq!(pi_models.len(), 2);
+    assert_eq!(pi_models[0].id, "anthropic/claude-sonnet-4-5");
+    assert!(pi_models[0].is_default);
+    assert_eq!(pi_models[0].effort_levels.len(), 6);
+    assert!(pi_models[1].effort_levels.is_empty());
+
+    let pi_list_out = "provider   model              context  thinking\nanthropic  claude-sonnet-4-5  200k     yes\nopenai     gpt-4.1            128k     no\n";
+    let pi_list_models = pi::parse_pi_list_models_output("pi", pi_list_out);
+    assert_eq!(pi_list_models.len(), 2);
+    assert_eq!(pi_list_models[0].id, "anthropic/claude-sonnet-4-5");
+    assert_eq!(pi_list_models[0].effort_levels.len(), 6);
+    assert!(pi_list_models[1].effort_levels.is_empty());
+
+    let pi_usage = json!({
+        "input": 1000,
+        "output": 250,
+        "cacheRead": 4000,
+        "cacheWrite": 500,
+        "totalTokens": 5750,
+        "cost": {"total": 0.0125}
+    });
+    let norm = pi::normalize_pi_usage(&pi_usage).unwrap();
+    assert_eq!(norm["inputTokens"], 1000);
+    assert_eq!(norm["outputTokens"], 250);
+    assert_eq!(norm["cacheReadInputTokens"], 4000);
+    assert_eq!(norm["cacheCreationInputTokens"], 500);
+    assert_eq!(norm["totalTokens"], 5750);
+    assert_eq!(norm["totalCostUsd"], 0.0125);
+
+    let pi_jsonl = r#"{"type":"session","id":"s1"}
+{"type":"message","message":{"role":"assistant","usage":{"input":1000,"output":200,"cacheRead":3000,"totalTokens":4200,"cost":{"total":0.01}}}}
+{"type":"message","message":{"role":"assistant","usage":{"input":500,"output":100,"cacheRead":1000,"totalTokens":1600,"cost":{"total":0.005}}}}
+"#;
+    let parsed_pi = parse_pi_session_jsonl(pi_jsonl).unwrap();
+    assert_eq!(parsed_pi.total_tokens, 5800);
+    assert_eq!(parsed_pi.cached_input_tokens, Some(4000));
+    assert_eq!(parsed_pi.output_tokens, 300);
+
+    // 6. 上下文压缩规则
+    assert_eq!(CompactionRule::for_agent("kimi", None).rule_label, "Kimi Code 自动压缩");
+    assert_eq!(CompactionRule::for_agent("minimax", None).native_slash_compact, true);
+    assert_eq!(CompactionRule::for_agent("pi", None).rule_label, "Pi 原生压缩");
+    assert_eq!(CompactionRule::for_agent("pi", None).native_slash_compact, true);
+}
+
+#[test]
+fn codex_app_server_permissions_and_approval_responses_work() {
+    let ws = std::path::Path::new("/tmp/perch-ws");
+    let extra = vec![std::path::PathBuf::from("/tmp/perch-extra")];
+
+    // 1. 四种权限模式映射
+    let plan_cfg = codex::codex_permission_config("planning", "default", ws, &extra);
+    assert_eq!(plan_cfg.sandbox, "read-only");
+    assert_eq!(plan_cfg.approval_policy, "on-request");
+    assert_eq!(plan_cfg.approvals_reviewer, "user");
+    assert_eq!(plan_cfg.sandbox_policy["type"], "readOnly");
+
+    let full_cfg = codex::codex_permission_config("implementing", "bypassPermissions", ws, &extra);
+    assert_eq!(full_cfg.sandbox, "danger-full-access");
+    assert_eq!(full_cfg.approval_policy, "never");
+    assert_eq!(full_cfg.sandbox_policy["type"], "dangerFullAccess");
+
+    let auto_cfg = codex::codex_permission_config("implementing", "acceptEdits", ws, &extra);
+    assert_eq!(auto_cfg.sandbox, "workspace-write");
+    assert_eq!(auto_cfg.approvals_reviewer, "auto_review");
+    assert_eq!(auto_cfg.sandbox_policy["networkAccess"], true);
+    assert_eq!(
+        auto_cfg.sandbox_policy["writableRoots"],
+        json!(["/tmp/perch-ws", "/tmp/perch-extra"])
+    );
+
+    let default_cfg = codex::codex_permission_config("implementing", "default", ws, &[]);
+    assert_eq!(default_cfg.sandbox, "workspace-write");
+    assert_eq!(default_cfg.approval_policy, "on-request");
+    assert_eq!(default_cfg.approvals_reviewer, "user");
+
+    // 2. 审批标题格式化
+    assert!(codex::format_codex_approval_title(
+        "item/commandExecution/requestApproval",
+        &json!({ "command": "xcrun devicectl list devices" })
+    )
+    .contains("xcrun devicectl list devices"));
+    assert!(codex::format_codex_approval_title(
+        "item/fileChange/requestApproval",
+        &json!({ "grantRoot": "/tmp/out" })
+    )
+    .contains("/tmp/out"));
+    assert!(codex::format_codex_approval_title(
+        "item/permissions/requestApproval",
+        &json!({ "reason": "访问 USB 设备" })
+    )
+    .contains("访问 USB 设备"));
+    assert!(codex::format_codex_approval_title(
+        "mcpServer/elicitation/request",
+        &json!({ "serverName": "iphone", "message": "允许读取设备列表" })
+    )
+    .contains("插件授权 (iphone)"));
+
+    // 3. 5 类 ServerRequest 的 allow_once / allow_session / deny 响应
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/commandExecution/requestApproval",
+            &json!({}),
+            "allow_once"
+        ),
+        Some(json!({ "decision": "accept" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/commandExecution/requestApproval",
+            &json!({}),
+            "allow_session"
+        ),
+        Some(json!({ "decision": "acceptForSession" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/commandExecution/requestApproval",
+            &json!({}),
+            "deny"
+        ),
+        Some(json!({ "decision": "decline" }))
+    );
+
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/fileChange/requestApproval",
+            &json!({}),
+            "allow_session"
+        ),
+        Some(json!({ "decision": "acceptForSession" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/fileChange/requestApproval",
+            &json!({}),
+            "deny"
+        ),
+        Some(json!({ "decision": "decline" }))
+    );
+
+    let req_perms = json!({ "permissions": { "network": { "enabled": true } } });
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/permissions/requestApproval",
+            &req_perms,
+            "allow_once"
+        ),
+        Some(json!({ "permissions": { "network": { "enabled": true } }, "scope": "turn" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/permissions/requestApproval",
+            &req_perms,
+            "allow_session"
+        ),
+        Some(json!({ "permissions": { "network": { "enabled": true } }, "scope": "session" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "item/permissions/requestApproval",
+            &req_perms,
+            "deny"
+        ),
+        Some(json!({ "permissions": {} }))
+    );
+
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "mcpServer/elicitation/request",
+            &json!({}),
+            "allow_once"
+        ),
+        Some(json!({ "action": "accept", "content": {} }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "mcpServer/elicitation/request",
+            &json!({}),
+            "deny"
+        ),
+        Some(json!({ "action": "decline" }))
+    );
+
+    assert_eq!(
+        codex::build_codex_approval_response("execCommandApproval", &json!({}), "allow_once"),
+        Some(json!({ "decision": "approved" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response("applyPatchApproval", &json!({}), "allow_session"),
+        Some(json!({ "decision": "approved_for_session" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response("execCommandApproval", &json!({}), "deny"),
+        Some(json!({ "decision": "denied" }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response("unknown/method", &json!({}), "allow_once"),
+        None
+    );
+}
+
+#[test]
+fn all_engines_forward_permissions_and_native_capabilities() {
+    use super::engines::pi;
+
+    // 1. Claude & Grok 权限参数映射
+    assert_eq!(
+        stream_json::claude_permission_args("planning", "default"),
+        vec!["--permission-mode", "plan"]
+    );
+    assert_eq!(
+        stream_json::claude_permission_args("implementing", "default"),
+        vec!["--permission-mode", "manual"]
+    );
+    assert_eq!(
+        stream_json::claude_permission_args("implementing", "acceptEdits"),
+        vec!["--permission-mode", "acceptEdits"]
+    );
+    assert_eq!(
+        stream_json::claude_permission_args("implementing", "bypassPermissions"),
+        vec![
+            "--permission-mode",
+            "bypassPermissions",
+            "--dangerously-skip-permissions"
+        ]
+    );
+    assert_eq!(
+        stream_json::grok_permission_args("implementing", "acceptEdits"),
+        vec!["--permission-mode", "auto"]
+    );
+    assert_eq!(
+        stream_json::grok_permission_args("implementing", "bypassPermissions"),
+        vec!["--permission-mode", "bypassPermissions", "--always-approve"]
+    );
+
+    // 2. Claude control_request 格式化与 control_response 回包
+    let claude_req = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "xcrun devicectl list devices" },
+        "decision_reason": "需要访问本机连接设备",
+        "permission_suggestions": [{ "type": "addRules", "behavior": "allow" }]
+    });
+    let (c_title, c_detail) = stream_json::format_claude_permission_request(&claude_req);
+    assert!(c_title.contains("xcrun devicectl list devices"));
+    assert_eq!(c_detail["toolName"], "Bash");
+    assert_eq!(c_detail["command"], "xcrun devicectl list devices");
+    assert_eq!(c_detail["reason"], "需要访问本机连接设备");
+
+    let c_allow_once =
+        stream_json::build_claude_control_response("req-1", &claude_req, "allow_once");
+    assert_eq!(c_allow_once["type"], "control_response");
+    assert_eq!(c_allow_once["response"]["subtype"], "success");
+    assert_eq!(c_allow_once["response"]["request_id"], "req-1");
+    assert_eq!(c_allow_once["response"]["response"]["behavior"], "allow");
+    assert_eq!(
+        c_allow_once["response"]["response"]["updatedInput"],
+        json!({ "command": "xcrun devicectl list devices" })
+    );
+    assert!(c_allow_once["response"]["response"]
+        .get("updatedPermissions")
+        .is_none());
+
+    let c_allow_session =
+        stream_json::build_claude_control_response("req-2", &claude_req, "allow_session");
+    assert_eq!(
+        c_allow_session["response"]["response"]["updatedPermissions"],
+        json!([{ "type": "addRules", "behavior": "allow" }])
+    );
+
+    let c_deny = stream_json::build_claude_control_response("req-3", &claude_req, "deny");
+    assert_eq!(c_deny["response"]["response"]["behavior"], "deny");
+
+    let c_unknown = stream_json::build_claude_control_response(
+        "req-4",
+        &json!({ "subtype": "other" }),
+        "allow_once",
+    );
+    assert_eq!(c_unknown["response"]["subtype"], "error");
+
+    // 3. ACP 命令参数与权限格式化
+    let extra_dirs = vec![std::path::PathBuf::from("/tmp/shared")];
+    assert_eq!(
+        acp::acp_command_args("dsh", "implementing", "bypassPermissions", &extra_dirs),
+        vec!["--profile", "acp"]
+    );
+    assert_eq!(
+        acp::acp_command_args("antigravity", "implementing", "bypassPermissions", &extra_dirs),
+        vec!["acp", "--add-dir", "/tmp/shared", "--dangerously-skip-permissions"]
+    );
+    assert_eq!(
+        acp::acp_command_args("antigravity", "planning", "bypassPermissions", &extra_dirs),
+        vec!["acp", "--add-dir", "/tmp/shared"]
+    );
+    assert_eq!(
+        acp::acp_command_args("kimi", "implementing", "default", &extra_dirs),
+        vec!["acp"]
+    );
+
+    let (acp_title, acp_detail) = acp::format_acp_permission_request(&json!({
+        "toolCall": {
+            "kind": "execute",
+            "title": "运行设备检查",
+            "rawInput": { "command": "idevice_id -l" }
+        },
+        "reason": "读取已连接 iPhone"
+    }));
+    assert_eq!(acp_title, "运行设备检查");
+    assert_eq!(acp_detail["kind"], "execute");
+    assert_eq!(acp_detail["command"], "idevice_id -l");
+    assert_eq!(acp_detail["reason"], "读取已连接 iPhone");
+
+    // 4. Pi extension_ui_request 回复
+    let pi_confirm = json!({ "type": "extension_ui_request", "id": "ui-1", "method": "confirm" });
+    assert_eq!(
+        pi::build_pi_extension_ui_response(&pi_confirm, Some("allow_once")),
+        Some(json!({ "type": "extension_ui_response", "id": "ui-1", "confirmed": true }))
+    );
+    assert_eq!(
+        pi::build_pi_extension_ui_response(&pi_confirm, Some("deny")),
+        Some(json!({ "type": "extension_ui_response", "id": "ui-1", "confirmed": false }))
+    );
+    let pi_select = json!({ "type": "extension_ui_request", "id": "ui-2", "method": "select" });
+    assert_eq!(
+        pi::build_pi_extension_ui_response(&pi_select, None),
+        Some(json!({ "type": "extension_ui_response", "id": "ui-2", "cancelled": true }))
+    );
+    let pi_notify = json!({ "type": "extension_ui_request", "id": "ui-3", "method": "notify" });
+    assert_eq!(pi::build_pi_extension_ui_response(&pi_notify, None), None);
+}
+
+#[test]
+fn git_snapshot_and_file_diff_capture_stats_and_reject_traversal() {
+    use super::context::{capture_git_snapshot, read_git_file_diff};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@perch.local"]);
+    run(&["config", "user.name", "Perch Test"]);
+    let tracked = dir.path().join("src").join("demo.ts");
+    std::fs::create_dir_all(tracked.parent().unwrap()).unwrap();
+    std::fs::write(&tracked, "const a = 1;\nconst b = 2;\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+
+    // 修改已跟踪文件 + 新增未跟踪文件
+    std::fs::write(&tracked, "const a = 10;\nconst b = 2;\nconst c = 3;\n").unwrap();
+    let untracked = dir.path().join("notes.md");
+    std::fs::write(&untracked, "# hello\nworld\n").unwrap();
+
+    let snap = capture_git_snapshot(dir.path());
+    assert!(snap.is_git);
+    assert_eq!(snap.branch.as_deref(), Some("main"));
+    assert_eq!(snap.files.len(), 2);
+
+    let demo = snap.files.iter().find(|f| f.path == "src/demo.ts").expect("demo.ts");
+    assert_eq!(demo.status, "modified");
+    assert_eq!(demo.additions, 2);
+    assert_eq!(demo.deletions, 1);
+
+    let notes = snap.files.iter().find(|f| f.path == "notes.md").expect("notes.md");
+    assert_eq!(notes.status, "untracked");
+    assert_eq!(notes.additions, 2);
+    assert_eq!(notes.deletions, 0);
+
+    assert_eq!(snap.total_additions, 4);
+    assert_eq!(snap.total_deletions, 1);
+
+    let demo_diff = read_git_file_diff(dir.path(), "src/demo.ts").expect("demo diff");
+    assert_eq!(demo_diff.additions, 2);
+    assert_eq!(demo_diff.deletions, 1);
+    assert!(demo_diff.diff.contains("-const a = 1;"));
+    assert!(demo_diff.diff.contains("+const a = 10;"));
+    assert!(demo_diff.diff.contains("+const c = 3;"));
+
+    let notes_diff = read_git_file_diff(dir.path(), "notes.md").expect("notes diff");
+    assert_eq!(notes_diff.status, "untracked");
+    assert_eq!(notes_diff.additions, 2);
+    assert!(notes_diff.diff.contains("+# hello"));
+
+    assert!(read_git_file_diff(dir.path(), "../etc/passwd").is_err());
+    assert!(read_git_file_diff(dir.path(), "/etc/passwd").is_err());
+}
+
+#[test]
+fn fresh_direct_prompt_passthrough_and_plugin_elicitation_responses() {
+    let empty_git = AgentHubGitSnapshot {
+        is_git: true,
+        branch: Some("main".into()),
+        head: Some("abc123".into()),
+        status_short: "M a.rs".into(),
+        diff_stat: "1 file changed".into(),
+        files: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
+    };
+    let direct = build_dispatch_prompt(
+        "conv-direct",
+        "安装 app",
+        &[],
+        None,
+        0,
+        &empty_git,
+        &[],
+        &[],
+        "打包安装最新版的 app 到我手机",
+        "codex",
+        "codex",
+        Some("gpt-6.3-astra"),
+        0,
+        false,
+        "direct",
+    );
+    assert!(!direct.is_resume);
+    assert_eq!(direct.prompt, "打包安装最新版的 app 到我手机");
+    assert_eq!(direct.handoff_json["mode"], "direct");
+
+    let resume_clean = build_dispatch_prompt(
+        "conv-direct",
+        "安装 app",
+        &[],
+        None,
+        0,
+        &empty_git,
+        &[],
+        &[],
+        "继续验证启动",
+        "codex",
+        "codex",
+        Some("gpt-6.3-astra"),
+        2,
+        true,
+        "direct",
+    );
+    assert!(resume_clean.is_resume);
+    assert_eq!(resume_clean.prompt, "继续验证启动");
+
+    // Codex URL mode elicitation 不带 content
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "mcpServer/elicitation/request",
+            &json!({ "mode": "url", "url": "https://example.com/auth" }),
+            "allow_once"
+        ),
+        Some(json!({ "action": "accept" }))
+    );
+    // Codex form mode 带默认值及 session 持久化
+    assert_eq!(
+        codex::build_codex_approval_response(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "form",
+                "requestedSchema": {
+                    "properties": { "confirm": { "default": true } }
+                },
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "persist": ["session"]
+                }
+            }),
+            "allow_session"
+        ),
+        Some(json!({
+            "action": "accept",
+            "content": { "confirm": true },
+            "_meta": { "persist": "session" }
+        }))
+    );
+    // Codex item/tool/requestUserInput
+    let ui_params = json!({
+        "questions": [
+            {
+                "id": "q1",
+                "question": "选择安装方式",
+                "options": [{ "label": "覆盖安装" }, { "label": "取消" }]
+            }
+        ]
+    });
+    assert!(codex::format_codex_approval_title("item/tool/requestUserInput", &ui_params)
+        .contains("选择安装方式"));
+    assert_eq!(
+        codex::build_codex_approval_response("item/tool/requestUserInput", &ui_params, "allow_once"),
+        Some(json!({ "answers": { "q1": { "answers": ["覆盖安装"] } } }))
+    );
+    assert_eq!(
+        codex::build_codex_approval_response("item/tool/requestUserInput", &ui_params, "deny"),
+        Some(json!({ "answers": {} }))
+    );
+
+    // Claude hook_callback & elicitation
+    let hook_resp = stream_json::build_claude_control_response(
+        "h1",
+        &json!({ "subtype": "hook_callback" }),
+        "allow_once",
+    );
+    assert_eq!(hook_resp["response"]["subtype"], "success");
+    assert_eq!(hook_resp["response"]["response"]["continue"], true);
+
+    let elicit_resp = stream_json::build_claude_control_response(
+        "e1",
+        &json!({
+            "subtype": "elicitation",
+            "requested_schema": {
+                "properties": { "region": { "default": "cn" } }
+            }
+        }),
+        "allow_once",
+    );
+    assert_eq!(elicit_resp["response"]["response"]["action"], "accept");
+    assert_eq!(elicit_resp["response"]["response"]["content"]["region"], "cn");
 }

@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 use crate::agent_hub::path_probe::build_child_path;
 use crate::agent_hub::types::{AgentHubModel, AgentHubUsageSnapshot};
 
-use super::{configure_process_group, kill_process_group, EngineCallbacks, EngineTurnRequest, EngineTurnResult};
+use super::{
+    configure_process_group, extract_reasoning_headline, format_tool_label, kill_process_group,
+    truncate_chars, EngineCallbacks, EngineTurnRequest, EngineTurnResult,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexProbeData {
@@ -271,40 +274,346 @@ pub fn probe_codex_rpc(binary: &Path, connection_id: &str) -> Result<CodexProbeD
     Ok(data)
 }
 
-pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineTurnResult {
-    let mut result = EngineTurnResult::default();
-    let mut cmd = Command::new(&req.binary_path);
-    cmd.arg("exec");
-    if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
-        cmd.args(["resume", sid]);
+#[derive(Debug, Clone)]
+pub struct CodexPermissionConfig {
+    pub sandbox: &'static str,
+    pub approval_policy: &'static str,
+    pub approvals_reviewer: &'static str,
+    pub sandbox_policy: Value,
+}
+
+pub fn codex_permission_config(
+    stage: &str,
+    permission_mode: &str,
+    workspace_path: &Path,
+    additional_dirs: &[std::path::PathBuf],
+) -> CodexPermissionConfig {
+    if stage == "planning" || permission_mode == "plan" {
+        return CodexPermissionConfig {
+            sandbox: "read-only",
+            approval_policy: "on-request",
+            approvals_reviewer: "user",
+            sandbox_policy: json!({ "type": "readOnly" }),
+        };
     }
-    cmd.arg("--json");
-    if let Some(model) = req.model_id.as_deref().filter(|s| !s.is_empty()) {
-        cmd.args(["-m", model]);
+    if permission_mode == "bypassPermissions" {
+        return CodexPermissionConfig {
+            sandbox: "danger-full-access",
+            approval_policy: "never",
+            approvals_reviewer: "user",
+            sandbox_policy: json!({ "type": "dangerFullAccess" }),
+        };
     }
-    if let Some(effort) = req.effort.as_deref().filter(|s| !s.is_empty()) {
-        cmd.args(["-c", &format!("model_reasoning_effort={effort}")]);
-    }
-    if req.fast_mode {
-        cmd.args(["-c", "service_tier=fast"]);
-    }
-    let sandbox = if req.stage == "planning" || req.permission_mode == "plan" {
-        "read-only"
-    } else if req.permission_mode == "bypassPermissions" {
-        "danger-full-access"
-    } else {
-        "workspace-write"
-    };
-    cmd.args(["-s", sandbox]);
-    if req.resume_session_id.as_deref().filter(|s| !s.is_empty()).is_none() {
-        for dir in &req.additional_dirs {
-            cmd.arg("--add-dir").arg(dir);
+    let mut writable_roots = vec![workspace_path.to_string_lossy().to_string()];
+    for dir in additional_dirs {
+        let s = dir.to_string_lossy().to_string();
+        if !writable_roots.contains(&s) {
+            writable_roots.push(s);
         }
     }
-    cmd.arg(&req.prompt);
-    cmd.current_dir(&req.workspace_path)
+    let reviewer = if permission_mode == "acceptEdits" {
+        "auto_review"
+    } else {
+        "user"
+    };
+    CodexPermissionConfig {
+        sandbox: "workspace-write",
+        approval_policy: "on-request",
+        approvals_reviewer: reviewer,
+        sandbox_policy: json!({
+            "type": "workspaceWrite",
+            "writableRoots": writable_roots,
+            "networkAccess": true
+        }),
+    }
+}
+
+pub fn format_codex_approval_title(method: &str, params: &Value) -> String {
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cmd = params
+                .get("command")
+                .and_then(|v| {
+                    v.as_str().map(str::to_string).or_else(|| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    })
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(r) = reason {
+                format!("执行命令授权：{}", truncate_chars(r, 80))
+            } else if let Some(c) = cmd {
+                format!("执行命令授权：{}", truncate_chars(&c, 80))
+            } else {
+                "执行命令授权".to_string()
+            }
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let detail = params
+                .get("reason")
+                .or_else(|| params.get("grantRoot"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(d) = detail {
+                format!("修改文件授权：{}", truncate_chars(d, 80))
+            } else {
+                "修改文件授权".to_string()
+            }
+        }
+        "item/permissions/requestApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(r) = reason {
+                format!("额外权限授权：{}", truncate_chars(r, 80))
+            } else {
+                "额外权限授权（沙箱外 / 网络 / 设备访问）".to_string()
+            }
+        }
+        "mcpServer/elicitation/request" => {
+            let server = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MCP");
+            let msg = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(m) = msg {
+                format!("插件授权 ({server})：{}", truncate_chars(m, 80))
+            } else {
+                format!("插件授权 ({server})")
+            }
+        }
+        "item/tool/requestUserInput" => {
+            if let Some(first) = params
+                .get("questions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            {
+                let text = first
+                    .get("question")
+                    .or_else(|| first.get("header"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let opt_count = first
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if let Some(q) = text {
+                    if opt_count > 0 {
+                        format!("工具确认：{}（{opt_count} 个选项）", truncate_chars(q, 64))
+                    } else {
+                        format!("工具确认：{}", truncate_chars(q, 72))
+                    }
+                } else {
+                    "工具请求确认".to_string()
+                }
+            } else {
+                "工具请求确认".to_string()
+            }
+        }
+        _ => format!("Codex 请求授权：{method}"),
+    }
+}
+
+fn should_auto_allow_codex_mcp_elicitation(
+    permission_mode: &str,
+    method: &str,
+    params: &Value,
+) -> bool {
+    if permission_mode != "acceptEdits" || method != "mcpServer/elicitation/request" {
+        return false;
+    }
+    if params.pointer("/_meta/codex_approval_kind").and_then(Value::as_str)
+        != Some("mcp_tool_call")
+    {
+        return false;
+    }
+    if params.get("mode").and_then(Value::as_str) == Some("url") {
+        return false;
+    }
+    params
+        .pointer("/requestedSchema/required")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| arr.is_empty())
+}
+
+pub fn build_codex_approval_response(
+    method: &str,
+    params: &Value,
+    decision: &str,
+) -> Option<Value> {
+    let is_allow = matches!(
+        decision,
+        "allow" | "allow_once" | "allow_session" | "accept" | "acceptForSession"
+    );
+    let is_session = matches!(decision, "allow_session" | "acceptForSession");
+
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let d = if !is_allow {
+                "decline"
+            } else if is_session {
+                "acceptForSession"
+            } else {
+                "accept"
+            };
+            Some(json!({ "decision": d }))
+        }
+        "item/permissions/requestApproval" => {
+            if is_allow {
+                let perms = params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let scope = if is_session { "session" } else { "turn" };
+                Some(json!({ "permissions": perms, "scope": scope }))
+            } else {
+                Some(json!({ "permissions": {} }))
+            }
+        }
+        "mcpServer/elicitation/request" => {
+            if is_allow {
+                let is_url = params.get("mode").and_then(Value::as_str) == Some("url");
+                let mut resp = if is_url {
+                    json!({ "action": "accept" })
+                } else {
+                    let mut content = serde_json::Map::new();
+                    if let Some(props) = params
+                        .pointer("/requestedSchema/properties")
+                        .and_then(Value::as_object)
+                    {
+                        for (key, schema) in props {
+                            if let Some(default_val) = schema.get("default") {
+                                content.insert(key.clone(), default_val.clone());
+                            }
+                        }
+                    }
+                    json!({ "action": "accept", "content": Value::Object(content) })
+                };
+                let supports_session_persist = params
+                    .pointer("/_meta/persist")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("session")))
+                    || params
+                        .pointer("/_meta/codex_approval_kind")
+                        .and_then(Value::as_str)
+                        == Some("mcp_tool_call");
+                if is_session && supports_session_persist {
+                    if let Some(map) = resp.as_object_mut() {
+                        map.insert("_meta".into(), json!({ "persist": "session" }));
+                    }
+                }
+                Some(resp)
+            } else {
+                Some(json!({ "action": "decline" }))
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let mut answers = serde_json::Map::new();
+            if is_allow {
+                if let Some(questions) = params.get("questions").and_then(Value::as_array) {
+                    for q in questions {
+                        if let Some(qid) = q.get("id").and_then(Value::as_str) {
+                            let chosen = q
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .and_then(|opts| opts.first())
+                                .and_then(|o| o.get("label"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("允许");
+                            answers.insert(qid.to_string(), json!({ "answers": [chosen] }));
+                        }
+                    }
+                }
+            }
+            Some(json!({ "answers": Value::Object(answers) }))
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            let d = if !is_allow {
+                "denied"
+            } else if is_session {
+                "approved_for_session"
+            } else {
+                "approved"
+            };
+            Some(json!({ "decision": d }))
+        }
+        _ => None,
+    }
+}
+
+fn send_codex_rpc(stdin: &mut std::process::ChildStdin, obj: &Value) {
+    if let Ok(line) = serde_json::to_string(obj) {
+        let _ = writeln!(stdin, "{line}");
+        let _ = stdin.flush();
+    }
+}
+
+fn normalize_codex_tool_kind(item_type: &str) -> &str {
+    match item_type {
+        "commandExecution" => "command_execution",
+        "fileChange" => "file_change",
+        "mcpToolCall" | "dynamicToolCall" => "mcp_tool_call",
+        "webSearch" => "web_search",
+        "collabAgentToolCall" => "collab_agent_tool_call",
+        other => other,
+    }
+}
+
+fn codex_reasoning_item_text(item: &Value) -> String {
+    if let Some(s) = item.get("text").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            return s.to_string();
+        }
+    }
+    let mut parts = Vec::new();
+    for key in ["summary", "content"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(s) = entry.as_str().filter(|t| !t.trim().is_empty()) {
+                    parts.push(s);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// 基于官方 `codex app-server --stdio` JSON-RPC v2 执行回合，支持完整交互式权限与 MCP 插件审批。
+pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineTurnResult {
+    let mut result = EngineTurnResult::default();
+    let perm = codex_permission_config(
+        &req.stage,
+        &req.permission_mode,
+        &req.workspace_path,
+        &req.additional_dirs,
+    );
+
+    let mut cmd = Command::new(&req.binary_path);
+    cmd.args(["app-server", "--stdio"])
+        .current_dir(&req.workspace_path)
         .env("PATH", build_child_path(&req.binary_path))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_process_group(&mut cmd);
@@ -313,18 +622,29 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
         Ok(c) => c,
         Err(e) => {
             result.error_code = Some("spawn_failed".into());
-            result.error_message = Some(format!("无法启动 Codex：{e}"));
+            result.error_message = Some(format!("无法启动 Codex app-server：{e}"));
             return result;
         }
     };
     let pid = child.id();
     cb.on_process_started(pid);
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            result.error_code = Some("stdio_failed".into());
+            result.error_message = Some("无法打开 Codex stdin".into());
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return result;
+        }
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(out) = stdout {
-        let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
@@ -345,108 +665,546 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
             buf
         })
     });
-    drop(tx);
 
+    cb.on_activity("正在连接 Codex…");
+    send_codex_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "perch", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
+            }
+        }),
+    );
+
+    let cwd_str = req.workspace_path.to_string_lossy().to_string();
+    let model_opt = req
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort_opt = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let service_tier_opt = req.fast_mode.then_some("fast");
+
+    let mut next_id: i64 = 2;
+    let mut thread_req_id: Option<i64> = None;
+    let mut turn_req_id: Option<i64> = None;
+    let mut tried_resume = false;
+    let mut active_thread_id: Option<String> = None;
+    let mut active_turn_id: Option<String> = None;
     let mut collected = String::new();
+    let mut collected_thinking = String::new();
+    let mut streamed_msg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut streamed_reason_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut last_reason_headline_buf = String::new();
+
+    let send_thread_start = |stdin: &mut std::process::ChildStdin, next_id: &mut i64| -> i64 {
+        let rid = *next_id;
+        *next_id += 1;
+        let mut params = json!({
+            "cwd": cwd_str,
+            "sandbox": perm.sandbox,
+            "approvalPolicy": perm.approval_policy,
+            "approvalsReviewer": perm.approvals_reviewer,
+        });
+        if let Some(map) = params.as_object_mut() {
+            if let Some(m) = model_opt {
+                map.insert("model".into(), json!(m));
+            }
+            if let Some(tier) = service_tier_opt {
+                map.insert("serviceTier".into(), json!(tier));
+            }
+        }
+        send_codex_rpc(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "method": "thread/start",
+                "params": params
+            }),
+        );
+        rid
+    };
+
     loop {
         if req.cancelled.load(Ordering::SeqCst) {
             result.cancelled = true;
+            if let (Some(ref tid), Some(ref turn_id)) = (&active_thread_id, &active_turn_id) {
+                let rid = next_id;
+                send_codex_rpc(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "method": "turn/interrupt",
+                        "params": { "threadId": tid, "turnId": turn_id }
+                    }),
+                );
+            }
             kill_process_group(pid);
             let _ = child.kill();
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(line) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    let event_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-                    match event_type {
-                        "thread.started" => {
-                            if let Some(tid) = v.get("thread_id").and_then(Value::as_str) {
-                                result.native_session_id = Some(tid.to_string());
-                                cb.on_native_session(tid);
+        let line = match rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(l) => l,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+
+        let method = v.get("method").and_then(Value::as_str);
+        let has_id = v.get("id").is_some();
+
+        // 1. 服务端主动发起的交互式审批 / 插件授权请求（同时带 id 与 method）
+        if let Some(req_method) = method.filter(|_| has_id) {
+            let rpc_id = v.get("id").cloned().unwrap_or(Value::Null);
+            let params = v.get("params").unwrap_or(&Value::Null);
+            let decision = if req.permission_mode == "bypassPermissions"
+                || should_auto_allow_codex_mcp_elicitation(
+                    &req.permission_mode,
+                    req_method,
+                    params,
+                ) {
+                "allow_session".to_string()
+            } else {
+                let req_id_str = match &rpc_id {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let title = format_codex_approval_title(req_method, params);
+                cb.on_permission(&req_id_str, &title, params)
+            };
+            if let Some(resp_result) = build_codex_approval_response(req_method, params, &decision)
+            {
+                send_codex_rpc(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": resp_result
+                    }),
+                );
+            } else {
+                send_codex_rpc(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Unsupported server request: {req_method}")
+                        }
+                    }),
+                );
+            }
+            continue;
+        }
+
+        // 2. 服务端通知（有 method 无 id）
+        if let Some(notif_method) = method {
+            let params = v.get("params").unwrap_or(&Value::Null);
+            match notif_method {
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            if let Some(iid) = params.get("itemId").and_then(Value::as_str) {
+                                if streamed_msg_ids.insert(iid.to_string())
+                                    && !collected.is_empty()
+                                {
+                                    collected.push_str("\n\n");
+                                    cb.on_delta("\n\n");
+                                }
+                            }
+                            collected.push_str(delta);
+                            cb.on_delta(delta);
+                            cb.on_activity("正在输出回复…");
+                        }
+                    }
+                }
+                "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            if let Some(iid) = params.get("itemId").and_then(Value::as_str) {
+                                if streamed_reason_ids.insert(iid.to_string())
+                                    && !collected_thinking.is_empty()
+                                {
+                                    collected_thinking.push_str("\n\n");
+                                    cb.on_thinking("\n\n");
+                                }
+                            }
+                            collected_thinking.push_str(delta);
+                            last_reason_headline_buf.push_str(delta);
+                            cb.on_thinking(delta);
+                            if let Some(headline) =
+                                extract_reasoning_headline(&last_reason_headline_buf)
+                            {
+                                cb.on_activity(&headline);
+                            } else {
+                                cb.on_activity("正在思考…");
                             }
                         }
-                        "item.completed" | "item.started" => {
-                            if let Some(item) = v.get("item") {
-                                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                                if item_type == "agent_message" && event_type == "item.completed" {
-                                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    }
+                }
+                "item/started" | "item/completed" => {
+                    if let Some(item) = params.get("item") {
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        match item_type {
+                            "contextCompaction" => {
+                                if notif_method == "item/completed" {
+                                    cb.on_compaction(
+                                        "completed",
+                                        &json!({ "source": "native", "trigger": "auto" }),
+                                    );
+                                    cb.on_activity("上下文压缩完成，继续处理…");
+                                } else {
+                                    cb.on_compaction(
+                                        "started",
+                                        &json!({ "source": "native", "trigger": "auto" }),
+                                    );
+                                    cb.on_activity("正在压缩上下文…");
+                                }
+                            }
+                            "agentMessage" if notif_method == "item/completed" => {
+                                if item_id.is_empty() || !streamed_msg_ids.contains(&item_id) {
+                                    if let Some(text) = item
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
                                         if !collected.is_empty() {
                                             collected.push_str("\n\n");
                                             cb.on_delta("\n\n");
                                         }
                                         collected.push_str(text);
                                         cb.on_delta(text);
+                                        if !item_id.is_empty() {
+                                            streamed_msg_ids.insert(item_id);
+                                        }
                                     }
-                                } else if item_type == "command_execution"
-                                    || item_type == "file_change"
-                                    || item_type == "mcp_tool_call"
-                                {
-                                    let phase = if event_type == "item.started" {
-                                        "started"
-                                    } else {
-                                        "completed"
-                                    };
-                                    let dedup = item
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .map(|id| format!("codex:{phase}:{id}"));
-                                    cb.on_tool(phase, item_type, item, dedup.as_deref());
                                 }
                             }
+                            "reasoning" if notif_method == "item/completed" => {
+                                if item_id.is_empty() || !streamed_reason_ids.contains(&item_id) {
+                                    let text = codex_reasoning_item_text(item);
+                                    if !text.is_empty() {
+                                        if !collected_thinking.is_empty() {
+                                            collected_thinking.push_str("\n\n");
+                                            cb.on_thinking("\n\n");
+                                        }
+                                        collected_thinking.push_str(&text);
+                                        cb.on_thinking(&text);
+                                        if let Some(headline) = extract_reasoning_headline(&text) {
+                                            cb.on_activity(&headline);
+                                        }
+                                        if !item_id.is_empty() {
+                                            streamed_reason_ids.insert(item_id);
+                                        }
+                                    }
+                                }
+                            }
+                            "commandExecution"
+                            | "fileChange"
+                            | "mcpToolCall"
+                            | "dynamicToolCall"
+                            | "webSearch"
+                            | "collabAgentToolCall" => {
+                                let phase = if notif_method == "item/started" {
+                                    "started"
+                                } else {
+                                    let status_l = item
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    let failed = matches!(
+                                        status_l.as_str(),
+                                        "failed" | "declined" | "error"
+                                    ) || item
+                                        .get("exitCode")
+                                        .and_then(Value::as_i64)
+                                        .is_some_and(|code| code != 0)
+                                        || item.get("error").is_some_and(|e| !e.is_null());
+                                    if failed { "failed" } else { "completed" }
+                                };
+                                let label =
+                                    format_tool_label(normalize_codex_tool_kind(item_type), item);
+                                let dedup = (!item_id.is_empty())
+                                    .then(|| format!("codex:{phase}:{item_id}"));
+                                cb.on_tool(phase, &label, item, dedup.as_deref());
+                                if phase == "completed" || phase == "failed" {
+                                    cb.on_activity("正在整理结果并继续思考…");
+                                } else {
+                                    cb.on_activity(&label);
+                                }
+                            }
+                            _ => {}
                         }
-                        "turn.completed" => {
-                            if let Some(usage) = v.get("usage") {
-                                result.usage_json = Some(usage.clone());
+                    }
+                }
+                "thread/compacted" => {
+                    cb.on_compaction(
+                        "completed",
+                        &json!({ "source": "native", "trigger": "auto" }),
+                    );
+                    cb.on_activity("上下文压缩完成，继续处理…");
+                }
+                "thread/tokenUsage/updated" => {
+                    if let Some(last) = params.pointer("/tokenUsage/last").and_then(Value::as_object)
+                    {
+                        let mut usage = serde_json::Map::new();
+                        for (src, dst) in [
+                            ("inputTokens", "inputTokens"),
+                            ("cachedInputTokens", "cachedInputTokens"),
+                            ("cacheWriteInputTokens", "cacheCreationInputTokens"),
+                            ("outputTokens", "outputTokens"),
+                            ("reasoningOutputTokens", "reasoningTokens"),
+                            ("totalTokens", "totalTokens"),
+                        ] {
+                            if let Some(val) = last.get(src) {
+                                usage.insert(dst.into(), val.clone());
                             }
                         }
-                        "error" | "turn.failed" => {
-                            let msg = v
-                                .get("message")
-                                .or_else(|| v.pointer("/error/message"))
+                        if let Some(ctx) = params
+                            .pointer("/tokenUsage/modelContextWindow")
+                            .and_then(Value::as_u64)
+                            .filter(|&n| n > 0)
+                        {
+                            usage.insert("contextWindow".into(), json!(ctx));
+                        }
+                        result.usage_json = Some(Value::Object(usage));
+                    }
+                }
+                "turn/started" => {
+                    if active_turn_id.is_none() {
+                        if let Some(tid) = params.pointer("/turn/id").and_then(Value::as_str) {
+                            active_turn_id = Some(tid.to_string());
+                            result.native_turn_id = Some(tid.to_string());
+                        }
+                    }
+                    cb.on_activity("正在思考…");
+                }
+                "turn/completed" => {
+                    let status = params
+                        .pointer("/turn/status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    match status {
+                        "interrupted" => {
+                            result.cancelled = true;
+                        }
+                        "failed" => {
+                            let msg = params
+                                .pointer("/turn/error/message")
                                 .and_then(Value::as_str)
                                 .unwrap_or("Codex 执行失败");
                             result.error_message = Some(msg.to_string());
-                            if msg.to_lowercase().contains("rate limit")
-                                || msg.to_lowercase().contains("quota")
-                            {
-                                result.error_code = Some("quota_exceeded".into());
-                            } else {
-                                result.error_code = Some("engine_error".into());
-                            }
+                            result.error_code = Some(
+                                if msg.to_lowercase().contains("rate limit")
+                                    || msg.to_lowercase().contains("quota")
+                                {
+                                    "quota_exceeded"
+                                } else {
+                                    "engine_error"
+                                }
+                                .into(),
+                            );
                         }
                         _ => {}
                     }
-                } else if !line.trim().is_empty() {
-                    if !collected.is_empty() {
-                        collected.push('\n');
-                        cb.on_delta("\n");
+                    break;
+                }
+                "error" => {
+                    let will_retry = params
+                        .get("willRetry")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !will_retry {
+                        if let Some(msg) = params
+                            .pointer("/error/message")
+                            .or_else(|| params.get("message"))
+                            .and_then(Value::as_str)
+                        {
+                            result.error_message = Some(msg.to_string());
+                            result.error_code = Some(
+                                if msg.to_lowercase().contains("rate limit")
+                                    || msg.to_lowercase().contains("quota")
+                                {
+                                    "quota_exceeded"
+                                } else {
+                                    "engine_error"
+                                }
+                                .into(),
+                            );
+                        }
                     }
-                    collected.push_str(&line);
-                    cb.on_delta(&line);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // 3. 客户端请求的响应（有 id 无 method）
+        let Some(resp_id) = v.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        if resp_id == 1 {
+            if let Some(err) = v.get("error") {
+                result.error_code = Some("codex_init_failed".into());
+                result.error_message = Some(err.to_string());
+                break;
+            }
+            send_codex_rpc(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            );
+            if let Some(resume_id) = req
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tried_resume = true;
+                let rid = next_id;
+                next_id += 1;
+                let mut params = json!({
+                    "threadId": resume_id,
+                    "cwd": cwd_str,
+                    "sandbox": perm.sandbox,
+                    "approvalPolicy": perm.approval_policy,
+                    "approvalsReviewer": perm.approvals_reviewer,
+                    "excludeTurns": true,
+                });
+                if let Some(map) = params.as_object_mut() {
+                    if let Some(m) = model_opt {
+                        map.insert("model".into(), json!(m));
+                    }
+                    if let Some(tier) = service_tier_opt {
+                        map.insert("serviceTier".into(), json!(tier));
+                    }
+                }
+                thread_req_id = Some(rid);
+                send_codex_rpc(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "method": "thread/resume",
+                        "params": params
+                    }),
+                );
+            } else {
+                thread_req_id = Some(send_thread_start(&mut stdin, &mut next_id));
+            }
+        } else if Some(resp_id) == thread_req_id {
+            if v.get("error").is_some() && tried_resume {
+                tried_resume = false;
+                thread_req_id = Some(send_thread_start(&mut stdin, &mut next_id));
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                result.error_code = Some("codex_thread_failed".into());
+                result.error_message = Some(err.to_string());
+                break;
+            }
+            let tid = v
+                .pointer("/result/thread/id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| req.resume_session_id.clone());
+            if result.actual_model.is_none() {
+                result.actual_model = v
+                    .pointer("/result/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            let Some(thread_id) = tid else {
+                result.error_code = Some("codex_thread_missing".into());
+                result.error_message = Some("Codex 未返回有效会话 ID".into());
+                break;
+            };
+            result.native_session_id = Some(thread_id.clone());
+            cb.on_native_session(&thread_id);
+            active_thread_id = Some(thread_id.clone());
+
+            let rid = next_id;
+            next_id += 1;
+            let mut turn_params = json!({
+                "threadId": thread_id,
+                "input": [{ "type": "text", "text": req.prompt }],
+                "cwd": cwd_str,
+                "approvalPolicy": perm.approval_policy,
+                "approvalsReviewer": perm.approvals_reviewer,
+                "sandboxPolicy": perm.sandbox_policy,
+            });
+            if let Some(map) = turn_params.as_object_mut() {
+                if let Some(m) = model_opt {
+                    map.insert("model".into(), json!(m));
+                }
+                if let Some(eff) = effort_opt {
+                    map.insert("effort".into(), json!(eff));
+                }
+                if let Some(tier) = service_tier_opt {
+                    map.insert("serviceTier".into(), json!(tier));
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            cb.on_activity("正在思考…");
+            turn_req_id = Some(rid);
+            send_codex_rpc(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "method": "turn/start",
+                    "params": turn_params
+                }),
+            );
+        } else if Some(resp_id) == turn_req_id {
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex 回合启动失败");
+                result.error_code = Some("engine_error".into());
+                result.error_message = Some(msg.to_string());
+                break;
+            }
+            if let Some(turn_id) = v.pointer("/result/turn/id").and_then(Value::as_str) {
+                active_turn_id = Some(turn_id.to_string());
+                result.native_turn_id = Some(turn_id.to_string());
+            }
         }
     }
 
-    let status = child.wait().ok();
-    let stderr_text = err_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    drop(stdin);
+    kill_process_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr_text = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     result.final_text = collected;
-    if !result.cancelled && result.error_message.is_none() {
-        if let Some(s) = status {
-            if !s.success() && result.final_text.trim().is_empty() {
-                result.error_code = Some("exit_nonzero".into());
-                result.error_message = Some(if stderr_text.trim().is_empty() {
-                    format!("Codex 退出码：{s}")
-                } else {
-                    stderr_text.trim().to_string()
-                });
-            }
-        }
+    result.thinking_text = collected_thinking;
+    if !result.cancelled
+        && result.error_message.is_none()
+        && result.final_text.trim().is_empty()
+        && !stderr_text.trim().is_empty()
+    {
+        result.error_code = Some("codex_empty".into());
+        result.error_message = Some(stderr_text.trim().to_string());
     }
     result
 }

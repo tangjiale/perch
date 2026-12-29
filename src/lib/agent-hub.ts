@@ -223,12 +223,36 @@ export interface AgentHubUsageSnapshot {
   observedAt: number;
 }
 
+export interface AgentHubGitFileChange {
+  path: string;
+  oldPath?: string | null;
+  status: "modified" | "added" | "deleted" | "renamed" | "copied" | "untracked" | "unmerged" | string;
+  staged: boolean;
+  unstaged: boolean;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface AgentHubGitFileDiff {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  truncated: boolean;
+  diff: string;
+}
+
 export interface AgentHubGitSnapshot {
   isGit: boolean;
   branch?: string | null;
   head?: string | null;
   statusShort: string;
   diffStat: string;
+  files?: AgentHubGitFileChange[];
+  totalAdditions?: number;
+  totalDeletions?: number;
 }
 
 export interface AgentHubConversationDetail {
@@ -242,6 +266,36 @@ export interface AgentHubConversationDetail {
   activeRunId?: string | null;
   liveText?: string;
   liveSeq?: number;
+  liveThinking?: string;
+  liveThinkingSeq?: number;
+  liveActivity?: string | null;
+  liveCompacting?: AgentHubCompactingState | null;
+}
+
+export interface AgentHubCompactionRule {
+  agentType: string;
+  ruleLabel: string;
+  thresholdPercent: number;
+  thresholdTokens: number;
+  nativeSlashCompact: boolean;
+  strategyNote: string;
+}
+
+export interface AgentHubCompactingState {
+  agentType?: string;
+  ruleLabel?: string;
+  trigger?: string;
+  source?: string;
+  preTokens?: number;
+  startedAt?: number;
+}
+
+export interface AgentHubCompactInput {
+  conversationId: string;
+  connectionId: string;
+  modelId?: string;
+  focus?: string;
+  trigger?: string;
 }
 
 export interface AgentHubAttachment {
@@ -315,6 +369,7 @@ export interface AgentHubUsagePreferences {
   defaultExecEffort?: string | null;
   defaultExecFastMode?: boolean;
   defaultAutoHandoff?: boolean;
+  defaultPermissionMode?: string;
 }
 
 export const DEFAULT_USAGE_PREFERENCES: AgentHubUsagePreferences = {
@@ -329,6 +384,7 @@ export const DEFAULT_USAGE_PREFERENCES: AgentHubUsagePreferences = {
   defaultExecEffort: null,
   defaultExecFastMode: false,
   defaultAutoHandoff: false,
+  defaultPermissionMode: "default",
 };
 
 export const USAGE_AUTO_REFRESH_OPTIONS = [
@@ -457,7 +513,10 @@ export const PICKER_AGENT_ORDER = [
   "grok",
   "opencode",
   "dsh",
+  "kimi",
+  "pi",
   "glm_coding_plan",
+  "minimax",
 ] as const;
 
 export const EFFORT_LABELS: Record<string, string> = {
@@ -719,6 +778,80 @@ export interface AgentHubContextUsage {
   maxText: string;
   sourceNote: string;
   isEstimatedFromRun: boolean;
+  compactionRule: AgentHubCompactionRule;
+}
+
+export function resolveAgentCompactionRule(
+  agentType?: string | null,
+  modelId?: string | null,
+  maxTokens = 200_000,
+): AgentHubCompactionRule {
+  const a = (agentType || "").trim().toLowerCase();
+  const m = (modelId || "").trim().toLowerCase();
+  const isClaude1m =
+    m.includes("claude-opus-4-6") ||
+    m.includes("claude-sonnet-4-6") ||
+    /claude-[a-z]+-5-5/.test(m);
+
+  let ruleLabel = "通用预算压缩";
+  let thresholdPercent = 80;
+  let nativeSlashCompact = false;
+  let strategyNote = "接近窗口上限时生成摘要检查点";
+
+  if (a === "codex" || m.startsWith("gpt-6") || m.startsWith("gpt-5")) {
+    ruleLabel = "Codex 自动压缩";
+    thresholdPercent = 90;
+    strategyNote = "接近 90% 窗口时自动压缩历史";
+  } else if (a === "claude" || m.startsWith("claude")) {
+    ruleLabel = "Claude Code 原生压缩";
+    thresholdPercent = isClaude1m ? 80 : 83;
+    nativeSlashCompact = true;
+    strategyNote = "原生 --autocompact auto，手动支持 /compact";
+  } else if (a === "antigravity" || m.startsWith("gemini-")) {
+    ruleLabel = "Antigravity 自动压缩";
+    thresholdPercent = 50;
+    strategyNote = "约 50%（~500k）触发原生压缩";
+  } else if (a === "grok" || m.startsWith("grok")) {
+    ruleLabel = "Grok 自动压缩";
+    thresholdPercent = 80;
+    strategyNote = "约 80% 窗口自动触发摘要压缩";
+  } else if (a === "opencode") {
+    ruleLabel = "OpenCode 自动压缩";
+    thresholdPercent = 80;
+    strategyNote = "约 80% 窗口自动触发摘要压缩";
+  } else if (a === "dsh" || a === "deepseek_api" || m.startsWith("deepseek")) {
+    ruleLabel = "DeepSeek 紧凑压缩";
+    thresholdPercent = 80;
+    strategyNote = "128k 紧凑预算，优先保留目标与最近结果";
+  } else if (a === "glm_coding_plan" || m.startsWith("glm")) {
+    ruleLabel = "GLM Coding Plan 压缩";
+    thresholdPercent = 80;
+    nativeSlashCompact = true;
+    strategyNote = "沿用宿主压缩规则，手动可走 /compact";
+  } else if (a === "kimi" || m.startsWith("kimi")) {
+    ruleLabel = "Kimi Code 自动压缩";
+    thresholdPercent = 80;
+    strategyNote = "长窗口约 80% 自动触发摘要压缩";
+  } else if (a === "minimax" || m.startsWith("minimax")) {
+    ruleLabel = "MiniMax 紧凑压缩";
+    thresholdPercent = 80;
+    nativeSlashCompact = true;
+    strategyNote = "沿用宿主压缩规则，手动可走 /compact";
+  } else if (a === "pi") {
+    ruleLabel = "Pi 原生压缩";
+    thresholdPercent = 80;
+    nativeSlashCompact = true;
+    strategyNote = "原生 RPC compact 指令，手动支持 /compact";
+  }
+
+  return {
+    agentType: a || "generic",
+    ruleLabel,
+    thresholdPercent,
+    thresholdTokens: Math.round((maxTokens * thresholdPercent) / 100),
+    nativeSlashCompact,
+    strategyNote,
+  };
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -747,6 +880,140 @@ function readPositiveNumber(
     }
   }
   return null;
+}
+
+function readNonNegativeNumber(
+  obj: Record<string, unknown>,
+  keys: string[],
+): number | null {
+  for (const key of keys) {
+    const raw = obj[key];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return raw;
+    }
+    if (typeof raw === "string" && raw.trim() !== "") {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return null;
+}
+
+export interface AgentHubParsedTokenUsage {
+  totalInputTokens: number;
+  cachedInputTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
+  thoughtTokens: number | null;
+  totalTokens: number;
+  costUsd: number | null;
+}
+
+export function parseRunTokenUsage(
+  usage?: Record<string, unknown> | null,
+  agentType?: string | null,
+): AgentHubParsedTokenUsage | null {
+  if (!usage || typeof usage !== "object") return null;
+
+  const rawInput = readNonNegativeNumber(usage, [
+    "inputTokens",
+    "input_tokens",
+    "promptTokens",
+    "prompt_tokens",
+    "promptTokenCount",
+    "prompt_token_count",
+  ]);
+  const cacheRead = readNonNegativeNumber(usage, [
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+    "cachedInputTokens",
+    "cached_input_tokens",
+    "cachedReadTokens",
+    "cached_read_tokens",
+    "cachedContentTokenCount",
+    "cached_content_token_count",
+    "prompt_cache_hit_tokens",
+  ]);
+  const cacheWrite = readNonNegativeNumber(usage, [
+    "cache_creation_input_tokens",
+    "cacheCreationInputTokens",
+    "cachedWriteTokens",
+    "cached_write_tokens",
+    "cacheCreationTokens",
+  ]);
+  const outputTokens = readNonNegativeNumber(usage, [
+    "outputTokens",
+    "output_tokens",
+    "completionTokens",
+    "completion_tokens",
+    "candidatesTokenCount",
+    "candidates_token_count",
+  ]);
+  const thoughtTokens = readNonNegativeNumber(usage, [
+    "thoughtTokens",
+    "thought_tokens",
+    "thoughtsTokenCount",
+    "reasoningTokens",
+    "reasoning_tokens",
+  ]);
+  const explicitTotal = readPositiveNumber(usage, [
+    "totalTokens",
+    "total_tokens",
+    "totalTokenCount",
+    "total_token_count",
+    "used",
+  ]);
+  const costUsd = readPositiveNumber(usage, ["totalCostUsd", "total_cost_usd"]);
+
+  const hasAnthropicCacheKeys =
+    "cache_read_input_tokens" in usage ||
+    "cacheReadInputTokens" in usage ||
+    "cache_creation_input_tokens" in usage ||
+    "cacheCreationInputTokens" in usage ||
+    (agentType || "").toLowerCase() === "claude";
+
+  let totalInputTokens = 0;
+  if (rawInput !== null) {
+    if (
+      hasAnthropicCacheKeys ||
+      (cacheRead !== null && rawInput < cacheRead)
+    ) {
+      totalInputTokens =
+        rawInput + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    } else {
+      // Codex / OpenAI / Gemini / DeepSeek / ACP: input_tokens 已包含 cached_input_tokens
+      totalInputTokens = rawInput;
+    }
+  } else if (cacheRead !== null || cacheWrite !== null) {
+    totalInputTokens = (cacheRead ?? 0) + (cacheWrite ?? 0);
+  } else if (explicitTotal !== null) {
+    const usedOnly = readPositiveNumber(usage, ["used"]);
+    if (usedOnly !== null) {
+      totalInputTokens = usedOnly;
+    } else {
+      const derived =
+        explicitTotal - (outputTokens ?? 0) - (thoughtTokens ?? 0);
+      totalInputTokens = derived > 0 ? derived : explicitTotal;
+    }
+  }
+
+  const totalTokens = explicitTotal
+    ? Math.round(explicitTotal)
+    : Math.round(
+        totalInputTokens + (outputTokens ?? 0) + (thoughtTokens ?? 0),
+      );
+
+  if (totalInputTokens <= 0 && totalTokens <= 0) return null;
+
+  return {
+    totalInputTokens: Math.round(totalInputTokens),
+    cachedInputTokens: cacheRead !== null ? Math.round(cacheRead) : null,
+    cacheWriteTokens: cacheWrite !== null ? Math.round(cacheWrite) : null,
+    outputTokens: outputTokens !== null ? Math.round(outputTokens) : null,
+    thoughtTokens: thoughtTokens !== null ? Math.round(thoughtTokens) : null,
+    totalTokens,
+    costUsd,
+  };
 }
 
 export function resolveModelContextWindow(
@@ -785,6 +1052,16 @@ export function resolveModelContextWindow(
   if (m.startsWith("grok") || a === "grok") {
     return 256_000;
   }
+  if (a === "kimi" || m.startsWith("kimi")) {
+    if (m.includes("k3")) return 1_000_000;
+    return 256_000;
+  }
+  if (a === "minimax" || m.startsWith("minimax")) {
+    return 204_800;
+  }
+  if (a === "pi") {
+    return 200_000;
+  }
   if (
     m.startsWith("deepseek") ||
     a === "dsh" ||
@@ -799,30 +1076,336 @@ export function resolveModelContextWindow(
 
 export function extractRunContextTokens(
   usage?: Record<string, unknown> | null,
+  agentType?: string | null,
 ): number | null {
-  if (!usage || typeof usage !== "object") return null;
-  const total = readPositiveNumber(usage, ["totalTokens", "total_tokens"]);
-  if (total) return Math.round(total);
+  const parsed = parseRunTokenUsage(usage, agentType);
+  return parsed && parsed.totalTokens > 0 ? parsed.totalTokens : null;
+}
 
-  const input =
-    readPositiveNumber(usage, ["inputTokens", "input_tokens"]) ?? 0;
-  const cached =
-    readPositiveNumber(usage, [
-      "cachedInputTokens",
-      "cached_input_tokens",
-      "cache_read_input_tokens",
-      "cachedReadTokens",
-    ]) ?? 0;
-  const cacheCreate =
-    readPositiveNumber(usage, [
-      "cache_creation_input_tokens",
-      "cacheCreationTokens",
-    ]) ?? 0;
-  const output =
-    readPositiveNumber(usage, ["outputTokens", "output_tokens"]) ?? 0;
+export interface AgentHubInputTokenSummary {
+  totalInputTokens: number;
+  cachedInputTokens: number | null;
+  label: string;
+  tooltip: string;
+}
 
-  const sum = input + cached + cacheCreate + output;
-  return sum > 0 ? Math.round(sum) : null;
+export function formatUserInputTokenSummary(
+  runUsage?: Record<string, unknown> | null,
+  agentType?: string | null,
+): AgentHubInputTokenSummary | null {
+  const parsed = parseRunTokenUsage(runUsage, agentType);
+  if (!parsed || parsed.totalInputTokens <= 0) return null;
+  const hitRate =
+    parsed.cachedInputTokens !== null
+      ? Math.min(
+          100,
+          Math.round((parsed.cachedInputTokens / parsed.totalInputTokens) * 100),
+        )
+      : null;
+  const cachedText =
+    parsed.cachedInputTokens !== null
+      ? `${formatCompactTokens(parsed.cachedInputTokens)} (${hitRate}%)`
+      : "--";
+  const label = `输入 ${formatCompactTokens(parsed.totalInputTokens)} · 缓存 ${cachedText}`;
+  const parts = [
+    `本轮输入总计 ${parsed.totalInputTokens.toLocaleString()} tokens（含系统提示、工具调用、Skill、MCP 与历史上下文）`,
+  ];
+  if (parsed.cachedInputTokens !== null && hitRate !== null) {
+    parts.push(
+      `缓存命中 ${parsed.cachedInputTokens.toLocaleString()} tokens（${hitRate}%）`,
+    );
+  } else {
+    parts.push("未上报缓存 token 明细");
+  }
+  if (parsed.cacheWriteTokens !== null && parsed.cacheWriteTokens > 0) {
+    parts.push(
+      `缓存写入 ${parsed.cacheWriteTokens.toLocaleString()} tokens`,
+    );
+  }
+  return {
+    totalInputTokens: parsed.totalInputTokens,
+    cachedInputTokens: parsed.cachedInputTokens,
+    label,
+    tooltip: parts.join(" · "),
+  };
+}
+
+export interface AgentHubReplyTokenSummary {
+  totalTokens: number;
+  estimated: boolean;
+  label: string;
+  tooltip: string;
+}
+
+export function formatReplyTokenSummary(input: {
+  runUsage?: Record<string, unknown> | null;
+  messageUsage?: Record<string, unknown> | null;
+  agentType?: string | null;
+  content?: string;
+  thinking?: string;
+}): AgentHubReplyTokenSummary | null {
+  const usage =
+    input.runUsage && typeof input.runUsage === "object"
+      ? input.runUsage
+      : input.messageUsage && typeof input.messageUsage === "object"
+        ? input.messageUsage
+        : null;
+
+  const parsed = parseRunTokenUsage(usage, input.agentType);
+  if (parsed && parsed.totalTokens > 0) {
+    const details: string[] = [];
+    if (parsed.totalInputTokens > 0) {
+      details.push(`输入 ${formatCompactTokens(parsed.totalInputTokens)}`);
+    }
+    if (parsed.cachedInputTokens !== null && parsed.cachedInputTokens > 0) {
+      details.push(`缓存读取 ${formatCompactTokens(parsed.cachedInputTokens)}`);
+    }
+    if (parsed.cacheWriteTokens !== null && parsed.cacheWriteTokens > 0) {
+      details.push(`缓存写入 ${formatCompactTokens(parsed.cacheWriteTokens)}`);
+    }
+    if (parsed.outputTokens !== null && parsed.outputTokens > 0) {
+      details.push(`输出 ${formatCompactTokens(parsed.outputTokens)}`);
+    }
+    if (parsed.thoughtTokens !== null && parsed.thoughtTokens > 0) {
+      details.push(`思考 ${formatCompactTokens(parsed.thoughtTokens)}`);
+    }
+    if (parsed.costUsd) {
+      details.push(`费用 $${parsed.costUsd.toFixed(4)}`);
+    }
+    const label = `${formatCompactTokens(parsed.totalTokens)} tokens`;
+    const tooltip =
+      details.length > 0
+        ? `本轮消耗 ${parsed.totalTokens.toLocaleString()} tokens（${details.join(" · ")}）`
+        : `本轮消耗 ${parsed.totalTokens.toLocaleString()} tokens`;
+    return {
+      totalTokens: parsed.totalTokens,
+      estimated: false,
+      label,
+      tooltip,
+    };
+  }
+
+  const estimated =
+    estimateTextTokens((input.content || "").trim()) +
+    estimateTextTokens((input.thinking || "").trim());
+  if (estimated <= 0) return null;
+  return {
+    totalTokens: estimated,
+    estimated: true,
+    label: `约 ${formatCompactTokens(estimated)} tokens`,
+    tooltip: `未收到 Agent 用量统计，按回复与思考内容估算约 ${estimated.toLocaleString()} tokens`,
+  };
+}
+
+export type AgentHubMarkdownImageRef =
+  | { kind: "data"; src: string }
+  | { kind: "remote"; url: string }
+  | { kind: "local"; path: string }
+  | { kind: "invalid" };
+
+export function classifyMarkdownImageSrc(
+  rawSrc?: string | null,
+): AgentHubMarkdownImageRef {
+  const trimmed = (rawSrc || "").trim();
+  if (!trimmed) return { kind: "invalid" };
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(trimmed)) {
+    return { kind: "data", src: trimmed.replace(/\s+/g, "") };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:") || lower.startsWith("javascript:") || lower.startsWith("vbscript:")) {
+    return { kind: "invalid" };
+  }
+  if (lower.startsWith("http://") || lower.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return { kind: "remote", url: parsed.toString() };
+      }
+    } catch {
+      return { kind: "invalid" };
+    }
+    return { kind: "invalid" };
+  }
+  if (lower.startsWith("blob:")) {
+    return { kind: "invalid" };
+  }
+  return { kind: "local", path: trimmed };
+}
+
+export interface AgentHubAgentTokenBreakdown {
+  connectionId: string;
+  agentType: string;
+  displayName: string;
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  outputTokens: number;
+  thoughtTokens: number;
+  latestContextTokens: number;
+  handoffTokens: number;
+  costUsd?: number | null;
+  sessionCount: number;
+  runCount: number;
+  source: "native_session" | "run_usage" | "estimated" | string;
+}
+
+export interface AgentHubConversationTokenStats {
+  conversationId: string;
+  totalTokens: number;
+  totalInputTokens: number;
+  totalCachedTokens?: number | null;
+  totalOutputTokens: number;
+  totalCostUsd?: number | null;
+  handoffOverheadTokens: number;
+  activeContextTokens: number;
+  agentCount: number;
+  byAgent: AgentHubAgentTokenBreakdown[];
+  updatedAt: number;
+}
+
+export function computeFallbackConversationTokenStats(
+  detail: AgentHubConversationDetail,
+  connections: AgentHubConnection[] = [],
+): AgentHubConversationTokenStats {
+  const connMap = new Map(connections.map((c) => [c.id, c]));
+  const byKey = new Map<string, AgentHubAgentTokenBreakdown>();
+  let handoffOverheadTokens = 0;
+  let activeContextTokens = 0;
+  let activeContextTs = -1;
+
+  for (const run of detail.runs || []) {
+    const key = `${run.connectionId}::${run.agentType}`;
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = {
+        connectionId: run.connectionId,
+        agentType: run.agentType,
+        displayName: connMap.get(run.connectionId)?.displayName || run.agentType,
+        totalTokens: 0,
+        inputTokens: 0,
+        cachedInputTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        latestContextTokens: 0,
+        handoffTokens: 0,
+        costUsd: null,
+        sessionCount: 0,
+        runCount: 0,
+        source: "run_usage",
+      };
+      byKey.set(key, entry);
+    }
+    entry.runCount += 1;
+
+    if (
+      run.handoff &&
+      typeof run.handoff === "object" &&
+      run.handoff.mode === "handoff"
+    ) {
+      const est = readPositiveNumber(run.handoff, ["estimatedTokens"]);
+      if (est) {
+        const rounded = Math.round(est);
+        entry.handoffTokens += rounded;
+        handoffOverheadTokens += rounded;
+      }
+    }
+
+    const parsed = parseRunTokenUsage(run.usage, run.agentType);
+    if (!parsed) continue;
+    entry.totalTokens += parsed.totalTokens;
+    entry.inputTokens += parsed.totalInputTokens;
+    if (parsed.cachedInputTokens !== null) {
+      entry.cachedInputTokens = (entry.cachedInputTokens ?? 0) + parsed.cachedInputTokens;
+    }
+    if (parsed.cacheWriteTokens !== null) {
+      entry.cacheWriteTokens = (entry.cacheWriteTokens ?? 0) + parsed.cacheWriteTokens;
+    }
+    entry.outputTokens += parsed.outputTokens ?? 0;
+    entry.thoughtTokens += parsed.thoughtTokens ?? 0;
+    if (parsed.costUsd) {
+      entry.costUsd = (entry.costUsd ?? 0) + parsed.costUsd;
+    }
+    const ts = run.endedAt ?? run.startedAt;
+    if (ts >= activeContextTs) {
+      activeContextTs = ts;
+      activeContextTokens = parsed.totalTokens;
+    }
+    if (parsed.totalTokens > entry.latestContextTokens) {
+      entry.latestContextTokens = parsed.totalTokens;
+    }
+  }
+
+  let byAgent = Array.from(byKey.values()).filter((a) => a.totalTokens > 0);
+  if (byAgent.length === 0 && detail.messages.length > 0) {
+    let msgTotal = 0;
+    let inTotal = 0;
+    let outTotal = 0;
+    for (const m of detail.messages) {
+      const t = estimateTextTokens(m.content);
+      msgTotal += t;
+      if (m.role === "user") inTotal += t;
+      else if (m.role === "assistant") outTotal += t;
+    }
+    if (msgTotal > 0) {
+      const lastRun = [...(detail.runs || [])]
+        .reverse()
+        .find((r) => r.stage !== "compacting");
+      const connId = lastRun?.connectionId || detail.conversation.activeConnectionId || "session";
+      const agentType = lastRun?.agentType || connMap.get(connId)?.agentType || connId;
+      byAgent = [
+        {
+          connectionId: connId,
+          agentType,
+          displayName: connMap.get(connId)?.displayName || agentType,
+          totalTokens: msgTotal,
+          inputTokens: inTotal,
+          cachedInputTokens: null,
+          cacheWriteTokens: null,
+          outputTokens: outTotal,
+          thoughtTokens: 0,
+          latestContextTokens: msgTotal,
+          handoffTokens: 0,
+          costUsd: null,
+          sessionCount: 0,
+          runCount: detail.runs.length,
+          source: "estimated",
+        },
+      ];
+      activeContextTokens = msgTotal;
+    }
+  }
+
+  byAgent.sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const totalTokens = byAgent.reduce((sum, a) => sum + a.totalTokens, 0);
+  const totalInputTokens = byAgent.reduce((sum, a) => sum + a.inputTokens, 0);
+  const totalOutputTokens = byAgent.reduce((sum, a) => sum + a.outputTokens, 0);
+  const cachedItems = byAgent.filter((a) => a.cachedInputTokens !== null);
+  const totalCachedTokens =
+    cachedItems.length > 0
+      ? cachedItems.reduce((sum, a) => sum + (a.cachedInputTokens ?? 0), 0)
+      : null;
+  const costItems = byAgent.filter((a) => a.costUsd !== null && a.costUsd !== undefined);
+  const totalCostUsd =
+    costItems.length > 0
+      ? costItems.reduce((sum, a) => sum + (a.costUsd ?? 0), 0)
+      : null;
+
+  return {
+    conversationId: detail.conversation.id,
+    totalTokens,
+    totalInputTokens,
+    totalCachedTokens,
+    totalOutputTokens,
+    totalCostUsd,
+    handoffOverheadTokens,
+    activeContextTokens,
+    agentCount: byAgent.length,
+    byAgent,
+    updatedAt: Date.now(),
+  };
 }
 
 export function estimateTextTokens(text: string): number {
@@ -868,7 +1451,7 @@ export function computeConversationContextUsage({
   let latestRunTokens: number | null = null;
 
   for (const run of runs) {
-    const tokens = extractRunContextTokens(run.usage);
+    const tokens = extractRunContextTokens(run.usage, run.agentType);
     if (tokens === null) continue;
     const runTime = run.endedAt ?? run.startedAt;
     const prevTime = latestRun ? (latestRun.endedAt ?? latestRun.startedAt) : -1;
@@ -883,13 +1466,39 @@ export function computeConversationContextUsage({
     agentType,
     latestRun?.usage,
   );
+  const compactionRule = resolveAgentCompactionRule(agentType, modelId, maxTokens);
   const draftTokens = estimateTextTokens(draftInput.trim());
+
+  const lastCompaction = [...messages]
+    .reverse()
+    .find((m) => m.role === "system" && m.messageKind === "compaction");
+  const latestRunTime = latestRun
+    ? (latestRun.endedAt ?? latestRun.startedAt)
+    : -1;
+  const useCompactionCheckpoint = Boolean(
+    lastCompaction && lastCompaction.createdAt >= latestRunTime,
+  );
 
   let usedTokens = 0;
   let isEstimatedFromRun = false;
   let sourceNote = "根据当前会话内容估算";
 
-  if (latestRun && latestRunTokens !== null) {
+  if (useCompactionCheckpoint && lastCompaction) {
+    const metaPost = readPositiveNumber(
+      lastCompaction.metadata && typeof lastCompaction.metadata === "object"
+        ? (lastCompaction.metadata as Record<string, unknown>)
+        : {},
+      ["postTokens", "post_tokens"],
+    );
+    const summaryTokens = metaPost
+      ? Math.round(metaPost)
+      : estimateTextTokens(lastCompaction.content);
+    const trailingMsgTokens = messages
+      .filter((m) => m.seq > lastCompaction.seq && (m.role === "user" || m.role === "assistant"))
+      .reduce((acc, m) => acc + estimateTextTokens(m.content), 0);
+    usedTokens = summaryTokens + trailingMsgTokens + draftTokens;
+    sourceNote = "基于上次压缩摘要估算";
+  } else if (latestRun && latestRunTokens !== null) {
     const cutoff = latestRun.endedAt ?? latestRun.startedAt;
     const trailingMsgTokens = messages
       .filter((m) => m.runId !== latestRun!.id && m.createdAt > cutoff)
@@ -923,6 +1532,7 @@ export function computeConversationContextUsage({
     maxText: formatCompactTokens(maxTokens),
     sourceNote,
     isEstimatedFromRun,
+    compactionRule,
   };
 }
 
@@ -965,7 +1575,10 @@ const AGENT_FALLBACK_NAMES: Record<string, string> = {
   grok: "Grok",
   opencode: "OpenCode",
   dsh: "DSH Harness",
+  kimi: "Kimi Code",
+  pi: "Pi",
   glm_coding_plan: "GLM Coding Plan",
+  minimax: "MiniMax",
   deepseek_api: "DeepSeek",
 };
 
@@ -1062,4 +1675,753 @@ export function detectMessageHandoff(params: {
     toLabel,
     reason,
   };
+}
+
+export interface AgentHubToolStep {
+  id: string;
+  name: string;
+  phase: "running" | "completed" | "failed";
+  startedAt: number;
+  endedAt?: number;
+  detail?: Record<string, unknown>;
+}
+
+export interface AgentHubQueuedMessage {
+  id: string;
+  conversationId: string;
+  content: string;
+  attachments: AgentHubAttachment[];
+  mode: string;
+  permissionMode: string;
+  connectionId: string;
+  modelId?: string;
+  effort?: string;
+  fastMode: boolean;
+  stage: string;
+  createdAt: number;
+}
+
+function readEventToolId(ev: AgentHubEvent): string {
+  const top = ev.payload?.toolId;
+  if (typeof top === "string" && top.trim()) return top.trim();
+  const detail = ev.payload?.detail;
+  if (detail && typeof detail === "object") {
+    const rec = detail as Record<string, unknown>;
+    for (const key of ["id", "tool_use_id", "toolCallId"]) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+  }
+  return ev.id;
+}
+
+function isBetterToolName(nextName: string, prevName: string): boolean {
+  const cleanNext = nextName.trim();
+  const cleanPrev = prevName.trim();
+  if (!cleanNext) return false;
+  if (!cleanPrev) return true;
+  if (cleanNext === cleanPrev) return false;
+  const genericPrev =
+    cleanPrev === "工具调用" ||
+    cleanPrev === "tool" ||
+    cleanPrev === "tool_result" ||
+    cleanPrev === "执行命令" ||
+    cleanPrev === "读取文件" ||
+    cleanPrev === "编辑文件" ||
+    cleanPrev === "写入文件" ||
+    cleanPrev === "修改文件" ||
+    cleanPrev === "搜索代码";
+  if (genericPrev && cleanNext !== "tool" && cleanNext !== "tool_result") {
+    return true;
+  }
+  return cleanNext.includes(":") && !cleanPrev.includes(":");
+}
+
+export function aggregateRunToolSteps(events: AgentHubEvent[]): AgentHubToolStep[] {
+  const steps: AgentHubToolStep[] = [];
+  const indexById = new Map<string, number>();
+
+  for (const ev of events) {
+    if (
+      ev.eventType !== "tool.started" &&
+      ev.eventType !== "tool.updated" &&
+      ev.eventType !== "tool.completed" &&
+      ev.eventType !== "tool.failed"
+    ) {
+      continue;
+    }
+    const id = readEventToolId(ev);
+    const rawName = typeof ev.payload?.name === "string" ? ev.payload.name.trim() : "";
+    const detail =
+      ev.payload?.detail && typeof ev.payload.detail === "object"
+        ? (ev.payload.detail as Record<string, unknown>)
+        : undefined;
+    const phase: AgentHubToolStep["phase"] =
+      ev.eventType === "tool.failed"
+        ? "failed"
+        : ev.eventType === "tool.completed"
+          ? "completed"
+          : "running";
+
+    const existingIdx = indexById.get(id);
+    if (existingIdx === undefined) {
+      indexById.set(id, steps.length);
+      steps.push({
+        id,
+        name: rawName || "工具调用",
+        phase,
+        startedAt: ev.createdAt,
+        endedAt: phase === "running" ? undefined : ev.createdAt,
+        detail,
+      });
+      continue;
+    }
+
+    const current = steps[existingIdx];
+    const nextName =
+      rawName &&
+      (isBetterToolName(rawName, current.name) ||
+        (ev.eventType === "tool.updated" && rawName.length > current.name.length))
+        ? rawName
+        : current.name;
+    // 终态不被晚到的 updated 回退回 running
+    const nextPhase: AgentHubToolStep["phase"] =
+      current.phase === "running" ? phase : current.phase;
+    const nextEndedAt =
+      phase === "running"
+        ? current.endedAt
+        : current.endedAt ?? ev.createdAt;
+    const nextDetail =
+      detail && (!current.detail || Object.keys(detail).length >= Object.keys(current.detail).length)
+        ? detail
+        : current.detail;
+
+    steps[existingIdx] = {
+      ...current,
+      name: nextName,
+      phase: nextPhase,
+      startedAt: Math.min(current.startedAt, ev.createdAt),
+      endedAt: nextEndedAt,
+      detail: nextDetail,
+    };
+  }
+
+  return steps;
+}
+
+export function extractToolDetailPreview(
+  detail?: Record<string, unknown>,
+  maxChars = 600,
+): string | null {
+  if (!detail) return null;
+  const pickText = (value: unknown): string | null => {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (Array.isArray(value)) {
+      const joined = value
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object" && "text" in item) {
+            const t = (item as Record<string, unknown>).text;
+            return typeof t === "string" ? t : "";
+          }
+          if (item && typeof item === "object" && "path" in item) {
+            const p = (item as Record<string, unknown>).path;
+            return typeof p === "string" ? p : "";
+          }
+          return "";
+        })
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      if (joined) return joined;
+    }
+    return null;
+  };
+
+  const parts: string[] = [];
+  const input =
+    detail.input && typeof detail.input === "object"
+      ? (detail.input as Record<string, unknown>)
+      : undefined;
+  const rawInput =
+    detail.rawInput && typeof detail.rawInput === "object"
+      ? (detail.rawInput as Record<string, unknown>)
+      : undefined;
+
+  const cmd =
+    pickText(detail.command) ||
+    pickText(input?.command) ||
+    pickText(rawInput?.command);
+  if (cmd) parts.push(`$ ${cmd}`);
+
+  const filePath =
+    pickText(detail.file_path) ||
+    pickText(detail.path) ||
+    pickText(input?.file_path) ||
+    pickText(input?.path) ||
+    pickText(rawInput?.file_path) ||
+    pickText(rawInput?.path);
+  if (filePath && !cmd) parts.push(filePath);
+
+  const changesText = pickText(detail.changes);
+  if (changesText && !cmd) parts.push(changesText);
+
+  const output =
+    pickText(detail.aggregated_output) ||
+    pickText(detail.output) ||
+    pickText(detail.content) ||
+    pickText(detail.result);
+  if (output) parts.push(output);
+
+  const errText = pickText(detail.error);
+  if (errText) parts.push(`错误: ${errText}`);
+
+  if (parts.length === 0) return null;
+  const combined = parts.join("\n\n");
+  return combined.length > maxChars
+    ? `${combined.slice(0, maxChars).trimEnd()}…`
+    : combined;
+}
+
+export function extractLatestThinkingHeadline(thinking: string): string | null {
+  const trimmed = thinking.trim();
+  if (!trimmed) return null;
+  const boldMatches = Array.from(trimmed.matchAll(/\*\*([^*\n]+)\*\*/g));
+  if (boldMatches.length > 0) {
+    const candidate = boldMatches[boldMatches.length - 1][1].trim();
+    if (candidate) {
+      return candidate.length > 80 ? `${candidate.slice(0, 80)}…` : candidate;
+    }
+  }
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\*+|\*+$/g, "").trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  const last = lines[lines.length - 1];
+  return last.length > 80 ? `${last.slice(0, 80)}…` : last;
+}
+
+export function enqueueQueuedMessage(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  item: AgentHubQueuedMessage,
+): Record<string, AgentHubQueuedMessage[]> {
+  const list = map[item.conversationId] || [];
+  return { ...map, [item.conversationId]: [...list, item] };
+}
+
+export function prependQueuedMessage(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  item: AgentHubQueuedMessage,
+): Record<string, AgentHubQueuedMessage[]> {
+  const list = map[item.conversationId] || [];
+  return { ...map, [item.conversationId]: [item, ...list] };
+}
+
+export function removeQueuedMessage(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  conversationId: string,
+  itemId: string,
+): Record<string, AgentHubQueuedMessage[]> {
+  const list = map[conversationId];
+  if (!list || list.length === 0) return map;
+  const next = list.filter((item) => item.id !== itemId);
+  if (next.length === 0) {
+    const copy = { ...map };
+    delete copy[conversationId];
+    return copy;
+  }
+  return { ...map, [conversationId]: next };
+}
+
+export function extractQueuedMessage(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  conversationId: string,
+  itemId: string,
+): { item: AgentHubQueuedMessage | null; next: Record<string, AgentHubQueuedMessage[]> } {
+  const list = map[conversationId] || [];
+  const item = list.find((entry) => entry.id === itemId) ?? null;
+  if (!item) return { item: null, next: map };
+  return { item, next: removeQueuedMessage(map, conversationId, itemId) };
+}
+
+export function shiftQueuedMessage(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  conversationId: string,
+): { item: AgentHubQueuedMessage | null; next: Record<string, AgentHubQueuedMessage[]> } {
+  const list = map[conversationId] || [];
+  if (list.length === 0) return { item: null, next: map };
+  const [first, ...rest] = list;
+  if (rest.length === 0) {
+    const copy = { ...map };
+    delete copy[conversationId];
+    return { item: first, next: copy };
+  }
+  return { item: first, next: { ...map, [conversationId]: rest } };
+}
+
+export function moveQueuedMessageUp(
+  map: Record<string, AgentHubQueuedMessage[]>,
+  conversationId: string,
+  itemId: string,
+): Record<string, AgentHubQueuedMessage[]> {
+  const list = map[conversationId];
+  if (!list || list.length < 2) return map;
+  const idx = list.findIndex((item) => item.id === itemId);
+  if (idx <= 0) return map;
+  const next = [...list];
+  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+  return { ...map, [conversationId]: next };
+}
+
+export interface AgentHubPromptOption {
+  id: string;
+  key: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface AgentHubPromptQuestion {
+  id: string;
+  title: string;
+  multiSelect?: boolean;
+  options: AgentHubPromptOption[];
+}
+
+export interface AgentHubInteractivePrompt {
+  sourceMessageId: string;
+  sourceKind: "tool" | "markdown";
+  questions: AgentHubPromptQuestion[];
+}
+
+const CHOICE_INTENT_RE =
+  /请选择|请确认|哪种方案|哪个方案|哪一种|哪一项|选哪|更倾向|你希望|采用哪|确认以下|确认几个|确认一下|回复编号|回复选项|要不要|是否需要|需要我|选择.*(?:方式|方案|选项|一项|几项)|(?:\b(?:choose|which option|which approach|would you like|pick one|select one|select all)\b)/i;
+
+const MULTI_SELECT_RE =
+  /可多选|多选|多个选项|几项都可以|选择多项|select all that apply|multi[- ]?select|multiple choices/i;
+
+const RECOMMENDED_RE =
+  /^\s*[（(]?\s*(?:推荐|Recommended)\s*[）)]?\s*|\s*[（(]\s*(?:推荐|Recommended)\s*[）)]\s*$/gi;
+
+const OPTION_KEYS = ["A", "B", "C", "D", "E", "F", "1", "2", "3", "4", "5", "6"];
+
+function stripFencedCodeBlocks(md: string): string {
+  return md.replace(/```[\s\S]*?```/g, "\n");
+}
+
+function cleanOptionText(raw: string): {
+  label: string;
+  description?: string;
+  recommended: boolean;
+} {
+  let text = raw.trim();
+  const recommended =
+    /[（(]\s*(?:推荐|Recommended)\s*[）)]/i.test(text) ||
+    /^\s*(?:推荐|Recommended)\s*[:：]/i.test(text);
+  text = text.replace(RECOMMENDED_RE, "").trim();
+  text = text.replace(/^(?:推荐|Recommended)\s*[:：]\s*/i, "").trim();
+
+  // 优先解析 "**标题**：说明" 或 "**标题** - 说明"
+  const boldSplit = text.match(/^\*\*([^*\n]+)\*\*\s*(?:[:：\-—–]\s*([\s\S]+))?$/);
+  if (boldSplit) {
+    const label = boldSplit[1].replace(RECOMMENDED_RE, "").trim();
+    const desc = boldSplit[2]?.trim();
+    return {
+      label: label || text.replace(/\*\*/g, "").trim(),
+      description: desc || undefined,
+      recommended,
+    };
+  }
+
+  const plain = text.replace(/\*\*/g, "").replace(/`/g, "").trim();
+  const sepMatch = plain.match(/^([^:：—–]{2,36}?)\s*(?:[:：]|[—–]{1,2})\s+(.+)$/);
+  if (sepMatch) {
+    return {
+      label: sepMatch[1].trim(),
+      description: sepMatch[2].trim() || undefined,
+      recommended,
+    };
+  }
+  return { label: plain, recommended };
+}
+
+function extractToolQuestions(
+  runEvents: AgentHubEvent[] | undefined,
+  sourceMessageId: string,
+): AgentHubInteractivePrompt | null {
+  if (!runEvents || runEvents.length === 0) return null;
+  const matchedToolNames = new Set([
+    "askuserquestion",
+    "ask_question",
+    "request_user_input",
+    "user_question",
+    "question",
+  ]);
+  for (let i = runEvents.length - 1; i >= 0; i -= 1) {
+    const ev = runEvents[i];
+    const detail =
+      ev.payload?.detail && typeof ev.payload.detail === "object"
+        ? (ev.payload.detail as Record<string, unknown>)
+        : undefined;
+    const rawName = String(
+      detail?.name || detail?.tool || detail?.title || ev.payload?.name || "",
+    )
+      .trim()
+      .toLowerCase();
+    if (!matchedToolNames.has(rawName)) continue;
+    const inputObj =
+      detail?.input && typeof detail.input === "object"
+        ? (detail.input as Record<string, unknown>)
+        : detail?.rawInput && typeof detail.rawInput === "object"
+          ? (detail.rawInput as Record<string, unknown>)
+          : detail;
+    const rawQuestions = Array.isArray(inputObj?.questions)
+      ? inputObj.questions
+      : null;
+    if (!rawQuestions || rawQuestions.length === 0) continue;
+
+    const questions: AgentHubPromptQuestion[] = [];
+    for (let qi = 0; qi < rawQuestions.length && questions.length < 6; qi += 1) {
+      const q = rawQuestions[qi];
+      if (!q || typeof q !== "object") continue;
+      const qObj = q as Record<string, unknown>;
+      const title = String(qObj.question || qObj.title || qObj.header || "").trim();
+      const rawOpts = Array.isArray(qObj.options) ? qObj.options : [];
+      if (!title || rawOpts.length < 2) continue;
+
+      const options: AgentHubPromptOption[] = [];
+      for (let oi = 0; oi < rawOpts.length && options.length < 8; oi += 1) {
+        const opt = rawOpts[oi];
+        if (typeof opt === "string") {
+          const parsed = cleanOptionText(opt);
+          if (!parsed.label) continue;
+          options.push({
+            id: `q${qi}_o${oi}`,
+            key: OPTION_KEYS[oi] || String(oi + 1),
+            label: parsed.label,
+            description: parsed.description,
+            recommended: parsed.recommended || undefined,
+          });
+        } else if (opt && typeof opt === "object") {
+          const oObj = opt as Record<string, unknown>;
+          const rawLabel = String(oObj.label || oObj.text || oObj.value || "").trim();
+          if (!rawLabel) continue;
+          const parsed = cleanOptionText(rawLabel);
+          const desc =
+            typeof oObj.description === "string" && oObj.description.trim()
+              ? oObj.description.trim()
+              : parsed.description;
+          options.push({
+            id: `q${qi}_o${oi}`,
+            key: OPTION_KEYS[oi] || String(oi + 1),
+            label: parsed.label,
+            description: desc,
+            recommended:
+              parsed.recommended || Boolean(oObj.recommended) || undefined,
+          });
+        }
+      }
+      if (options.length < 2) continue;
+      questions.push({
+        id: `q${qi}`,
+        title: title.replace(/\*\*/g, "").trim(),
+        multiSelect:
+          Boolean(qObj.is_multi_select ?? qObj.multiSelect ?? qObj.multi_select) ||
+          MULTI_SELECT_RE.test(title),
+        options,
+      });
+    }
+    if (questions.length > 0) {
+      return {
+        sourceMessageId,
+        sourceKind: "tool",
+        questions,
+      };
+    }
+  }
+  return null;
+}
+
+function matchQuestionHeader(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  // 排除纯选项行如 "A. xxx" / "方案 A：xxx"
+  if (/^(?:[-*+]\s+)?(?:\*\*)?(?:方案\s*[A-F1-6一二三四五六]|选项\s*[A-F1-61-6]|[A-F][.、)）])\s*/i.test(trimmed)) {
+    return null;
+  }
+  const headingMatch = trimmed.match(
+    /^(?:#{1,4}\s*)?(?:\*\*)?(?:问题\s*\d+|Q\d+|\d+\s*[.、)）]|[一二三四五六七八九十]\s*[、.])\s*[:：]?\s*(.+?)(?:\*\*)?$/i,
+  );
+  if (!headingMatch) return null;
+  const body = headingMatch[1].replace(/\*\*/g, "").trim();
+  if (!body || body.length > 140) return null;
+  const hasQuestionSignal =
+    /[？?]/.test(body) ||
+    CHOICE_INTENT_RE.test(body) ||
+    /^(?:#{1,4}\s*)?(?:问题\s*\d+|Q\d+)/i.test(trimmed);
+  return hasQuestionSignal ? body : null;
+}
+
+function matchOptionLine(line: string): { key?: string; body: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const schemeBullet = trimmed.match(
+    /^(?:[-*+]\s+|\d+[.、)）]\s+)?(?:\*\*)?((?:方案|选项|Option)\s*[A-F1-6一二三四五六])(?:\*\*)?\s*(?:[:：\-—–]\s*(.+))?$/i,
+  );
+  if (schemeBullet) {
+    const labelHead = schemeBullet[1].trim();
+    const rest = (schemeBullet[2] || "").trim();
+    return {
+      key: labelHead.replace(/^(?:方案|选项|Option)\s*/i, "").trim().toUpperCase(),
+      body: rest ? `**${labelHead}**：${rest}` : labelHead,
+    };
+  }
+  const letterOpt = trimmed.match(/^(?:[-*+]\s+)?([A-Fa-f])[.、)）]\s+(.+)$/);
+  if (letterOpt) {
+    return { key: letterOpt[1].toUpperCase(), body: letterOpt[2].trim() };
+  }
+  const numOpt = trimmed.match(/^(\d{1,2})[.、)）]\s+(.+)$/);
+  if (numOpt) {
+    return { key: numOpt[1], body: numOpt[2].trim() };
+  }
+  const bulletOpt = trimmed.match(/^[-*+]\s+(.+)$/);
+  if (bulletOpt) {
+    return { body: bulletOpt[1].trim() };
+  }
+  return null;
+}
+
+function extractMarkdownQuestions(
+  content: string,
+  sourceMessageId: string,
+): AgentHubInteractivePrompt | null {
+  const stripped = stripFencedCodeBlocks(content).trim();
+  if (!stripped) return null;
+  if (!CHOICE_INTENT_RE.test(stripped) && !/[？?]\s*$/.test(stripped)) {
+    return null;
+  }
+
+  const lines = stripped.split(/\r?\n/);
+
+  // 1) 多题模式：2~6 个问题分组，每个问题下紧跟 ≥2 个子选项
+  const multiQuestions: AgentHubPromptQuestion[] = [];
+  let i = 0;
+  while (i < lines.length && multiQuestions.length < 6) {
+    const qTitle = matchQuestionHeader(lines[i]);
+    if (!qTitle) {
+      i += 1;
+      continue;
+    }
+    const opts: AgentHubPromptOption[] = [];
+    let j = i + 1;
+    let blankRun = 0;
+    while (j < lines.length && opts.length < 6) {
+      const rawLine = lines[j];
+      if (!rawLine.trim()) {
+        blankRun += 1;
+        if (blankRun > 1 && opts.length >= 2) break;
+        j += 1;
+        continue;
+      }
+      blankRun = 0;
+      if (matchQuestionHeader(rawLine)) break;
+      const optMatch = matchOptionLine(rawLine);
+      if (optMatch) {
+        const parsed = cleanOptionText(optMatch.body);
+        if (parsed.label) {
+          opts.push({
+            id: `mq${multiQuestions.length}_o${opts.length}`,
+            key: optMatch.key || OPTION_KEYS[opts.length] || String(opts.length + 1),
+            label: parsed.label,
+            description: parsed.description,
+            recommended: parsed.recommended || undefined,
+          });
+        }
+        j += 1;
+        continue;
+      }
+      if (opts.length > 0) break;
+      j += 1;
+    }
+    if (opts.length >= 2) {
+      multiQuestions.push({
+        id: `mq${multiQuestions.length}`,
+        title: qTitle,
+        multiSelect: MULTI_SELECT_RE.test(qTitle) || undefined,
+        options: opts,
+      });
+      i = j;
+    } else {
+      i += 1;
+    }
+  }
+  if (multiQuestions.length >= 2) {
+    return {
+      sourceMessageId,
+      sourceKind: "markdown",
+      questions: multiQuestions,
+    };
+  }
+
+  // 2) 单题多方案模式：提取 2~6 条连续选项，要求紧邻前/后存在选择或确认信号
+  const blocks: {
+    start: number;
+    end: number;
+    opts: { key?: string; body: string }[];
+  }[] = [];
+  let cursor = 0;
+  while (cursor < lines.length) {
+    const first = matchOptionLine(lines[cursor]);
+    if (!first) {
+      cursor += 1;
+      continue;
+    }
+    // 纯无序列表（无编号/方案前缀且无粗体标题）不单独作为方案列表，除非紧跟确认语
+    const collected: { key?: string; body: string }[] = [first];
+    let end = cursor + 1;
+    while (end < lines.length && collected.length < 6) {
+      const trimmed = lines[end].trim();
+      if (!trimmed) {
+        if (end + 1 < lines.length && matchOptionLine(lines[end + 1])) {
+          end += 1;
+          continue;
+        }
+        break;
+      }
+      const nextOpt = matchOptionLine(lines[end]);
+      if (!nextOpt) break;
+      collected.push(nextOpt);
+      end += 1;
+    }
+    if (collected.length >= 2 && collected.length <= 6) {
+      blocks.push({ start: cursor, end, opts: collected });
+    }
+    cursor = end;
+  }
+
+  for (let bi = blocks.length - 1; bi >= 0; bi -= 1) {
+    const block = blocks[bi];
+    const beforeLines = lines
+      .slice(Math.max(0, block.start - 4), block.start)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const afterLines = lines
+      .slice(block.end, Math.min(lines.length, block.end + 4))
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const contextBefore = beforeLines.join(" ");
+    const contextAfter = afterLines.join(" ");
+    const combinedContext = `${contextBefore} ${contextAfter}`;
+    const hasNearbyIntent =
+      CHOICE_INTENT_RE.test(combinedContext) ||
+      /[？?]\s*$/.test(beforeLines[beforeLines.length - 1] || "") ||
+      /[？?]\s*$/.test(afterLines[afterLines.length - 1] || "");
+    if (!hasNearbyIntent) continue;
+
+    // 至少要有编号/字母/方案/粗体结构，防止普通说明性短 bullet 误触发
+    const hasStructuredOptions = block.opts.every(
+      (o) => Boolean(o.key) || /^\*\*[^*\n]+\*\*/.test(o.body),
+    );
+    if (!hasStructuredOptions) continue;
+
+    const titleCandidate =
+      beforeLines.reverse().find((l) => /[？?]|请选择|请确认|方案|方式|选择/.test(l)) ||
+      afterLines.find((l) => /[？?]|请选择|请确认|方案|方式|选择/.test(l)) ||
+      "请选择要执行的方案";
+    const cleanTitle = titleCandidate
+      .replace(/^#{1,4}\s*/, "")
+      .replace(/\*\*/g, "")
+      .trim();
+
+    const options: AgentHubPromptOption[] = block.opts
+      .map((o, idx) => {
+        const parsed = cleanOptionText(o.body);
+        if (!parsed.label) return null;
+        return {
+          id: `sq_o${idx}`,
+          key: o.key || OPTION_KEYS[idx] || String(idx + 1),
+          label: parsed.label,
+          description: parsed.description,
+          recommended: parsed.recommended || undefined,
+        } as AgentHubPromptOption;
+      })
+      .filter((x): x is AgentHubPromptOption => Boolean(x));
+
+    if (options.length >= 2) {
+      return {
+        sourceMessageId,
+        sourceKind: "markdown",
+        questions: [
+          {
+            id: "sq0",
+            title: cleanTitle.length > 96 ? `${cleanTitle.slice(0, 96)}…` : cleanTitle,
+            multiSelect: MULTI_SELECT_RE.test(combinedContext) || undefined,
+            options,
+          },
+        ],
+      };
+    }
+  }
+
+  return null;
+}
+
+export function extractInteractiveQuestions(input: {
+  latestMessage?: AgentHubMessage | null;
+  runEvents?: AgentHubEvent[];
+}): AgentHubInteractivePrompt | null {
+  const { latestMessage, runEvents } = input;
+  if (!latestMessage || latestMessage.role !== "assistant") return null;
+  const fromTool = extractToolQuestions(runEvents, latestMessage.id);
+  if (fromTool) return fromTool;
+  return extractMarkdownQuestions(latestMessage.content, latestMessage.id);
+}
+
+export function formatInteractivePromptReply(
+  prompt: AgentHubInteractivePrompt,
+  selections: Record<string, string[]>,
+  customInputs: Record<string, string>,
+): string {
+  const formatOne = (q: AgentHubPromptQuestion): string[] => {
+    const pickedIds = selections[q.id] || [];
+    const labels = pickedIds
+      .map((id) => q.options.find((opt) => opt.id === id))
+      .filter((opt): opt is AgentHubPromptOption => Boolean(opt))
+      .map((opt) => (opt.key ? `${opt.key}. ${opt.label}` : opt.label));
+    const custom = (customInputs[q.id] || "").trim();
+    if (custom) {
+      labels.push(labels.length > 0 ? `补充说明：${custom}` : custom);
+    }
+    return labels;
+  };
+
+  if (prompt.questions.length === 1) {
+    const q = prompt.questions[0];
+    const items = formatOne(q);
+    if (items.length === 0) return "";
+    const pickedIds = selections[q.id] || [];
+    const custom = (customInputs[q.id] || "").trim();
+    if (pickedIds.length === 0 && custom) {
+      return custom;
+    }
+    if (q.multiSelect || pickedIds.length > 1) {
+      return `我选择以下几项：\n${items.map((item) => `- ${item}`).join("\n")}`;
+    }
+    const primary = items[0];
+    if (custom && items.length > 1) {
+      return `我选择：${primary}（${items[1]}）`;
+    }
+    return `我选择：${primary}`;
+  }
+
+  const lines: string[] = [];
+  for (let i = 0; i < prompt.questions.length; i += 1) {
+    const q = prompt.questions[i];
+    const items = formatOne(q);
+    if (items.length === 0) continue;
+    lines.push(`${i + 1}. ${q.title}：${items.join("；")}`);
+  }
+  if (lines.length === 0) return "";
+  return `我的选择如下：\n${lines.join("\n")}`;
 }

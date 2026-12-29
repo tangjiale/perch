@@ -10,8 +10,8 @@ use crate::agent_hub::path_probe::build_child_path;
 use crate::agent_hub::types::{AgentHubModel, AgentHubUsageSnapshot};
 
 use super::{
-    configure_process_group, kill_process_group, EngineCallbacks, EngineTurnRequest,
-    EngineTurnResult,
+    configure_process_group, extract_reasoning_headline, format_tool_label, kill_process_group,
+    truncate_chars, EngineCallbacks, EngineTurnRequest, EngineTurnResult,
 };
 
 pub fn default_claude_models(connection_id: &str) -> Vec<AgentHubModel> {
@@ -513,14 +513,184 @@ pub fn probe_grok_usage(
     Ok((plan, snaps))
 }
 
+pub fn claude_permission_args(stage: &str, permission_mode: &str) -> Vec<&'static str> {
+    if stage == "planning" || permission_mode == "plan" {
+        return vec!["--permission-mode", "plan"];
+    }
+    match permission_mode {
+        "bypassPermissions" => vec![
+            "--permission-mode",
+            "bypassPermissions",
+            "--dangerously-skip-permissions",
+        ],
+        "auto" => vec!["--permission-mode", "auto"],
+        "acceptEdits" => vec!["--permission-mode", "acceptEdits"],
+        _ => vec!["--permission-mode", "manual"],
+    }
+}
+
+pub fn grok_permission_args(stage: &str, permission_mode: &str) -> Vec<&'static str> {
+    if stage == "planning" || permission_mode == "plan" {
+        return vec!["--permission-mode", "plan"];
+    }
+    match permission_mode {
+        "bypassPermissions" => vec!["--permission-mode", "bypassPermissions", "--always-approve"],
+        "acceptEdits" => vec!["--permission-mode", "auto"],
+        _ => vec!["--permission-mode", "acceptEdits"],
+    }
+}
+
+pub fn format_claude_permission_request(request: &Value) -> (String, Value) {
+    let tool_name = request
+        .get("tool_name")
+        .or_else(|| request.get("toolName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
+    let input = request.get("input").unwrap_or(&Value::Null);
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_path = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = request
+        .get("decision_reason")
+        .or_else(|| request.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let title = if let Some(cmd) = command {
+        format!("Claude 请求授权：执行命令 {}", truncate_chars(cmd, 72))
+    } else if let Some(fp) = file_path {
+        format!("Claude 请求授权：{tool_name} {}", truncate_chars(fp, 72))
+    } else {
+        format!("Claude 请求授权：{tool_name}")
+    };
+
+    let mut detail = serde_json::Map::new();
+    detail.insert("toolName".into(), json!(tool_name));
+    if let Some(cmd) = command {
+        detail.insert("command".into(), json!(cmd));
+    }
+    if let Some(fp) = file_path {
+        detail.insert("file_path".into(), json!(fp));
+    }
+    if let Some(r) = reason {
+        detail.insert("reason".into(), json!(r));
+    }
+    (title, Value::Object(detail))
+}
+
+pub fn build_claude_control_response(
+    request_id: &str,
+    request: &Value,
+    decision: &str,
+) -> Value {
+    let subtype = request
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_allow = matches!(
+        decision,
+        "allow" | "allow_once" | "allow_session" | "accept" | "acceptForSession"
+    );
+    let is_session = matches!(decision, "allow_session" | "acceptForSession");
+
+    let body = match subtype {
+        "hook_callback" => json!({ "continue": true }),
+        "elicitation" => {
+            if is_allow {
+                let mut content = serde_json::Map::new();
+                if let Some(props) = request
+                    .pointer("/requested_schema/properties")
+                    .or_else(|| request.pointer("/requestedSchema/properties"))
+                    .and_then(Value::as_object)
+                {
+                    for (key, schema) in props {
+                        if let Some(default_val) = schema.get("default") {
+                            content.insert(key.clone(), default_val.clone());
+                        }
+                    }
+                }
+                json!({ "action": "accept", "content": Value::Object(content) })
+            } else {
+                json!({ "action": "decline" })
+            }
+        }
+        "can_use_tool" => {
+            if is_allow {
+                let updated_input = request
+                    .get("input")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut resp = json!({
+                    "behavior": "allow",
+                    "updatedInput": updated_input
+                });
+                if is_session {
+                    if let Some(suggestions) = request
+                        .get("permission_suggestions")
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                    {
+                        if let Some(map) = resp.as_object_mut() {
+                            map.insert("updatedPermissions".into(), json!(suggestions));
+                        }
+                    }
+                }
+                resp
+            } else {
+                json!({
+                    "behavior": "deny",
+                    "message": "用户拒绝了此次授权"
+                })
+            }
+        }
+        _ => {
+            return json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": format!("Unsupported control request subtype: {subtype}")
+                }
+            });
+        }
+    };
+
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": body
+        }
+    })
+}
+
 pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineTurnResult {
     let mut result = EngineTurnResult::default();
     let mut cmd = Command::new(&req.binary_path);
     let is_grok = req.agent_type == "grok";
 
-    cmd.arg("-p").arg("--output-format").arg("stream-json");
+    cmd.arg("-p")
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--include-partial-messages");
     if !is_grok {
-        cmd.arg("--verbose");
+        cmd.arg("--input-format")
+            .arg("stream-json")
+            .arg("--verbose")
+            .arg("--permission-prompts")
+            .arg("host");
     }
     if let Some(model) = req.model_id.as_deref().filter(|s| !s.is_empty()) {
         cmd.args([if is_grok { "-m" } else { "--model" }, model]);
@@ -535,22 +705,14 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
             effort,
         ]);
     }
-    let perm_mode = if req.stage == "planning" {
-        "plan"
+    let perm_args = if is_grok {
+        grok_permission_args(&req.stage, &req.permission_mode)
     } else {
-        match req.permission_mode.as_str() {
-            "plan" => "plan",
-            "acceptEdits" => "acceptEdits",
-            "auto" => "auto",
-            "bypassPermissions" => "bypassPermissions",
-            _ => "acceptEdits",
-        }
+        claude_permission_args(&req.stage, &req.permission_mode)
     };
-    cmd.args(["--permission-mode", perm_mode]);
-    if !is_grok {
-        for dir in &req.additional_dirs {
-            cmd.arg("--add-dir").arg(dir);
-        }
+    cmd.args(perm_args);
+    for dir in &req.additional_dirs {
+        cmd.arg("--add-dir").arg(dir);
     }
     if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
         cmd.args([if is_grok { "-r" } else { "--resume" }, sid]);
@@ -573,10 +735,38 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
     let pid = child.id();
     cb.on_process_started(pid);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(req.prompt.as_bytes());
-        let _ = stdin.flush();
-    }
+    let mut claude_stdin: Option<std::process::ChildStdin> = if is_grok {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(req.prompt.as_bytes());
+            let _ = stdin.flush();
+        }
+        None
+    } else if let Some(mut stdin) = child.stdin.take() {
+        // 先完成 SDK initialize 握手，确保 Claude 插件、Hooks 与 MCP 完整就绪。
+        let init_ctrl = json!({
+            "type": "control_request",
+            "request_id": "perch_init",
+            "request": { "subtype": "initialize" }
+        });
+        if let Ok(line) = serde_json::to_string(&init_ctrl) {
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+        }
+        let init_msg = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": req.prompt
+            }
+        });
+        if let Ok(line) = serde_json::to_string(&init_msg) {
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+        }
+        Some(stdin)
+    } else {
+        None
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -603,8 +793,183 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
         })
     });
 
-    let mut collected = String::new();
-    let mut saw_result_text = false;
+    struct StreamBlockState {
+        kind: String,
+        id: String,
+        name: String,
+        input_json_buf: String,
+    }
+
+    struct StreamJsonState {
+        collected: String,
+        collected_thinking: String,
+        saw_result_text: bool,
+        streamed_text_this_msg: bool,
+        streamed_thinking_this_msg: bool,
+        need_paragraph_break: bool,
+        active_blocks: std::collections::HashMap<u64, StreamBlockState>,
+        tool_labels_by_id: std::collections::HashMap<String, String>,
+        started_tool_ids: std::collections::HashSet<String>,
+    }
+
+    impl StreamJsonState {
+        fn handle_stream_event(&mut self, ev: &Value, cb: &dyn EngineCallbacks) {
+            let ev_kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            match ev_kind {
+                "message_start" => {
+                    self.streamed_text_this_msg = false;
+                    self.streamed_thinking_this_msg = false;
+                    self.active_blocks.clear();
+                    cb.on_activity("正在思考…");
+                }
+                "content_block_start" => {
+                    let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let Some(block) = ev.get("content_block") else {
+                        return;
+                    };
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if btype == "thinking" {
+                        self.active_blocks.insert(
+                            index,
+                            StreamBlockState {
+                                kind: "thinking".into(),
+                                id: String::new(),
+                                name: String::new(),
+                                input_json_buf: String::new(),
+                            },
+                        );
+                        cb.on_activity("正在思考…");
+                    } else if btype == "text" {
+                        if !self.collected.is_empty() && !self.collected.ends_with("\n\n") {
+                            self.need_paragraph_break = true;
+                        }
+                        self.active_blocks.insert(
+                            index,
+                            StreamBlockState {
+                                kind: "text".into(),
+                                id: String::new(),
+                                name: String::new(),
+                                input_json_buf: String::new(),
+                            },
+                        );
+                    } else if btype == "tool_use" {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let label = format_tool_label(&name, block);
+                        if !id.is_empty() {
+                            self.tool_labels_by_id.insert(id.clone(), label.clone());
+                            if self.started_tool_ids.insert(id.clone()) {
+                                let dedup = format!("sj:start:{id}");
+                                cb.on_tool("started", &label, block, Some(&dedup));
+                            }
+                        } else {
+                            cb.on_tool("started", &label, block, None);
+                        }
+                        cb.on_activity(&label);
+                        self.active_blocks.insert(
+                            index,
+                            StreamBlockState {
+                                kind: "tool_use".into(),
+                                id,
+                                name,
+                                input_json_buf: String::new(),
+                            },
+                        );
+                    }
+                }
+                "content_block_delta" => {
+                    let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let Some(delta) = ev.get("delta") else {
+                        return;
+                    };
+                    let dtype = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                    if dtype == "thinking_delta" || delta.get("thinking").is_some() {
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                            if !thinking.is_empty() {
+                                self.streamed_thinking_this_msg = true;
+                                self.collected_thinking.push_str(thinking);
+                                cb.on_thinking(thinking);
+                                if let Some(headline) =
+                                    extract_reasoning_headline(&self.collected_thinking)
+                                {
+                                    cb.on_activity(&headline);
+                                } else {
+                                    cb.on_activity("正在思考…");
+                                }
+                            }
+                        }
+                    } else if dtype == "text_delta" || delta.get("text").is_some() {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                self.streamed_text_this_msg = true;
+                                if self.need_paragraph_break {
+                                    self.collected.push_str("\n\n");
+                                    cb.on_delta("\n\n");
+                                    self.need_paragraph_break = false;
+                                }
+                                self.collected.push_str(text);
+                                cb.on_delta(text);
+                                cb.on_activity("正在输出回复…");
+                            }
+                        }
+                    } else if dtype == "input_json_delta" {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                            if let Some(state) = self.active_blocks.get_mut(&index) {
+                                if state.input_json_buf.len() + part.len() <= 64 * 1024 {
+                                    state.input_json_buf.push_str(part);
+                                }
+                            }
+                        }
+                    }
+                }
+                "content_block_stop" => {
+                    let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(state) = self.active_blocks.remove(&index) {
+                        if state.kind == "tool_use" && !state.input_json_buf.is_empty() {
+                            if let Ok(input_val) =
+                                serde_json::from_str::<Value>(&state.input_json_buf)
+                            {
+                                let enriched = json!({
+                                    "id": state.id,
+                                    "name": state.name,
+                                    "input": input_val,
+                                });
+                                let label = format_tool_label(&state.name, &enriched);
+                                if !state.id.is_empty() {
+                                    self.tool_labels_by_id.insert(state.id.clone(), label.clone());
+                                }
+                                cb.on_tool("updated", &label, &enriched, None);
+                                cb.on_activity(&label);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut st = StreamJsonState {
+        collected: String::new(),
+        collected_thinking: String::new(),
+        saw_result_text: false,
+        streamed_text_this_msg: false,
+        streamed_thinking_this_msg: false,
+        need_paragraph_break: false,
+        active_blocks: std::collections::HashMap::new(),
+        tool_labels_by_id: std::collections::HashMap::new(),
+        started_tool_ids: std::collections::HashSet::new(),
+    };
+    let mut is_compacting = false;
+
     loop {
         if req.cancelled.load(Ordering::SeqCst) {
             result.cancelled = true;
@@ -623,6 +988,114 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                     }
                     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
                     match kind {
+                        "control_request" => {
+                            if let Some(req_id) = v
+                                .get("request_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let inner = v.get("request").unwrap_or(&Value::Null);
+                                let subtype = inner
+                                    .get("subtype")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let decision = if subtype == "hook_callback" {
+                                    "allow_once".to_string()
+                                } else if subtype == "can_use_tool" || subtype == "elicitation" {
+                                    if req.permission_mode == "bypassPermissions" {
+                                        "allow_session".to_string()
+                                    } else {
+                                        let (title, detail) =
+                                            format_claude_permission_request(inner);
+                                        cb.on_permission(req_id, &title, &detail)
+                                    }
+                                } else {
+                                    "deny".to_string()
+                                };
+                                let resp =
+                                    build_claude_control_response(req_id, inner, &decision);
+                                if let Some(ref mut stdin) = claude_stdin {
+                                    if let Ok(resp_line) = serde_json::to_string(&resp) {
+                                        let _ = writeln!(stdin, "{resp_line}");
+                                        let _ = stdin.flush();
+                                    }
+                                }
+                            }
+                        }
+                        "system" => {
+                            if let Some(model) = v.get("model").and_then(Value::as_str) {
+                                if !model.is_empty() {
+                                    result.actual_model = Some(model.to_string());
+                                }
+                            }
+                            let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+                            if subtype == "compact_boundary" {
+                                is_compacting = false;
+                                let meta = v
+                                    .get("compact_metadata")
+                                    .or_else(|| v.get("compactMetadata"))
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let trigger = meta
+                                    .get("trigger")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("auto");
+                                let pre_tokens = meta
+                                    .get("pre_tokens")
+                                    .or_else(|| meta.get("preTokens"))
+                                    .and_then(Value::as_u64);
+                                let mut detail = json!({
+                                    "source": "native",
+                                    "trigger": trigger,
+                                });
+                                if let Some(pt) = pre_tokens {
+                                    if let Some(obj) = detail.as_object_mut() {
+                                        obj.insert("preTokens".into(), json!(pt));
+                                    }
+                                }
+                                cb.on_compaction("completed", &detail);
+                                cb.on_activity("上下文压缩完成，继续处理…");
+                            } else if subtype == "status" {
+                                let status_str = v
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                if status_str.contains("compact") {
+                                    if !is_compacting {
+                                        is_compacting = true;
+                                        cb.on_compaction(
+                                            "started",
+                                            &json!({ "source": "native", "trigger": "auto" }),
+                                        );
+                                    }
+                                    cb.on_activity("正在压缩上下文…");
+                                } else if is_compacting {
+                                    is_compacting = false;
+                                    cb.on_compaction(
+                                        "completed",
+                                        &json!({ "source": "native", "trigger": "auto" }),
+                                    );
+                                    cb.on_activity("上下文压缩完成，继续处理…");
+                                } else {
+                                    cb.on_activity("已连接，正在思考…");
+                                }
+                            } else {
+                                cb.on_activity("已连接，正在思考…");
+                            }
+                        }
+                        "stream_event" => {
+                            if let Some(inner) = v.get("event") {
+                                st.handle_stream_event(inner, cb);
+                            }
+                        }
+                        "message_start"
+                        | "content_block_start"
+                        | "content_block_delta"
+                        | "content_block_stop" => {
+                            st.handle_stream_event(&v, cb);
+                        }
                         "assistant" => {
                             if let Some(model) = v.pointer("/message/model").and_then(Value::as_str)
                             {
@@ -634,36 +1107,66 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                 for block in blocks {
                                     let btype =
                                         block.get("type").and_then(Value::as_str).unwrap_or("");
-                                    if btype == "text" {
-                                        if let Some(text) = block.get("text").and_then(Value::as_str)
-                                        {
-                                            if !text.is_empty() {
-                                                if !collected.is_empty() {
-                                                    collected.push_str("\n\n");
-                                                    cb.on_delta("\n\n");
+                                    if btype == "thinking" {
+                                        if !st.streamed_thinking_this_msg {
+                                            if let Some(thinking) =
+                                                block.get("thinking").and_then(Value::as_str)
+                                            {
+                                                if !thinking.is_empty() {
+                                                    if !st.collected_thinking.is_empty() {
+                                                        st.collected_thinking.push_str("\n\n");
+                                                        cb.on_thinking("\n\n");
+                                                    }
+                                                    st.collected_thinking.push_str(thinking);
+                                                    cb.on_thinking(thinking);
+                                                    if let Some(headline) =
+                                                        extract_reasoning_headline(thinking)
+                                                    {
+                                                        cb.on_activity(&headline);
+                                                    }
                                                 }
-                                                collected.push_str(text);
-                                                cb.on_delta(text);
+                                            }
+                                        }
+                                    } else if btype == "text" {
+                                        if !st.streamed_text_this_msg {
+                                            if let Some(text) =
+                                                block.get("text").and_then(Value::as_str)
+                                            {
+                                                if !text.is_empty() {
+                                                    if !st.collected.is_empty() {
+                                                        st.collected.push_str("\n\n");
+                                                        cb.on_delta("\n\n");
+                                                    }
+                                                    st.collected.push_str(text);
+                                                    cb.on_delta(text);
+                                                }
                                             }
                                         }
                                     } else if btype == "tool_use" {
+                                        let id = block
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string();
                                         let name = block
                                             .get("name")
                                             .and_then(Value::as_str)
                                             .unwrap_or("tool");
-                                        let dedup = block
-                                            .get("id")
-                                            .and_then(Value::as_str)
-                                            .map(|id| format!("sj:start:{id}"));
-                                        cb.on_tool("started", name, block, dedup.as_deref());
+                                        let label = format_tool_label(name, block);
+                                        if !id.is_empty() {
+                                            st.tool_labels_by_id.insert(id.clone(), label.clone());
+                                            if st.started_tool_ids.insert(id.clone()) {
+                                                let dedup = format!("sj:start:{id}");
+                                                cb.on_tool("started", &label, block, Some(&dedup));
+                                            } else {
+                                                cb.on_tool("updated", &label, block, None);
+                                            }
+                                        } else {
+                                            cb.on_tool("started", &label, block, None);
+                                        }
+                                        cb.on_activity(&label);
                                     }
                                 }
-                            }
-                        }
-                        "content_block_delta" => {
-                            if let Some(text) = v.pointer("/delta/text").and_then(Value::as_str) {
-                                collected.push_str(text);
-                                cb.on_delta(text);
                             }
                         }
                         "user" => {
@@ -674,25 +1177,36 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                     if block.get("type").and_then(Value::as_str)
                                         == Some("tool_result")
                                     {
-                                        let dedup = block
+                                        let tool_id = block
                                             .get("tool_use_id")
                                             .and_then(Value::as_str)
-                                            .map(|id| format!("sj:done:{id}"));
-                                        cb.on_tool(
-                                            "completed",
-                                            "tool_result",
-                                            block,
-                                            dedup.as_deref(),
-                                        );
+                                            .unwrap_or("");
+                                        let label = if !tool_id.is_empty() {
+                                            st.tool_labels_by_id
+                                                .get(tool_id)
+                                                .cloned()
+                                                .unwrap_or_else(|| "工具调用".to_string())
+                                        } else {
+                                            "工具调用".to_string()
+                                        };
+                                        let is_error = block
+                                            .get("is_error")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let phase = if is_error { "failed" } else { "completed" };
+                                        let dedup = (!tool_id.is_empty())
+                                            .then(|| format!("sj:done:{tool_id}"));
+                                        cb.on_tool(phase, &label, block, dedup.as_deref());
+                                        cb.on_activity("正在整理结果并继续思考…");
                                     }
                                 }
                             }
                         }
                         "result" => {
-                            saw_result_text = true;
+                            st.saw_result_text = true;
                             if let Some(text) = v.get("result").and_then(Value::as_str) {
-                                if collected.is_empty() && !text.is_empty() {
-                                    collected.push_str(text);
+                                if st.collected.is_empty() && !text.is_empty() {
+                                    st.collected.push_str(text);
                                     cb.on_delta(text);
                                 }
                             }
@@ -700,6 +1214,29 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                             if let Some(cost) = v.get("total_cost_usd").and_then(Value::as_f64) {
                                 if let Some(obj) = usage.as_object_mut() {
                                     obj.insert("totalCostUsd".into(), json!(cost));
+                                }
+                            }
+                            if let Some(model_usage) = v.get("modelUsage").and_then(Value::as_object)
+                            {
+                                if let Some(first_mu) = model_usage.values().find_map(Value::as_object)
+                                {
+                                    if let Some(obj) = usage.as_object_mut() {
+                                        for (src_key, dst_key) in [
+                                            ("contextWindow", "contextWindow"),
+                                            ("inputTokens", "input_tokens"),
+                                            ("outputTokens", "output_tokens"),
+                                            ("cacheReadInputTokens", "cache_read_input_tokens"),
+                                            ("cacheCreationInputTokens", "cache_creation_input_tokens"),
+                                        ] {
+                                            if !obj.contains_key(dst_key) {
+                                                if let Some(val) = first_mu.get(src_key) {
+                                                    if !val.is_null() {
+                                                        obj.insert(dst_key.into(), val.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             result.usage_json = Some(usage);
@@ -720,15 +1257,19 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                     .into(),
                                 );
                             }
+                            if !is_grok {
+                                drop(claude_stdin.take());
+                                break;
+                            }
                         }
                         _ => {}
                     }
-                } else if !line.trim().is_empty() && !saw_result_text {
-                    if !collected.is_empty() {
-                        collected.push('\n');
+                } else if !line.trim().is_empty() && !st.saw_result_text {
+                    if !st.collected.is_empty() {
+                        st.collected.push('\n');
                         cb.on_delta("\n");
                     }
-                    collected.push_str(&line);
+                    st.collected.push_str(&line);
                     cb.on_delta(&line);
                 }
             }
@@ -739,7 +1280,8 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
 
     let status = child.wait().ok();
     let stderr_text = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    result.final_text = collected;
+    result.final_text = st.collected;
+    result.thinking_text = st.collected_thinking;
     if !result.cancelled && result.error_message.is_none() {
         if let Some(s) = status {
             if !s.success() && result.final_text.trim().is_empty() {

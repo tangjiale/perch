@@ -24,7 +24,7 @@ class _Landscape extends CustomPainter {
     if (size.isEmpty) return;
     final w = size.width, h = size.height;
     final rect = Offset.zero & size;
-    final base = dark ? const Color(0xff0d151e) : const Color(0xfff1f5f8);
+    final base = dark ? PerchInk.canvas.darkColor : PerchInk.canvas.color;
     final brush = Paint();
     canvas.save();
     canvas.clipRect(rect);
@@ -36,7 +36,7 @@ class _Landscape extends CustomPainter {
           end: Alignment.bottomCenter,
           colors: dark
               ? const [Color(0xff132840), Color(0xff23415b), Color(0xff233c50)]
-              : const [Color(0xffcdebf5), Color(0xffedf7f6), Color(0xfff1f5f8)],
+              : const [Color(0xffcdebf5), Color(0xffedf7f6), Color(0xfff4f6f8)],
           stops: const [0, .64, 1],
         ).createShader(rect),
     );

@@ -1,10 +1,5 @@
 part of 'main.dart';
 
-const _reminderGold = CupertinoDynamicColor.withBrightness(
-  color: Color(0xFFAB7309),
-  darkColor: Color(0xFFFFCA57),
-);
-
 const _reminderTimes = {
   0: '到期时',
   15: '提前 15 分钟',
@@ -13,7 +8,8 @@ const _reminderTimes = {
 };
 
 class _Options extends StatefulWidget {
-  const _Options(this.title, this.values);
+  const _Options(this.title, this.values, this.selected);
+  final String selected;
   final String title;
   final Map<String, String> values;
   @override
@@ -22,6 +18,46 @@ class _Options extends StatefulWidget {
 
 class _OptionsState extends State<_Options> {
   String query = '';
+  Widget optionRow(MapEntry<String, String> option) {
+    final selected = option.key == widget.selected;
+    final accent = PerchInk.accent.resolveFrom(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Semantics(
+        selected: selected,
+        child: PressFeedback(
+          child: PerchPanel(
+            child: CupertinoListTile(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              leadingSize: 28,
+              leading: ColorGlyph(
+                widget.title == '时区'
+                    ? CupertinoIcons.globe
+                    : CupertinoIcons.folder,
+                PerchInk.accent,
+                size: 28,
+              ),
+              title: Text(
+                option.value,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? accent : PerchInk.ink.resolveFrom(context),
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  fontSize: 16,
+                ),
+              ),
+              trailing: selected
+                  ? Icon(CupertinoIcons.check_mark, size: 19, color: accent)
+                  : null,
+              onTap: () => Navigator.pop(context, option.key),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final options = widget.values.entries
@@ -58,37 +94,7 @@ class _OptionsState extends State<_Options> {
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
                       itemCount: options.length,
-                      itemBuilder: (_, i) => Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: PerchPanel(
-                          child: CupertinoListTile(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
-                            leadingSize: 28,
-                            leading: ColorGlyph(
-                              widget.title == '时区'
-                                  ? CupertinoIcons.globe
-                                  : CupertinoIcons.folder_fill,
-                              PerchInk.blue,
-                              size: 28,
-                            ),
-                            title: Text(
-                              options[i].value,
-                              maxLines: 3,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: PerchInk.ink.resolveFrom(context),
-                                fontSize: 16,
-                              ),
-                            ),
-                            onTap: () {
-                              Navigator.pop(context, options[i].key);
-                            },
-                          ),
-                        ),
-                      ),
+                      itemBuilder: (_, i) => optionRow(options[i]),
                     ),
             ),
           ],
@@ -96,6 +102,21 @@ class _OptionsState extends State<_Options> {
       ),
     );
   }
+}
+
+// 滚轮快速经过多个值时只呈现当前值，避免旧文字叠在新日期上。
+Widget _fieldFeedback(BuildContext context, String value, Widget child) {
+  final duration = PerchMotion.duration(context, 180);
+  if (duration == Duration.zero) return child;
+  return TweenAnimationBuilder<double>(
+    key: ValueKey(value),
+    tween: Tween(begin: .97, end: 1),
+    duration: duration,
+    curve: PerchMotion.spring,
+    builder: (_, scale, content) =>
+        Transform.scale(scale: scale, child: content),
+    child: child,
+  );
 }
 
 extension _TaskFields on _EditorState {
@@ -145,11 +166,14 @@ extension _TaskFields on _EditorState {
     }
   }
 
-  Future<String?> select(String title, Map<String, String> values) =>
-      Navigator.push<String>(
-        context,
-        CupertinoPageRoute(builder: (_) => _Options(title, values)),
-      );
+  Future<String?> select(
+    String title,
+    Map<String, String> values,
+    String selected,
+  ) => Navigator.push<String>(
+    context,
+    CupertinoPageRoute(builder: (_) => _Options(title, values, selected)),
+  );
 
   Future<void> selectProject() async {
     if (projectError) {
@@ -165,7 +189,7 @@ extension _TaskFields on _EditorState {
                     (p['connectionId'] != null &&
                         p['connectionId'] == row['connectionId']))))
           p['id']: '${p["name"]}${p["source"] == "zentao" ? " · 禅道项目" : ""}',
-    });
+    }, row['projectId'] ?? '');
     if (selected == null || !mounted || taskDisabled || !sameDesktop) return;
     updateTask(() {
       row['projectId'] = selected.isEmpty ? null : selected;
@@ -183,59 +207,114 @@ extension _TaskFields on _EditorState {
         (isEnd && plan.start != null
             ? plan.start!.add(Duration(hours: plan.allDay ? 0 : 1))
             : plan.now);
-    var candidate = DateTime(
+    final initialDate = DateTime(
       initial.year,
       initial.month,
       initial.day,
       initial.hour,
       initial.minute,
     );
+    var candidate = initialDate;
+    final label = '${isEnd ? '结束' : '开始'}${plan.allDay ? '日期' : '时间'}';
     final selected = await showCupertinoModalPopup<String>(
       context: context,
-      builder: (c) => ClipRRect(
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-        child: ColoredBox(
-          color: PerchInk.surface.resolveFrom(c),
-          child: SafeArea(
-            top: false,
-            child: SizedBox(
-              height: 300,
-              child: Column(
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      CupertinoButton(
-                        onPressed: () => Navigator.pop(c),
-                        child: const Text('取消'),
-                      ),
-                      if (previous != null)
-                        CupertinoButton(
-                          onPressed: () => Navigator.pop(c, 'clear'),
-                          child: const Text('清除'),
-                        ),
-                      CupertinoButton(
-                        onPressed: () => Navigator.pop(c, 'save'),
-                        child: const Text('确定'),
-                      ),
-                    ],
-                  ),
-                  Expanded(
-                    child: CupertinoDatePicker(
-                      mode: plan.allDay
-                          ? CupertinoDatePickerMode.date
-                          : CupertinoDatePickerMode.dateAndTime,
-                      use24hFormat: true,
-                      initialDateTime: candidate,
-                      onDateTimeChanged: (v) => candidate = v,
-                    ),
-                  ),
-                ],
+      builder: (c) {
+        final accent = PerchInk.accent.resolveFrom(c);
+        Widget action(String title, [String? result]) => Expanded(
+          child: PressFeedback(
+            child: CupertinoButton(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              onPressed: () => Navigator.pop(c, result),
+              child: Text(
+                title,
+                style: TextStyle(
+                  color: result == 'clear'
+                      ? PerchInk.muted.resolveFrom(c)
+                      : accent,
+                  fontWeight: result == 'save'
+                      ? FontWeight.w600
+                      : FontWeight.w400,
+                ),
               ),
             ),
           ),
-        ),
-      ),
+        );
+        // 滚动只更新弹层内的预览，确定后才写入排期。
+        Widget picker(BuildContext context, StateSetter refresh) {
+          final value = plan.label(candidate);
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: _fieldFeedback(
+                    context,
+                    value,
+                    Text(
+                      '$label  $value',
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: CupertinoDatePicker(
+                  mode: plan.allDay
+                      ? CupertinoDatePickerMode.date
+                      : CupertinoDatePickerMode.dateAndTime,
+                  use24hFormat: true,
+                  initialDateTime: initialDate,
+                  selectionOverlayBuilder:
+                      (_, {required columnCount, required selectedIndex}) =>
+                          CupertinoPickerDefaultSelectionOverlay(
+                            background: accent.withValues(alpha: .13),
+                            capStartEdge: selectedIndex == 0,
+                            capEndEdge: selectedIndex == columnCount - 1,
+                          ),
+                  onDateTimeChanged: (v) => refresh(() => candidate = v),
+                ),
+              ),
+            ],
+          );
+        }
+
+        return ClipRRect(
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          child: ColoredBox(
+            color: PerchInk.surface.resolveFrom(c),
+            child: SafeArea(
+              top: false,
+              child: SizedBox(
+                height: 316,
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        action('取消'),
+                        if (previous != null)
+                          action('清除', 'clear')
+                        else
+                          const Spacer(),
+                        action('确定', 'save'),
+                      ],
+                    ),
+                    Expanded(child: StatefulBuilder(builder: picker)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
     if (!mounted || selected == null || taskDisabled) return;
     final value = selected == 'clear'
@@ -267,17 +346,17 @@ extension _TaskFields on _EditorState {
     String value,
     VoidCallback onTap, {
     required IconData icon,
-    CupertinoDynamicColor tone = PerchInk.accent,
     bool enabled = true,
     bool badge = false,
   }) {
     final interactive = enabled && !taskDisabled;
-    final color = tone.resolveFrom(context);
+    final color = PerchInk.accent.resolveFrom(context);
     final label = Text(
       title,
       style: TextStyle(
         color: PerchInk.ink.resolveFrom(context),
-        fontSize: 15.5,
+        fontSize: 16,
+        fontWeight: FontWeight.w500,
       ),
     );
     final detail = Text(
@@ -287,33 +366,38 @@ extension _TaskFields on _EditorState {
       textAlign: TextAlign.end,
       style: TextStyle(
         color: badge ? color : PerchInk.muted.resolveFrom(context),
-        fontSize: badge ? 13 : 14.5,
+        fontSize: badge ? 14 : 15,
+        fontFeatures: const [FontFeature.tabularFigures()],
         fontWeight: badge ? FontWeight.w600 : FontWeight.w400,
       ),
     );
-    final trailing = badge
-        ? Container(
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: .11),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-            child: detail,
-          )
-        : detail;
+    final trailing = _fieldFeedback(
+      context,
+      value,
+      badge
+          ? Container(
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: .11),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              child: detail,
+            )
+          : detail,
+    );
     final button = CupertinoButton(
       minimumSize: const Size(44, 48),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
       onPressed: interactive ? onTap : null,
       child: Row(
         children: [
-          ColorGlyph(icon, tone, size: 28),
+          ColorGlyph(icon, PerchInk.accent, size: 28),
           const SizedBox(width: 10),
           Expanded(
             child: LayoutBuilder(
               builder: (context, size) {
                 if (size.maxWidth <
-                    MediaQuery.textScalerOf(context).scale(15.5) * 13) {
+                    MediaQuery.textScalerOf(context).scale(16) * 13) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [label, const SizedBox(height: 3), trailing],
@@ -349,18 +433,18 @@ extension _TaskFields on _EditorState {
     bool value,
     ValueChanged<bool>? change, {
     required IconData icon,
-    required CupertinoDynamicColor tone,
   }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
     child: Row(
       children: [
-        ColorGlyph(icon, tone, size: 28),
+        ColorGlyph(icon, PerchInk.accent, size: 28),
         const SizedBox(width: 10),
         Expanded(
           child: Text(
             title,
             style: TextStyle(
-              fontSize: 15.5,
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
               color: PerchInk.ink.resolveFrom(context),
             ),
           ),
@@ -390,8 +474,7 @@ extension _TaskFields on _EditorState {
                 : project?['name'] ??
                       (row['projectId'] == null ? '未关联项目' : '原关联项目'),
             selectProject,
-            icon: CupertinoIcons.folder_fill,
-            tone: PerchInk.blue,
+            icon: CupertinoIcons.folder,
             enabled: !loadingProjects,
           ),
           fieldRow(
@@ -416,7 +499,6 @@ extension _TaskFields on _EditorState {
             icon: row['status'] == 'done'
                 ? CupertinoIcons.checkmark_circle_fill
                 : CupertinoIcons.circle_lefthalf_fill,
-            tone: row['status'] == 'done' ? PerchInk.teal : PerchInk.blue,
             badge: true,
             enabled: !creatingExecution,
           ),
@@ -427,8 +509,7 @@ extension _TaskFields on _EditorState {
               final v = await pick('优先级', _priorities);
               if (v != null && mounted) updateTask(() => row['priority'] = v);
             },
-            icon: CupertinoIcons.flag_fill,
-            tone: PerchInk.orange,
+            icon: CupertinoIcons.flag,
             badge: true,
           ),
         ]),
@@ -444,26 +525,24 @@ extension _TaskFields on _EditorState {
                     plan.edited = true;
                     if (remind) setReminder(false);
                   }),
-            icon: CupertinoIcons.sun_max_fill,
-            tone: PerchInk.accent,
+            icon: CupertinoIcons.sun_max,
           ),
           fieldRow(
             '开始$unit',
             plan.label(plan.start),
             () => pickDate(false),
             icon: CupertinoIcons.calendar,
-            tone: PerchInk.teal,
           ),
           fieldRow(
             '结束$unit',
             plan.label(plan.end),
             () => pickDate(true),
-            icon: CupertinoIcons.clock_fill,
+            icon: CupertinoIcons.clock,
           ),
           fieldRow('时区', plan.zone, () async {
             final zone = await select('时区', {
               for (final z in TaskPlan.zones) z: z,
-            });
+            }, plan.zone);
             if (zone != null && mounted && zone != plan.zone) {
               updateTask(() {
                 plan.zone = zone;
@@ -479,25 +558,18 @@ extension _TaskFields on _EditorState {
             plan.end == null && !remind
                 ? null
                 : (v) => updateTask(() => setReminder(v)),
-            icon: CupertinoIcons.bell_fill,
-            tone: _reminderGold,
+            icon: CupertinoIcons.bell,
           ),
           if (remind)
-            fieldRow(
-              '提醒时间',
-              _reminderTimes[advance] ?? '到期时',
-              () async {
-                final v = await pick('提醒时间', {
-                  for (final e in _reminderTimes.entries)
-                    e.key.toString(): e.value,
-                });
-                if (v != null && mounted) {
-                  updateTask(() => setReminder(true, int.parse(v)));
-                }
-              },
-              icon: CupertinoIcons.timer,
-              tone: _reminderGold,
-            ),
+            fieldRow('提醒时间', _reminderTimes[advance] ?? '到期时', () async {
+              final v = await pick('提醒时间', {
+                for (final e in _reminderTimes.entries)
+                  e.key.toString(): e.value,
+              });
+              if (v != null && mounted) {
+                updateTask(() => setReminder(true, int.parse(v)));
+              }
+            }, icon: CupertinoIcons.timer),
         ]),
       ],
     );

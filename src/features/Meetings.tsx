@@ -64,6 +64,7 @@ import {
   type MeetingSegment,
   type MindMapNode,
   speakerLabel,
+  stepCaptionReveal,
   waitForMeetingMarks,
 } from "../lib/meetings";
 import { MeetingRecorder } from "../lib/meeting-recorder";
@@ -130,6 +131,93 @@ function TranscriptInput(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
     return () => observer.disconnect();
   }, []);
   return <textarea {...props} ref={input} />;
+}
+
+function LiveTranscriptText({
+  text,
+  active,
+  className = "meeting-live-text",
+}: {
+  text: string;
+  active: boolean;
+  className?: string;
+}) {
+  const prefersReduced =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const [shown, setShown] = useState(() =>
+    !active || prefersReduced || Array.from(text).length > 10 ? text : "",
+  );
+  const shownRef = useRef(shown);
+  const targetRef = useRef(text);
+  const budgetRef = useRef(0);
+  const rafRef = useRef<number | null>(null);
+  const lastTimeRef = useRef<number | null>(null);
+
+  shownRef.current = shown;
+  targetRef.current = text;
+
+  useEffect(() => {
+    if (!active || prefersReduced) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastTimeRef.current = null;
+      budgetRef.current = 0;
+      if (shownRef.current !== text) {
+        shownRef.current = text;
+        setShown(text);
+      }
+      return;
+    }
+    if (shownRef.current === text) {
+      return;
+    }
+    const tick = (now: number) => {
+      const prev = lastTimeRef.current ?? now;
+      lastTimeRef.current = now;
+      const elapsed = Math.max(0, now - prev);
+      const step = stepCaptionReveal(
+        shownRef.current,
+        targetRef.current,
+        elapsed,
+        budgetRef.current,
+      );
+      budgetRef.current = step.budget;
+      if (step.text !== shownRef.current) {
+        shownRef.current = step.text;
+        setShown(step.text);
+      }
+      if (!step.done) {
+        rafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        rafRef.current = null;
+        lastTimeRef.current = null;
+      }
+    };
+    if (rafRef.current === null) {
+      lastTimeRef.current = null;
+      rafRef.current = window.requestAnimationFrame(tick);
+    }
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastTimeRef.current = null;
+    };
+  }, [text, active, prefersReduced]);
+
+  return (
+    <p className={className} aria-live="polite">
+      <span>{shown}</span>
+      {active && !prefersReduced && (
+        <span className="meeting-live-caret" aria-hidden="true" />
+      )}
+    </p>
+  );
 }
 async function mindMapPng(svg: string) {
   const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
@@ -1351,6 +1439,9 @@ export default function Meetings({
           .includes(transcriptQuery),
     )
     .sort((a, b) => b.startMs - a.startMs);
+  const latestPendingId = newestSegments.find(
+    (segment) => !savedSegmentIds.has(segment.id),
+  )?.id;
   const pendingActions =
     current?.analysis?.actionItems.filter((action) => {
       if (action.taskId) {
@@ -1938,8 +2029,9 @@ export default function Meetings({
                     const durationLabel = durationMs < 1000 ? "不足 1 秒" : `${Math.round(durationMs / 100) / 10} 秒`;
                     const candidate = !s.speaker && s.speakerCandidate;
                     const suggestion = candidate && (current.speakerNames[candidate] || previewSpeakerNames[candidate] || speakerLabel(candidate, transcriptSegments));
-                    const label = name || (s.speaker ? speakerLabel(s.speaker, transcriptSegments)
-                      : suggestion ? `${suggestion}（待确认）` : "未知说话人");
+                    const displayName = name || (s.speaker ? speakerLabel(s.speaker, transcriptSegments)
+                      : suggestion || "未知说话人");
+                    const label = candidate ? `${displayName} · 待确认` : displayName;
                     const markable = native && (!pending || (preview?.hasSegmentIds && preview.sessionId === session.current?.sessionId));
                     const target = {
                       meetingId: current.id, segmentId: s.id, startMs: s.startMs, endMs: s.endMs,
@@ -1955,7 +2047,7 @@ export default function Meetings({
                     const moreOptions = () => setSpeakerDialog({ workspaceId, target });
                     return (
                       <div className="meeting-segment" key={s.id}>
-                        <div>
+                        <div className="meeting-segment-meta">
                           <button
                             className="meeting-segment-play"
                             aria-label={`从 ${meetingTime(s.startMs)} 回听`}
@@ -1968,7 +2060,12 @@ export default function Meetings({
                             <time>{meetingTime(s.startMs)}</time>
                             {durationMs > 0 && <span className="meeting-segment-duration">· {durationLabel}</span>}
                           </button>
-                          {!markable ? <span>{label}</span> : context.participants.length ? (
+                          {!markable ? (
+                            <span className="meeting-segment-speaker-static">
+                              <span className="meeting-segment-speaker-name">{displayName}</span>
+                              {candidate && <em className="meeting-segment-pending-tag">待确认</em>}
+                            </span>
+                          ) : context.participants.length ? (
                             <GlassSelect
                               {...speakerProps}
                               key={s.startMs}
@@ -1986,7 +2083,9 @@ export default function Meetings({
                             />
                           ) : (
                             <button {...speakerProps} type="button" onClick={moreOptions}>
-                              <Pencil size={12} aria-hidden="true" /> <span>{label}</span>
+                              <Pencil size={12} aria-hidden="true" />
+                              <span className="meeting-segment-speaker-name">{displayName}</span>
+                              {candidate && <em className="meeting-segment-pending-tag">待确认</em>}
                             </button>
                           )}
                           {candidate && !pending && (
@@ -2004,22 +2103,31 @@ export default function Meetings({
                               })}>确认本段</button>
                           )}
                         </div>
-                        <TranscriptInput
-                          aria-label={`第 ${index + 1} 段转录`}
-                          rows={1}
-                          readOnly={pending}
-                          disabled={locked && !pending}
-                          value={s.text}
-                          onChange={pending ? undefined : (e) =>
-                            edit({
-                              segments: current.segments.map((x) =>
-                                x.id === s.id
-                                  ? { ...x, text: e.target.value }
-                                  : x,
-                              ),
-                            })
-                          }
-                        />
+                        {pending &&
+                        s.id === latestPendingId &&
+                        activeMode === "realtime" ? (
+                          <LiveTranscriptText
+                            text={s.text}
+                            active={recording}
+                          />
+                        ) : (
+                          <TranscriptInput
+                            aria-label={`第 ${index + 1} 段转录`}
+                            rows={1}
+                            readOnly={pending}
+                            disabled={locked && !pending}
+                            value={s.text}
+                            onChange={pending ? undefined : (e) =>
+                              edit({
+                                segments: current.segments.map((x) =>
+                                  x.id === s.id
+                                    ? { ...x, text: e.target.value }
+                                    : x,
+                                ),
+                              })
+                            }
+                          />
+                        )}
                         {clipId === s.id && audioUrl && (
                           <section className="meeting-audio meeting-clip">
                             <audio controls ref={audioElement} src={audioUrl}

@@ -18,19 +18,70 @@ class _RecordingBar extends StatelessWidget {
   final VoidCallback toggle;
   @override
   Widget build(BuildContext context) {
-    final color = !rec.active
-        ? PerchInk.accent
-        : rec.paused
-        ? PerchInk.orange
-        : _recordRed;
-    final tone = color.resolveFrom(context);
     final solid = PerchInk.solid(context);
+    if (!rec.active) {
+      final tone = PerchInk.accent.resolveFrom(context);
+      final dark = PerchInk.dark(context);
+      final fg = dark ? const Color(0xff0d222c) : CupertinoColors.white;
+      final circle = Container(
+        width: 56,
+        height: 56,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: tone.withValues(alpha: solid ? 1 : .94),
+          border: Border.all(
+            color: dark ? const Color(0x40ffffff) : const Color(0x55ffffff),
+          ),
+        ),
+        child: Icon(
+          CupertinoIcons.mic_fill,
+          size: 25,
+          color: fg,
+          semanticLabel: '新建会议',
+        ),
+      );
+      return PressFeedback(
+        child: CupertinoButton(
+          key: const ValueKey('new-meeting-fab'),
+          onPressed: open,
+          padding: EdgeInsets.zero,
+          pressedOpacity: .85,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              boxShadow: solid
+                  ? null
+                  : [
+                      BoxShadow(
+                        color: tone.withValues(alpha: dark ? .30 : .28),
+                        blurRadius: 16,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+            ),
+            child: ClipOval(
+              child: solid
+                  ? circle
+                  : BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                      child: circle,
+                    ),
+            ),
+          ),
+        ),
+      );
+    }
+    final color = rec.paused ? PerchInk.orange : _recordRed;
+    final tone = color.resolveFrom(context);
     final radius = BorderRadius.circular(36);
-    final bar = Container(
+    final bar = AnimatedContainer(
+      duration: PerchMotion.duration(context),
+      curve: PerchMotion.settle,
       decoration: BoxDecoration(
         color: PerchInk.surface
             .resolveFrom(context)
-            .withValues(alpha: solid ? 1 : .91),
+            .withValues(alpha: solid ? 1 : .83),
         border: Border.all(
           color: PerchInk.dark(context)
               ? const Color(0x28ffffff)
@@ -48,7 +99,9 @@ class _RecordingBar extends StatelessWidget {
                 padding: EdgeInsets.zero,
                 child: Row(
                   children: [
-                    Container(
+                    AnimatedContainer(
+                      duration: PerchMotion.duration(context),
+                      curve: PerchMotion.settle,
                       width: 40,
                       height: 40,
                       alignment: Alignment.center,
@@ -57,12 +110,10 @@ class _RecordingBar extends StatelessWidget {
                         shape: BoxShape.circle,
                       ),
                       child: Icon(
-                        !rec.active
-                            ? CupertinoIcons.plus
-                            : rec.paused
+                        rec.paused
                             ? CupertinoIcons.pause_circle_fill
                             : CupertinoIcons.smallcircle_fill_circle,
-                        size: rec.active ? 29 : 23,
+                        size: 29,
                         color: tone,
                       ),
                     ),
@@ -73,38 +124,27 @@ class _RecordingBar extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            !rec.active
-                                ? '新建会议'
-                                : connected
-                                ? '实时转录'
-                                : '离线录音',
+                            connected ? '实时转录' : '离线录音',
                             style: TextStyle(
                               color: PerchInk.ink.resolveFrom(context),
                               fontSize: 16,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                          if (rec.active)
-                            Text(
-                              '${rec.paused ? "已暂停 · " : ""}${clock(rec.seconds)}',
-                              style: TextStyle(
-                                color: PerchInk.muted.resolveFrom(context),
-                                fontSize: 13,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
+                          Text(
+                            '${rec.paused ? "已暂停 · " : ""}${clock(rec.seconds)}',
+                            style: TextStyle(
+                              color: PerchInk.muted.resolveFrom(context),
+                              fontSize: 13,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
+                          ),
                         ],
                       ),
                     ),
-                    if (!rec.active)
-                      Icon(
-                        CupertinoIcons.mic_fill,
-                        color: PerchInk.accent.resolveFrom(context),
-                        size: 24,
-                      )
-                    else if (MediaQuery.sizeOf(context).width > 360)
+                    if (MediaQuery.sizeOf(context).width > 360)
                       _Wave(rec, compact: true),
                     const SizedBox(width: 10),
                   ],
@@ -112,35 +152,29 @@ class _RecordingBar extends StatelessWidget {
               ),
             ),
           ),
-          if (rec.active)
-            CupertinoButton(
-              padding: EdgeInsets.zero,
-              onPressed: toggle,
-              child: Icon(
-                rec.paused
-                    ? CupertinoIcons.play_fill
-                    : CupertinoIcons.pause_fill,
-                semanticLabel: rec.paused ? '继续录音' : '暂停录音',
-              ),
+          CupertinoButton(
+            padding: EdgeInsets.zero,
+            onPressed: toggle,
+            child: Icon(
+              rec.paused ? CupertinoIcons.play_fill : CupertinoIcons.pause_fill,
+              semanticLabel: rec.paused ? '继续录音' : '暂停录音',
             ),
+          ),
         ],
       ),
     );
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x2213324a),
-            blurRadius: 22,
-            offset: Offset(0, 5),
-          ),
-          BoxShadow(
-            color: Color(0x1313324a),
-            blurRadius: 4,
-            offset: Offset(0, 1),
-          ),
-        ],
+        boxShadow: solid
+            ? null
+            : const [
+                BoxShadow(
+                  color: Color(0x1913324a),
+                  blurRadius: 14,
+                  offset: Offset(0, 3),
+                ),
+              ],
       ),
       child: ClipRRect(
         borderRadius: radius,
@@ -313,10 +347,14 @@ class _RecordingPageState extends State<_RecordingPage> {
                       .withValues(alpha: .1),
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: _Meta(
-                  CupertinoIcons.bookmark_fill,
-                  '$_marks 个重点',
-                  PerchInk.orange,
+                child: Reveal(
+                  key: ValueKey(_marks),
+                  offset: 3,
+                  child: _Meta(
+                    CupertinoIcons.bookmark_fill,
+                    '$_marks 个重点',
+                    PerchInk.orange,
+                  ),
                 ),
               ),
             ],
@@ -337,7 +375,7 @@ class _RecordingPageState extends State<_RecordingPage> {
                           color: PerchInk.ink.resolveFrom(context),
                           fontSize: compact ? 22 : 29,
                           fontWeight: FontWeight.w600,
-                          letterSpacing: -.7,
+                          letterSpacing: -.35,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
@@ -547,18 +585,6 @@ class LiveCaptionPanel extends StatefulWidget {
 class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
   final _scroll = ScrollController(keepScrollOffset: false);
   bool _follow = true, _dragging = false, _queued = false;
-  static const _tail = ValueKey('caption-tail');
-  // 长会从末尾开始布局，避免从第一行逐段测量。固定分界点，追加时不移动历史行。
-  static const _batch = 16;
-  static int _splitFor(int count) => count > _batch ? count - 1 : 0;
-  late int _split, _count;
-
-  @override
-  void initState() {
-    super.initState();
-    _count = widget.lines.length;
-    _split = _splitFor(_count);
-  }
 
   @override
   void didUpdateWidget(LiveCaptionPanel oldWidget) {
@@ -567,11 +593,6 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
       _follow = true;
       _dragging = false;
     }
-    final count = widget.lines.length;
-    if (count < _split || (_follow && !_dragging && count - _count > _batch)) {
-      _split = _splitFor(count);
-    }
-    _count = count;
   }
 
   @override
@@ -580,7 +601,7 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
     super.dispose();
   }
 
-  // 段落换行和懒加载都可能修正最大滚动距离。布局完成后再读取，避免每个字启动一次动画。
+  // 最新字幕固定在顶部。布局完成后回到顶部，避免每个字启动一次动画。
   void _pin() {
     if (_queued || !_follow || _dragging) return;
     _queued = true;
@@ -588,8 +609,8 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
       _queued = false;
       if (!mounted || !_follow || _dragging || !_scroll.hasClients) return;
       final position = _scroll.position;
-      if (position.hasContentDimensions && position.extentAfter > .5) {
-        _scroll.jumpTo(position.maxScrollExtent);
+      if (position.hasContentDimensions && position.extentBefore > .5) {
+        _scroll.jumpTo(0);
       }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -602,8 +623,8 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
     }
     if (event is ScrollEndNotification) _dragging = false;
     if (event is ScrollUpdateNotification || event is ScrollEndNotification) {
-      final atEnd = event.metrics.extentAfter < 3;
-      if (atEnd != _follow) setState(() => _follow = atEnd);
+      final atTop = event.metrics.extentBefore < 3;
+      if (atTop != _follow) setState(() => _follow = atTop);
     }
     return false;
   }
@@ -612,7 +633,6 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
     setState(() {
       _dragging = false;
       _follow = true;
-      if (_count - _split > _batch) _split = _splitFor(_count);
     });
     _pin();
   }
@@ -651,6 +671,7 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
         lines[index],
         latest: index == lines.length - 1,
         recognizing: online && !ended && !widget.paused,
+        onReveal: _pin,
       ),
     );
     return PerchPanel(
@@ -698,7 +719,7 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            CupertinoIcons.arrow_down_circle_fill,
+                            CupertinoIcons.arrow_up_circle_fill,
                             size: 16,
                             color: PerchInk.accent.resolveFrom(context),
                           ),
@@ -764,33 +785,16 @@ class _LiveCaptionPanelState extends State<LiveCaptionPanel> {
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _onScroll,
                       child: CustomScrollView(
-                        key: ValueKey(_split),
                         controller: _scroll,
-                        center: _tail,
-                        anchor: _split == 0 ? 0 : 1,
                         semanticChildCount: lines.length,
                         slivers: [
-                          if (_split > 0)
-                            SliverPadding(
-                              padding: const EdgeInsets.fromLTRB(15, 8, 15, 0),
-                              sliver: SliverList.builder(
-                                addSemanticIndexes: false,
-                                itemCount: _split,
-                                itemBuilder: (_, i) => caption(_split - 1 - i),
-                              ),
-                            ),
                           SliverPadding(
-                            key: _tail,
-                            padding: EdgeInsets.fromLTRB(
-                              15,
-                              _split == 0 ? 8 : 0,
-                              15,
-                              12,
-                            ),
+                            padding: const EdgeInsets.fromLTRB(15, 8, 15, 12),
                             sliver: SliverList.builder(
                               addSemanticIndexes: false,
-                              itemCount: lines.length - _split,
-                              itemBuilder: (_, i) => caption(_split + i),
+                              itemCount: lines.length,
+                              itemBuilder: (_, i) =>
+                                  caption(lines.length - 1 - i),
                             ),
                           ),
                         ],
@@ -1106,14 +1110,109 @@ class _SpeakerHeading extends StatelessWidget {
   );
 }
 
+class _TypewriterCaptionText extends StatefulWidget {
+  const _TypewriterCaptionText({
+    required this.text,
+    required this.style,
+    required this.showCaret,
+    required this.caretColor,
+    required this.onReveal,
+  });
+
+  final String text;
+  final TextStyle style;
+  final bool showCaret;
+  final Color caretColor;
+  final VoidCallback onReveal;
+
+  @override
+  State<_TypewriterCaptionText> createState() => _TypewriterCaptionTextState();
+}
+
+class _TypewriterCaptionTextState extends State<_TypewriterCaptionText>
+    with SingleTickerProviderStateMixin {
+  late String _shown;
+  double _budget = 0;
+  Duration? _lastElapsed;
+  Ticker? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _shown = widget.text.runes.length > 10 ? widget.text : '';
+    if (_shown != widget.text) _startTicker();
+  }
+
+  @override
+  void didUpdateWidget(_TypewriterCaptionText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.text == _shown) return;
+    _startTicker();
+  }
+
+  void _startTicker() {
+    _ticker ??= createTicker(_onTick);
+    if (!_ticker!.isActive) {
+      _lastElapsed = null;
+      _ticker!.start();
+    }
+  }
+
+  void _onTick(Duration elapsed) {
+    final prev = _lastElapsed ?? elapsed;
+    _lastElapsed = elapsed;
+    final dtMs = (elapsed - prev).inMicroseconds / 1000.0;
+    final step = stepCaptionReveal(_shown, widget.text, dtMs, _budget);
+    _budget = step.budget;
+    if (step.text != _shown) {
+      setState(() => _shown = step.text);
+      widget.onReveal();
+    }
+    if (step.done) {
+      _ticker?.stop();
+      _lastElapsed = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.showCaret) {
+      return Text(_shown, style: widget.style);
+    }
+    return Text.rich(
+      TextSpan(
+        style: widget.style,
+        children: [
+          TextSpan(text: _shown),
+          TextSpan(
+            text: '▏',
+            style: TextStyle(
+              color: widget.caretColor.withValues(alpha: 0.72),
+              fontWeight: FontWeight.w400,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CaptionRow extends StatelessWidget {
   const _CaptionRow(
     this.line, {
     required this.latest,
     required this.recognizing,
+    this.onReveal,
   });
   final CaptionLine line;
   final bool latest, recognizing;
+  final VoidCallback? onReveal;
 
   @override
   Widget build(BuildContext context) {
@@ -1130,6 +1229,14 @@ class _CaptionRow extends StatelessWidget {
           (speaker == null && candidate != null),
       identifying: recognizing && line.speakerStatus == 'identifying',
     );
+    final textStyle = TextStyle(
+      color: (line.partial ? PerchInk.accent : PerchInk.ink)
+          .resolveFrom(context),
+      fontSize: 17,
+      height: 1.5,
+    );
+    final animate =
+        latest && recognizing && !MediaQuery.disableAnimationsOf(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 9),
       child: Column(
@@ -1144,15 +1251,15 @@ class _CaptionRow extends StatelessWidget {
           const SizedBox(height: 4),
           Padding(
             padding: const EdgeInsets.only(left: 35),
-            child: Text(
-              line.text,
-              style: TextStyle(
-                color: (line.partial ? PerchInk.accent : PerchInk.ink)
-                    .resolveFrom(context),
-                fontSize: 17,
-                height: 1.5,
-              ),
-            ),
+            child: animate
+                ? _TypewriterCaptionText(
+                    text: line.text,
+                    style: textStyle,
+                    showCaret: line.partial && recognizing,
+                    caretColor: PerchInk.accent.resolveFrom(context),
+                    onReveal: onReveal ?? () {},
+                  )
+                : Text(line.text, style: textStyle),
           ),
         ],
       ),

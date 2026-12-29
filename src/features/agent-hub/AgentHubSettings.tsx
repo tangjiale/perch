@@ -602,10 +602,122 @@ export default function AgentHubSettings({ notify }: Props) {
                           {refreshingOne[conn.id] ? "查询中…" : "刷新用量"}
                         </button>
                       </div>
+                      {conn.agentType === "kimi" && (
+                        <>
+                          <div className="ah-detail-row">
+                            <label>套餐站点</label>
+                            <div style={{ minWidth: 220 }}>
+                              <GlassSelect
+                                value={String(conn.config?.site || "cn")}
+                                options={[
+                                  {
+                                    value: "cn",
+                                    label: "国内站 (api.kimi.com)",
+                                  },
+                                  {
+                                    value: "global",
+                                    label: "国际站 (api.kimi.ai)",
+                                  },
+                                ]}
+                                onValueChange={(val) =>
+                                  void savePatch(
+                                    conn.id,
+                                    {
+                                      config: {
+                                        ...(conn.config || {}),
+                                        site: val,
+                                      },
+                                    },
+                                    "已切换 Kimi Code 站点",
+                                    true,
+                                  )
+                                }
+                              />
+                            </div>
+                            <span
+                              className="muted"
+                              style={{ fontSize: 12, flex: 1, minWidth: 180 }}
+                            >
+                              优先自动读取本机 ~/.kimi-code/config.toml（兼容 ~/.kimi/config.toml），同时支持 Kimi Code 订阅额度与 Moonshot 平台余额。
+                            </span>
+                          </div>
+                          <div className="ah-detail-row">
+                            <label htmlFor={`ah-key-${conn.id}`}>
+                              可选 Kimi Code 额度 Key（本地 AES-256-GCM 加密）
+                            </label>
+                            <input
+                              id={`ah-key-${conn.id}`}
+                              type="password"
+                              placeholder={
+                                conn.hasSecret
+                                  ? "已保存（输入新值覆盖）"
+                                  : "留空时自动读取 ~/.kimi-code/config.toml"
+                              }
+                              value={secretDrafts[conn.id] ?? ""}
+                              onChange={(e) =>
+                                setSecretDrafts((d) => ({
+                                  ...d,
+                                  [conn.id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="primary"
+                              disabled={Boolean(saving[conn.id])}
+                              onClick={() => {
+                                const val = (secretDrafts[conn.id] || "").trim();
+                                if (!val) {
+                                  setCardFeedback((f) => ({
+                                    ...f,
+                                    [conn.id]: {
+                                      tone: "error",
+                                      text: "请先输入 API Key",
+                                    },
+                                  }));
+                                  return;
+                                }
+                                void savePatch(
+                                  conn.id,
+                                  { secret: val },
+                                  "密钥已加密保存并同步最新用量",
+                                  true,
+                                ).then((ok) => {
+                                  if (ok) {
+                                    setSecretDrafts((d) => ({
+                                      ...d,
+                                      [conn.id]: "",
+                                    }));
+                                  }
+                                });
+                              }}
+                            >
+                              {saving[conn.id] ? "保存查询中…" : "保存密钥"}
+                            </button>
+                            {conn.hasSecret && (
+                              <button
+                                type="button"
+                                disabled={Boolean(saving[conn.id])}
+                                onClick={() =>
+                                  void savePatch(
+                                    conn.id,
+                                    { clearSecret: true },
+                                    "已清除覆盖密钥",
+                                    true,
+                                  )
+                                }
+                              >
+                                清除
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </>
                   ) : (
                     <>
                       {(conn.agentType === "glm_coding_plan" ||
+                        conn.agentType === "minimax" ||
                         conn.agentType === "deepseek_api" ||
                         conn.agentType === "opencode_go") && (
                         <div className="ah-detail-row">
@@ -665,6 +777,38 @@ export default function AgentHubSettings({ notify }: Props) {
                                 />
                               </div>
                             </>
+                          ) : conn.agentType === "minimax" ? (
+                            <>
+                              <label>套餐站点</label>
+                              <div style={{ minWidth: 220 }}>
+                                <GlassSelect
+                                  value={String(conn.config?.site || "minimaxi")}
+                                  options={[
+                                    {
+                                      value: "minimaxi",
+                                      label: "国内站 (minimaxi.com)",
+                                    },
+                                    {
+                                      value: "minimax_io",
+                                      label: "国际站 (minimax.io)",
+                                    },
+                                  ]}
+                                  onValueChange={(val) =>
+                                    void savePatch(
+                                      conn.id,
+                                      {
+                                        config: {
+                                          ...(conn.config || {}),
+                                          site: val,
+                                        },
+                                      },
+                                      "已切换 MiniMax 站点并刷新额度",
+                                      conn.hasSecret,
+                                    )
+                                  }
+                                />
+                              </div>
+                            </>
                           ) : conn.agentType === "opencode_go" ? (
                             <span
                               className="muted"
@@ -690,8 +834,18 @@ export default function AgentHubSettings({ notify }: Props) {
                           </button>
                         </div>
                       )}
+                      {conn.agentType === "minimax" && (
+                        <div className="ah-detail-row">
+                          <span className="muted">mmx CLI</span>
+                          <code>{conn.resolvedPath || "未检测到（可选安装 mmx-cli）"}</code>
+                          <span className="muted" style={{ fontSize: 12, flex: 1 }}>
+                            优先通过本机 mmx quota 读取额度；未安装或未登录时使用下方 API Key 查询 Coding Plan 余量。
+                          </span>
+                        </div>
+                      )}
                       {(conn.agentType === "deepseek_api" ||
                         conn.agentType === "glm_coding_plan" ||
+                        conn.agentType === "minimax" ||
                         conn.agentType === "opencode_go") && (
                         <div className="ah-detail-row">
                           <label htmlFor={`ah-key-${conn.id}`}>
@@ -707,9 +861,11 @@ export default function AgentHubSettings({ notify }: Props) {
                                 ? "已保存（输入新值覆盖）"
                                 : conn.agentType === "glm_coding_plan"
                                   ? "填入 GLM Coding Plan API Key"
-                                  : conn.agentType === "opencode_go"
-                                    ? "填入 OpenCode Go API Key（opencode.ai 控制台获取）"
-                                    : "填入 DeepSeek API Key"
+                                  : conn.agentType === "minimax"
+                                    ? "填入 MiniMax Coding Plan API Key"
+                                    : conn.agentType === "opencode_go"
+                                      ? "填入 OpenCode Go API Key（opencode.ai 控制台获取）"
+                                      : "填入 DeepSeek API Key"
                             }
                             value={secretDrafts[conn.id] ?? ""}
                             onChange={(e) =>

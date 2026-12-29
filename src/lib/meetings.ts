@@ -288,3 +288,64 @@ export function speakerLabel(key: string, segments: MeetingSegment[]): string {
   }
   return `发言人 ${key}`;
 }
+
+export interface CaptionRevealStep {
+  text: string;
+  budget: number;
+  done: boolean;
+}
+
+/**
+ * 会议实时字幕自适应打字机步进函数（按 Unicode 码点安全切分，兼容中文与 Emoji）。
+ * - 基础节奏约 22 字/秒；积压较大时自动加速到在 ~280ms 内追齐，不越拖越慢。
+ * - 当 ASR 修正了已显示前缀时立即对齐到修正后的位置，再平滑打出新增尾部。
+ */
+export function stepCaptionReveal(
+  current: string,
+  target: string,
+  elapsedMs: number,
+  budget: number,
+): CaptionRevealStep {
+  if (!target) {
+    return { text: "", budget: 0, done: true };
+  }
+  const curChars = Array.from(current);
+  const tgtChars = Array.from(target);
+
+  if (current === target) {
+    return { text: target, budget: 0, done: true };
+  }
+
+  // 计算公共前缀长度；若发生 ASR 改写，直接对齐到修正后的已显示长度再继续打字。
+  let common = 0;
+  const minLen = Math.min(curChars.length, tgtChars.length);
+  while (common < minLen && curChars[common] === tgtChars[common]) {
+    common++;
+  }
+  let baseLen = curChars.length;
+  if (common < curChars.length) {
+    baseLen = Math.min(curChars.length, tgtChars.length);
+  }
+  if (baseLen >= tgtChars.length) {
+    return { text: target, budget: 0, done: true };
+  }
+
+  const backlog = tgtChars.length - baseLen;
+  const dt = Math.max(0, Math.min(elapsedMs, 120)) / 1000;
+  const charsPerSec = Math.max(22, backlog / 0.28);
+  const nextBudget = budget + dt * charsPerSec;
+  const step = Math.floor(nextBudget);
+  if (step <= 0) {
+    const aligned =
+      common < curChars.length ? tgtChars.slice(0, baseLen).join("") : current;
+    return { text: aligned, budget: nextBudget, done: false };
+  }
+
+  const nextLen = Math.min(tgtChars.length, baseLen + step);
+  const done = nextLen >= tgtChars.length;
+  return {
+    text: tgtChars.slice(0, nextLen).join(""),
+    budget: done ? 0 : nextBudget - step,
+    done,
+  };
+}

@@ -4,66 +4,82 @@ const _moduleIcons = [
   CupertinoIcons.house_fill,
   CupertinoIcons.waveform,
   CupertinoIcons.ant_fill,
-  CupertinoIcons.checkmark_square_fill,
+  CupertinoIcons.checkmark_circle_fill,
   CupertinoIcons.lightbulb_fill,
   CupertinoIcons.person_fill,
   CupertinoIcons.bubble_left_bubble_right_fill,
 ];
 
-class _Shortcut extends StatelessWidget {
-  const _Shortcut(this.kind, this.open);
-  final int kind;
-  final VoidCallback open;
+class _Shortcuts extends StatelessWidget {
+  const _Shortcuts(this.open);
+  final ValueChanged<int> open;
+
   @override
-  Widget build(BuildContext context) {
-    final meeting = kind == 1;
+  Widget build(BuildContext context) => Row(
+    children: [
+      Expanded(child: _shortcut(context, 1, CupertinoIcons.mic_fill)),
+      const SizedBox(width: 12),
+      Expanded(child: _shortcut(context, 2, CupertinoIcons.ant_fill)),
+    ],
+  );
+
+  Widget _shortcut(BuildContext context, int kind, IconData icon) {
+    final compact = MediaQuery.sizeOf(context).width < 370;
     final tone = PerchInk.module(kind).resolveFrom(context);
+    final surface = PerchInk.surface.resolveFrom(context);
+    final solid = PerchInk.solid(context);
     final dark = PerchInk.dark(context);
+    final radius = BorderRadius.circular(18);
     return PressFeedback(
       child: CupertinoButton(
-        onPressed: open,
-        padding: EdgeInsets.zero,
+        onPressed: () => open(kind),
         pressedOpacity: .8,
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(13, 16, 10, 16),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: meeting
-                  ? dark
-                        ? const [Color(0xff143c40), Color(0xff163039)]
-                        : const [Color(0xffd3f4ee), Color(0xfff1fdfb)]
-                  : dark
-                  ? const [Color(0xff443039), Color(0xff30272f)]
-                  : const [Color(0xffffe1da), Color(0xfffff5f0)],
-            ),
-            border: Border.all(color: tone.withValues(alpha: .11), width: .75),
-            borderRadius: BorderRadius.circular(19),
-          ),
-          child: Row(
-            children: [
-              _AppGlyph(
-                icon: meeting
-                    ? CupertinoIcons.mic_fill
-                    : CupertinoIcons.ant_fill,
-                kind: kind,
-                size: MediaQuery.sizeOf(context).width < 370 ? 33 : 39,
-              ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Text(
-                  names[kind],
-                  style: TextStyle(
-                    color: PerchInk.ink.resolveFrom(context),
-                    fontWeight: FontWeight.w600,
-                    fontSize: 16,
-                  ),
+        padding: EdgeInsets.zero,
+        child: ClipRRect(
+          borderRadius: radius,
+          child: BackdropFilter(
+            enabled: !solid,
+            filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                color: surface.withValues(alpha: solid ? 1 : .86),
+                border: Border.all(
+                  color: dark
+                      ? const Color(0x18ffffff)
+                      : const Color(0xdfffffff),
                 ),
               ),
-              if (MediaQuery.sizeOf(context).width >= 370)
-                Icon(CupertinoIcons.chevron_forward, color: tone, size: 13),
-            ],
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 10 : 13,
+                vertical: 15,
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: compact ? 32 : 38,
+                    height: compact ? 32 : 38,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: tone.withValues(alpha: dark ? .18 : .1),
+                    ),
+                    child: Icon(icon, size: compact ? 20 : 23, color: tone),
+                  ),
+                  SizedBox(width: compact ? 7 : 10),
+                  Expanded(
+                    child: Text(
+                      names[kind],
+                      style: TextStyle(
+                        color: PerchInk.ink.resolveFrom(context),
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                  if (!compact) const CupertinoListTileChevron(),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -71,68 +87,126 @@ class _Shortcut extends StatelessWidget {
   }
 }
 
-// 延续应用图标的倾斜底片和前层高光。
-class _AppGlyph extends StatelessWidget {
-  const _AppGlyph({required this.kind, required this.icon, required this.size});
-  final int kind;
-  final IconData icon;
-  final double size;
+class _CountBadge extends StatelessWidget {
+  const _CountBadge(this.count);
+  final int count;
+
   @override
   Widget build(BuildContext context) {
-    final colors = kind == 1
-        ? const [Color(0xff38cabc), Color(0xff038577)]
-        : const [Color(0xffff9471), Color(0xffe44455)];
-    final radius = BorderRadius.circular(size * .30);
-    return SizedBox.square(
-      dimension: size,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Positioned(
-            top: -1,
-            right: 0,
-            bottom: 5,
-            left: 5,
-            child: Transform.rotate(
-              angle: .18,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: colors.first.withValues(alpha: .48),
-                  borderRadius: radius,
-                ),
-              ),
-            ),
+    final tone = PerchInk.accent.resolveFrom(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: tone.withValues(alpha: PerchInk.dark(context) ? .16 : .09),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: NumberFeedback(
+        child: Text(
+          '$count',
+          key: ValueKey(count),
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: tone,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
-          Positioned(
-            top: 2,
-            left: 0,
-            right: 2,
-            bottom: 0,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: colors,
-                ),
-                borderRadius: radius,
-                border: Border.all(color: const Color(0x70ffffff), width: .8),
-                boxShadow: [
-                  BoxShadow(
-                    color: colors.last.withValues(alpha: .22),
-                    offset: const Offset(0, 3),
-                    blurRadius: 6,
-                  ),
-                ],
-              ),
-              child: Icon(icon, size: size * .58, color: CupertinoColors.white),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
 }
+
+class _Navigation extends StatelessWidget {
+  const _Navigation({
+    required this.pages,
+    required this.currentIndex,
+    required this.onTap,
+    required this.height,
+  });
+  final List<int> pages;
+  final int currentIndex;
+  final ValueChanged<int> onTap;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    children: [
+      CupertinoTabBar(
+        height: height,
+        currentIndex: currentIndex,
+        backgroundColor: PerchInk.surface,
+        activeColor: PerchInk.accent,
+        inactiveColor: PerchInk.muted,
+        border: Border(
+          top: BorderSide(
+            color: PerchInk.rule,
+            width: 1 / MediaQuery.devicePixelRatioOf(context),
+          ),
+        ),
+        onTap: onTap,
+        items: [
+          for (final k in pages)
+            BottomNavigationBarItem(
+              icon: Icon(switch (k) {
+                0 => CupertinoIcons.house,
+                3 => CupertinoIcons.checkmark_circle,
+                4 => CupertinoIcons.lightbulb,
+                6 => CupertinoIcons.bubble_left_bubble_right,
+                _ => CupertinoIcons.person,
+              }, size: 23),
+              activeIcon: TweenAnimationBuilder<double>(
+                tween: Tween(
+                  begin: MediaQuery.disableAnimationsOf(context) ? 1.0 : .9,
+                  end: 1,
+                ),
+                duration: PerchMotion.duration(context),
+                curve: PerchMotion.spring,
+                builder: (_, scale, child) =>
+                    Transform.scale(scale: scale, child: child),
+                child: Icon(_moduleIcons[k], size: 23),
+              ),
+              label: labels[k],
+            ),
+        ],
+      ),
+      Positioned.fill(
+        child: IgnorePointer(
+          child: AnimatedAlign(
+            alignment: AlignmentDirectional(
+              2 * currentIndex / (pages.length - 1) - 1,
+              -1,
+            ),
+            duration: PerchMotion.duration(context, 300),
+            curve: PerchMotion.spring,
+            child: FractionallySizedBox(
+              widthFactor: 1 / pages.length,
+              child: Center(
+                heightFactor: 1,
+                child: Container(
+                  width: 26,
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: PerchInk.accent.resolveFrom(context),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+String _bugContext(RowData row) => [
+  if (row['source'] == 'local')
+    '本地'
+  else if ((row['remoteId'] ?? '').toString().isNotEmpty)
+    '#${row["remoteId"]}',
+  if ((row['productName'] ?? '').toString().trim().isNotEmpty)
+    row['productName'],
+].join(' · ');
 
 class _WorkItem extends StatelessWidget {
   const _WorkItem({
@@ -140,11 +214,12 @@ class _WorkItem extends StatelessWidget {
     required this.row,
     required this.onTap,
     required this.converted,
+    required this.showStatus,
   });
   final int kind;
   final RowData row;
   final VoidCallback onTap;
-  final bool converted;
+  final bool converted, showStatus;
 
   String get state => row['status'] ?? '';
   String get info => switch (kind) {
@@ -183,6 +258,7 @@ class _WorkItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final date = when;
+    final bugContext = kind == 2 ? _bugContext(row) : '';
     final high =
         row['priority'] == 'high' || (kind == 2 && row['priority'] == 1);
     final icon = kind == 3
@@ -190,7 +266,7 @@ class _WorkItem extends StatelessWidget {
             'doing' => CupertinoIcons.circle_lefthalf_fill,
             'done' => CupertinoIcons.checkmark_circle_fill,
             'suspended' => CupertinoIcons.pause_circle_fill,
-            _ => CupertinoIcons.checkmark_square,
+            _ => CupertinoIcons.circle,
           }
         : _moduleIcons[kind];
     final glyphTone = kind == 3 && state != 'todo'
@@ -199,11 +275,19 @@ class _WorkItem extends StatelessWidget {
     final title = row['title'] as String?;
     return PressFeedback(
       child: CupertinoButton(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
+        padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14),
+        pressedOpacity: .72,
         onPressed: onTap,
         child: Row(
           children: [
-            ColorGlyph(icon, glyphTone, size: 36),
+            SizedBox(
+              width: 24,
+              child: Icon(
+                icon,
+                size: kind == 3 ? 21 : 22,
+                color: glyphTone.resolveFrom(context),
+              ),
+            ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -216,11 +300,11 @@ class _WorkItem extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w500,
-                      height: 1.32,
+                      height: 1.38,
                       color: PerchInk.ink.resolveFrom(context),
                     ),
                   ),
-                  if (date.isNotEmpty || high)
+                  if (date.isNotEmpty || high || bugContext.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 5),
                       child: Wrap(
@@ -232,6 +316,12 @@ class _WorkItem extends StatelessWidget {
                               CupertinoIcons.flag_fill,
                               '高优先级',
                               PerchInk.orange,
+                            ),
+                          if (bugContext.isNotEmpty)
+                            _Meta(
+                              CupertinoIcons.folder,
+                              bugContext,
+                              PerchInk.muted,
                             ),
                           if (date.isNotEmpty)
                             _Meta(
@@ -246,7 +336,7 @@ class _WorkItem extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
-            if (info.isNotEmpty)
+            if (showStatus && info.isNotEmpty)
               ConstrainedBox(
                 constraints: BoxConstraints(
                   maxWidth: MediaQuery.sizeOf(context).width * .25,
@@ -286,6 +376,8 @@ class _Meta extends StatelessWidget {
       Flexible(
         child: Text(
           label,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 12, color: color.resolveFrom(context)),
         ),
       ),

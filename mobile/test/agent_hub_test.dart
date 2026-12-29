@@ -2,8 +2,10 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:perch_mobile/agent_feed.dart';
+import 'package:perch_mobile/agent_hub.dart' show AgentHubPage;
 import 'package:perch_mobile/desktop.dart';
 import 'package:perch_mobile/main.dart';
+import 'package:perch_mobile/perch_ui.dart';
 import 'package:perch_mobile/recorder.dart';
 
 class _Recorder extends Recorder {
@@ -98,6 +100,63 @@ class _PC extends Desktop {
 }
 
 void main() {
+  testWidgets('深色窄屏减少动态效果时，实时回复、折叠和搜索仍可用', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 660));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final pc = _PC()
+      ..next = {
+        'runId': 'r',
+        'runAgentType': 'codex',
+        'runModel': '实时模型',
+        'liveText': '正在同步内容',
+      };
+    pc.items.first['status'] = 'planning';
+    await t.pumpWidget(
+      CupertinoApp(
+        theme: const CupertinoThemeData(brightness: Brightness.dark),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            disableAnimations: true,
+            textScaler: const TextScaler.linear(1.3),
+          ),
+          child: child!,
+        ),
+        home: CupertinoPageScaffold(
+          child: AgentHubPage(
+            pc: pc,
+            memory: AgentMemory(),
+            onDisconnect: () {},
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('正在回复…'), findsOneWidget);
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
+    expect(
+      find.ancestor(of: find.text('实时模型'), matching: find.byType(PerchPanel)),
+      findsOneWidget,
+    );
+    await t.tap(find.byIcon(CupertinoIcons.sidebar_left));
+    await t.pumpAndSettle();
+    expect(find.byType(CupertinoActivityIndicator), findsNothing);
+    await t.tap(find.text('测试项目').last);
+    await t.pumpAndSettle();
+    expect(find.text('讨论计划'), findsNothing);
+    expect(
+      t.widget<AnimatedRotation>(find.byType(AnimatedRotation)).duration,
+      Duration.zero,
+    );
+    await t.enterText(find.byType(CupertinoSearchTextField), '讨论');
+    await t.pumpAndSettle();
+    expect(find.text('讨论计划'), findsOneWidget);
+    await t.tap(find.text('讨论计划'));
+    await t.pumpAndSettle();
+    expect(find.byType(CupertinoSearchTextField), findsNothing);
+    expect(pc.calls.last.$2['id'], '讨论计划');
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('手机底栏进入 Agent，抽屉切换、草稿、问答、新建及用量', (t) async {
     await t.binding.setSurfaceSize(const Size(350, 740));
     addTearDown(() => t.binding.setSurfaceSize(null));

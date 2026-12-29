@@ -19,13 +19,27 @@ class _PC extends Desktop {
   }
 }
 
-Widget _app(_PC pc, {Brightness? brightness}) => CupertinoApp(
-  theme: CupertinoThemeData(
-    brightness: brightness,
-    primaryColor: PerchInk.accent,
-  ),
-  home: AgentUsagePage(pc: pc),
-);
+Widget _app(_PC pc, {Brightness? brightness, bool reduced = false}) =>
+    CupertinoApp(
+      theme: CupertinoThemeData(
+        brightness: brightness,
+        primaryColor: PerchInk.accent,
+      ),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+        child: child!,
+      ),
+      home: AgentUsagePage(pc: pc),
+    );
+
+double _progress(WidgetTester tester) => tester
+    .widget<FractionallySizedBox>(
+      find.descendant(
+        of: find.byType(PerchPanel),
+        matching: find.byType(FractionallySizedBox),
+      ),
+    )
+    .widthFactor!;
 
 RowData _row({
   String id = 'a',
@@ -52,6 +66,70 @@ RowData _row({
 };
 
 void main() {
+  testWidgets('用量刷新从上次进度平滑过渡，数字只显示新快照并轻弹', (tester) async {
+    final pc = _PC();
+    await tester.pumpWidget(_app(pc));
+    pc.responses.single.complete([_row(value: 20)]);
+    await tester.pumpAndSettle();
+    expect(_progress(tester), .2);
+    final baseline = tester.getTopLeft(find.text('已用 20%')).dy;
+
+    await tester.tap(find.text('刷新'));
+    await tester.pump();
+    pc.responses.last.complete([_row(value: 85)]);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('已用 20%'), findsNothing);
+    expect(tester.getTopLeft(find.text('已用 85%')).dy, greaterThan(baseline));
+    expect(_progress(tester), .2);
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(_progress(tester), inExclusiveRange(.2, .85));
+    await tester.pumpAndSettle();
+    expect(_progress(tester), .85);
+    expect(tester.getTopLeft(find.text('已用 85%')).dy, baseline);
+  });
+
+  testWidgets('减少动态效果时进度和数值即时更新，失效快照不残留旧用量', (tester) async {
+    final pc = _PC();
+    await tester.pumpWidget(_app(pc, reduced: true));
+    pc.responses.single.complete([_row(value: 90)]);
+    await tester.pumpAndSettle();
+    final baseline = tester.getTopLeft(find.text('已用 90%')).dy;
+    await tester.tap(find.text('刷新'));
+    await tester.pump();
+    pc.responses.last.complete([_row(value: 15)]);
+    await tester.pump();
+    await tester.pump();
+    expect(_progress(tester), .15);
+    expect(tester.getTopLeft(find.text('已用 15%')).dy, baseline);
+    await tester.tap(find.text('刷新'));
+    await tester.pump();
+    pc.responses.last.complete([_row(status: 'error', value: 15)]);
+    await tester.pumpAndSettle();
+    expect(find.text('已用 15%'), findsNothing);
+    expect(find.byType(PerchPanel), findsNothing);
+    expect(find.text('暂无已连接且可读取用量的智能体'), findsOneWidget);
+  });
+
+  testWidgets('旧桌面快照按连接筛选，保留零值和有数值的过期窗口', (tester) async {
+    final pc = _PC();
+    await tester.pumpWidget(_app(pc));
+    pc.responses.single.complete([
+      _row(id: 'empty', value: null),
+      _row(id: 'empty', status: 'auth_required', value: 35),
+      _row(id: 'missing', status: 'unavailable'),
+      _row(id: 'failed', status: 'error', value: 15),
+      _row(id: 'invalid', value: double.infinity),
+      _row(id: 'zero', value: 0),
+      _row(id: 'cached', status: 'stale', value: 24),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.byType(PerchPanel), findsNWidgets(2));
+    expect(find.text('测试连接 zero'), findsOneWidget);
+    expect(find.text('测试连接 cached'), findsOneWidget);
+    expect(find.text('已用 0%'), findsOneWidget);
+  });
+
   testWidgets('按连接和窗口展示额度、积分、余额及今日消费，时间使用本地时区', (tester) async {
     final pc = _PC();
     await tester.pumpWidget(_app(pc, brightness: Brightness.light));
@@ -145,7 +223,7 @@ void main() {
     expect(find.text('正在读取电脑端用量…'), findsOneWidget);
     pc.responses.single.complete([]);
     await tester.pumpAndSettle();
-    expect(find.text('电脑端暂无用量快照'), findsOneWidget);
+    expect(find.text('暂无已连接且可读取用量的智能体'), findsOneWidget);
     await tester.tap(find.text('刷新'));
     await tester.pump();
     expect(find.text('刷新'), findsNothing);

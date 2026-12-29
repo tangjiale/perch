@@ -6,6 +6,7 @@ import 'perch_ui.dart';
 import 'landscape.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'desktop.dart';
@@ -91,6 +92,7 @@ class _PerchState extends State<Perch> {
     theme: CupertinoThemeData(
       brightness: mode,
       primaryColor: PerchInk.accent,
+      textTheme: PerchType.theme,
       primaryContrastingColor: PerchInk.surface,
       barBackgroundColor: PerchInk.surface,
       scaffoldBackgroundColor: PerchInk.canvas,
@@ -162,7 +164,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   static const navigation = [0, 3, 4, agent, profile];
   final agentMemory = AgentMemory();
   int tab = 0;
-  String taskFilter = 'all';
+  String statusFilter = 'all';
 
   void selectPage(int page) {
     if (tab == page) return;
@@ -170,13 +172,20 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     setState(() {
       detailRequest++;
       tab = page;
-      syncNotice = query = notice = '';
-      taskFilter = 'all';
+      syncNotice = notice = '';
+      search.clear();
+      statusFilter = switch (page) {
+        2 => 'active',
+        3 => 'doing',
+        _ => 'all',
+      };
     });
     unawaited(poll(refresh: true));
   }
 
-  String query = '', notice = '';
+  final search = TextEditingController();
+  final listScroll = ScrollController(keepScrollOffset: false);
+  String notice = '';
   bool running = false, polling = false, expanded = false;
   bool reconnecting = false;
   int bindingEpoch = 0;
@@ -235,12 +244,13 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     rec = widget.recorder ?? Recorder();
     unawaited(updates.check(automatic: true));
     unawaited(init());
-    timer = Timer.periodic(const Duration(seconds: 1), (tick) {
-      if (tick.tick % 6 == 0) unawaited(poll());
+    timer = Timer.periodic(const Duration(milliseconds: 350), (tick) {
+      if (tick.tick % 18 == 0) unawaited(poll());
       if (!rec.active) return;
       final owner = pc.owner;
       if (owner != null && pc.connected) {
-        unawaited(sendAudio(owner));
+        if (rec.pending > 0) unawaited(sendAudio(owner));
+        if (!background) unawaited(rec.preview(owner, pc.post));
       } else if (wasOnline) {
         rec.live.interrupt();
       }
@@ -250,9 +260,25 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   bool wasOnline = false;
 
+  bool restoring = false, retryRestore = false;
+
   Future<void> init() async {
+    if (restoring) return;
+    restoring = true;
     try {
       await pc.init();
+      retryRestore = false;
+      if (mounted && notice == PairingIssue.localStorage.message) {
+        setState(() => notice = '');
+      }
+    } catch (_) {
+      retryRestore = true;
+      if (mounted) setState(() => notice = PairingIssue.localStorage.message);
+      return;
+    } finally {
+      restoring = false;
+    }
+    try {
       if (!mounted) return;
       rec.usePairing(pc.pairingId);
       await rec.init();
@@ -266,6 +292,8 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
+    search.dispose();
+    listScroll.dispose();
     updates.dispose();
     rec.dispose();
     super.dispose();
@@ -273,6 +301,11 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   Future<void> poll({bool refresh = false}) async {
     if (!mounted || running) return;
+    if (restoring) return;
+    if (retryRestore) {
+      if (!background) await init();
+      return;
+    }
     if (polling) {
       // 轮询中切页、保存或下拉刷新时，合并后补查最后选中的页面。
       refreshPending |= refresh;
@@ -404,40 +437,46 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   Future<void> deviceAction(String result) async {
     if (running) return;
     detailRequest++;
-    if (result == 'forget' || result == 'rescan') {
-      final rescan = result == 'rescan';
+    if (result == 'forget') {
       if (rec.active ||
           !await confirm(
             context,
-            rescan ? '解除旧绑定并重新扫码？' : '解除绑定？',
+            '解除绑定？',
             '仅清除手机上的电脑绑定，无需电脑在线。未上传的录音会保留，重新配对后需手动确认上传。',
           ) ||
           !mounted ||
           rec.active) {
         return;
       }
-      var cleared = false;
       await act(() async {
         bindingEpoch++;
         polling = refreshPending = reconnecting = false;
         rec.unbind();
         agentMemory.clear();
         data.clear();
-        syncNotice = uploadNotice = query = '';
+        syncNotice = uploadNotice = '';
+        search.clear();
+        statusFilter = 'all';
         try {
           await pc.forget();
           if (pc.retiredCredential) {
             notice = '旧凭据已停用，系统未能删除它。请确认原电脑已撤销授权。';
           }
-          cleared = true;
           tab = 0;
         } catch (_) {
           notice = '无法清除本机绑定，请解锁手机后重试。未上传的录音已保留。';
         }
       });
-      if (!mounted || !rescan || !cleared) return;
+      return;
     }
     if (result == 'scan' || result == 'rescan') {
+      if (retryRestore) await init();
+      if (!mounted ||
+          restoring ||
+          retryRestore ||
+          (rec.active && pc.owner != null)) {
+        return;
+      }
       final raw = await Navigator.push<String>(
         context,
         CupertinoPageRoute(builder: (_) => const Scan()),
@@ -446,12 +485,43 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         await act(() async {
           setState(() => notice = '正在连接电脑，请保持同一局域网或开启 Tailscale。');
           try {
+            bindingEpoch++;
+            polling = refreshPending = reconnecting = false;
+            final replace = pc.owner != null;
+            if (replace) {
+              if (await pc.refreshAddress(raw)) {
+                notice = '已重新连接原电脑';
+                syncNotice = '';
+                return;
+              }
+              if (!mounted ||
+                  rec.active ||
+                  !await confirm(
+                    context,
+                    '替换当前绑定？',
+                    '电脑身份已变更或原授权已失效。新配对成功后，未上传的录音需手动确认转交。',
+                  ) ||
+                  !mounted ||
+                  rec.active) {
+                notice = '';
+                return;
+              }
+            }
             await pc.pair(
               raw,
+              replace: replace,
               onRequestSent: () {
                 if (mounted) setState(() => notice = '已发出配对请求，请在电脑端确认。');
               },
             );
+            if (replace) {
+              agentMemory.clear();
+              data.clear();
+              search.clear();
+              statusFilter = 'all';
+              tab = 0;
+              uploadNotice = '';
+            }
             rec.usePairing(pc.pairingId);
             notice = syncNotice = '';
           } on PairingIssue catch (issue) {
@@ -665,17 +735,18 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     row: row,
     onTap: () => edit(k, row),
     converted: k == 4 && converted(row),
+    showStatus: tab != 2 || statusFilter == 'all',
   );
 
-  Widget group(List<Widget> rows) => PerchPanel(
+  Widget group(List<Widget> rows, {double inset = 50}) => PerchPanel(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (final (i, child) in rows.indexed) ...[
           if (i > 0)
             Container(
-              height: .6,
-              margin: const EdgeInsets.only(left: 62, right: 14),
+              height: 1 / MediaQuery.devicePixelRatioOf(context),
+              margin: EdgeInsets.only(left: inset, right: 14),
               color: PerchInk.rule.resolveFrom(context),
             ),
           child,
@@ -685,7 +756,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
   );
 
   Widget heading(String text, {int? count, Widget? action}) => Padding(
-    padding: const EdgeInsets.fromLTRB(2, 16, 0, 6),
+    padding: const EdgeInsets.fromLTRB(2, 12, 0, 4),
     child: ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 36),
       child: Row(
@@ -697,22 +768,15 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                   child: Text(
                     text,
                     style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
                       color: PerchInk.ink.resolveFrom(context),
                     ),
                   ),
                 ),
                 if (count != null) ...[
                   const SizedBox(width: 8),
-                  Text(
-                    '$count',
-                    style: TextStyle(
-                      color: PerchInk.muted.resolveFrom(context),
-                      fontSize: 17,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
+                  _CountBadge(count),
                 ],
               ],
             ),
@@ -736,7 +800,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             pc.owner == null
                 ? CupertinoIcons.qrcode_viewfinder
                 : CupertinoIcons.refresh,
-            PerchInk.blue,
+            PerchInk.accent,
           ),
           title: Text(
             pc.owner == null ? '扫码绑定电脑' : '重新连接',
@@ -756,7 +820,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             leadingSize: 32,
             leading: const ColorGlyph(
               CupertinoIcons.qrcode_viewfinder,
-              PerchInk.blue,
+              PerchInk.accent,
             ),
             title: const Text('重新扫码绑定'),
             trailing: const CupertinoListTileChevron(),
@@ -776,7 +840,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             ),
             onTap: running ? null : () => deviceAction('forget'),
           ),
-      ]),
+      ], inset: 62),
       heading('系统主题'),
       _Appearance(widget.mode, widget.change),
       heading('关于栖点'),
@@ -788,7 +852,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             leadingSize: 32,
             leading: const ColorGlyph(
               CupertinoIcons.arrow_down_circle_fill,
-              PerchInk.violet,
+              PerchInk.accent,
             ),
             title: Text(
               '版本与更新',
@@ -853,16 +917,17 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                     '${now.month}月${now.day}日  星期${"一二三四五六日"[now.weekday - 1]}',
                     style: TextStyle(
                       color: PerchInk.accent.resolveFrom(context),
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
               Text(
                 names[tab],
                 style: TextStyle(
-                  fontSize: 32,
-                  fontWeight: FontWeight.bold,
+                  fontSize: tab == 0 ? 29 : 26,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -.35,
                   color: PerchInk.ink.resolveFrom(context),
                   height: 1.2,
                 ),
@@ -870,7 +935,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             ],
           ),
         ),
-        if (tab != profile && !_showPairingGuide)
+        if (tab != profile && pc.owner != null)
           PressFeedback(
             child: CupertinoButton(
               onPressed: device,
@@ -890,20 +955,14 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      pc.owner == null
-                          ? CupertinoIcons.qrcode_viewfinder
-                          : CupertinoIcons.desktopcomputer,
+                      CupertinoIcons.desktopcomputer,
                       size: 15,
                       color: (pc.connected ? PerchInk.teal : PerchInk.accent)
                           .resolveFrom(context),
                     ),
                     const SizedBox(width: 5),
                     Text(
-                      pc.connected
-                          ? '已连接'
-                          : pc.owner == null
-                          ? '扫码'
-                          : '离线',
+                      pc.connected ? '已连接' : '离线',
                       style: TextStyle(
                         color: (pc.connected ? PerchInk.teal : PerchInk.accent)
                             .resolveFrom(context),
@@ -927,9 +986,9 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
               onPressed: () => edit(tab),
               child: Icon(
                 CupertinoIcons.add_circled_solid,
-                size: 32,
+                size: 28,
                 semanticLabel: '新建${labels[tab]}',
-                color: PerchInk.module(tab),
+                color: PerchInk.accent.resolveFrom(context),
               ),
             ),
           ),
@@ -1083,33 +1142,68 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     ];
   }
 
-  Widget taskTabs() => Padding(
-    padding: const EdgeInsets.only(top: 14),
-    child: CupertinoSlidingSegmentedControl<String>(
-      groupValue: taskFilter,
-      backgroundColor: PerchInk.rule.resolveFrom(context),
-      thumbColor: PerchInk.surface.resolveFrom(context),
-      padding: const EdgeInsets.all(3),
-      children: {
-        for (final k in ['all', 'todo', 'doing', 'suspended', 'done'])
-          k: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              status[k] ?? '全部',
-              style: TextStyle(
-                fontSize: 14,
-                color: (k == taskFilter ? PerchInk.blue : PerchInk.muted)
-                    .resolveFrom(context),
-                fontWeight: k == taskFilter ? FontWeight.w600 : FontWeight.w400,
-              ),
-            ),
+  Widget statusTabs() {
+    final solid = PerchInk.solid(context);
+    // 仅在吸顶栏范围做一次模糊，长列表各行保持不透明。
+    return ClipRect(
+      child: BackdropFilter(
+        enabled: !solid,
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+        child: Container(
+          color: PerchInk.canvas
+              .resolveFrom(context)
+              .withValues(alpha: solid ? 1 : .86),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+          child: CupertinoSlidingSegmentedControl<String>(
+            groupValue: statusFilter,
+            backgroundColor: PerchInk.rule.resolveFrom(context),
+            thumbColor: PerchInk.surface.resolveFrom(context),
+            padding: const EdgeInsets.all(3),
+            children: {
+              for (final k
+                  in tab == 2
+                      ? const ['all', 'active', 'resolved', 'closed']
+                      : const ['all', 'todo', 'doing', 'suspended', 'done'])
+                k: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    status[k] ?? '全部',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color:
+                          (k == statusFilter ? PerchInk.accent : PerchInk.muted)
+                              .resolveFrom(context),
+                      fontWeight: k == statusFilter
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                    ),
+                  ),
+                ),
+            },
+            onValueChanged: (k) {
+              if (k == null || k == statusFilter) return;
+              setState(() => statusFilter = k);
+              // 标签吸顶时切换筛选，从新结果的第一条开始看。
+              if (listScroll.hasClients && listScroll.offset > 0) {
+                if (MediaQuery.disableAnimationsOf(context) ||
+                    listScroll.offset > 240) {
+                  listScroll.jumpTo(0);
+                } else {
+                  unawaited(
+                    listScroll.animateTo(
+                      0,
+                      duration: PerchMotion.duration(context),
+                      curve: PerchMotion.settle,
+                    ),
+                  );
+                }
+              }
+            },
           ),
-      },
-      onValueChanged: (k) {
-        if (k != null) setState(() => taskFilter = k);
-      },
-    ),
-  );
+        ),
+      ),
+    );
+  }
 
   List<Widget> _messages() => [
     if (tab == 0 && !rec.active)
@@ -1165,21 +1259,25 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       ),
   ];
   List<RowData> _filtered() {
-    final search = query.trim().toLowerCase();
-    return (data[tab] ?? <RowData>[])
-        .where(
-          (row) =>
-              (tab != 3 ||
-                  taskFilter == 'all' ||
-                  row['status'] == taskFilter) &&
-              (search.isEmpty ||
-                  ['title', 'notes', 'steps', 'description', 'summary'].any(
-                    (key) => (row[key] ?? '').toString().toLowerCase().contains(
-                      search,
-                    ),
-                  )),
-        )
-        .toList();
+    final keyword = search.text.trim().toLowerCase();
+    const fields = ['title', 'notes', 'steps', 'description', 'summary'];
+    return (data[tab] ?? <RowData>[]).where((row) {
+      if (statusFilter != 'all' && row['status'] != statusFilter) return false;
+      if (keyword.isEmpty) return true;
+      if (tab == 2 && _bugContext(row).toLowerCase().contains(keyword)) {
+        return true;
+      }
+      return fields.any(
+        (key) => (row[key] ?? '').toString().toLowerCase().contains(keyword),
+      );
+    }).toList();
+  }
+
+  String get emptyLabel {
+    if (search.text.trim().isNotEmpty) return '没有匹配的记录';
+    if (statusFilter == 'all') return '暂无记录';
+    if (tab == 2) return '暂无${status[statusFilter]}的 BUG';
+    return '没有匹配的记录';
   }
 
   Widget _message(String message) => Padding(
@@ -1205,6 +1303,49 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     ),
   );
 
+  // 整组同步淡入，滚动时新构建的列表行无需逐条动画。
+  Widget _results(List<RowData> rows, double gutter, double bottom) =>
+      TweenAnimationBuilder<double>(
+        key: ValueKey(statusFilter),
+        duration: PerchMotion.duration(context, 180),
+        curve: PerchMotion.settle,
+        tween: Tween(
+          begin: MediaQuery.disableAnimationsOf(context) ? 1 : .65,
+          end: 1,
+        ),
+        builder: (_, opacity, child) =>
+            SliverOpacity(opacity: opacity, sliver: child),
+        child: SliverPadding(
+          padding: EdgeInsets.fromLTRB(gutter, 0, gutter, bottom),
+          sliver: SliverList.builder(
+            itemCount: rows.length,
+            itemBuilder: (_, i) {
+              const r = Radius.circular(PerchPanel.radius);
+              return DecoratedBox(
+                decoration: BoxDecoration(
+                  color: PerchInk.surface.resolveFrom(context),
+                  borderRadius: BorderRadius.vertical(
+                    top: i == 0 ? r : Radius.zero,
+                    bottom: i == rows.length - 1 ? r : Radius.zero,
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    if (i > 0)
+                      Container(
+                        height: 1 / MediaQuery.devicePixelRatioOf(context),
+                        margin: const EdgeInsets.only(left: 50, right: 14),
+                        color: PerchInk.rule.resolveFrom(context),
+                      ),
+                    tile(tab, rows[i]),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      );
+
   Widget _page(BuildContext context) {
     if (tab == agent && pc.connected) {
       return Column(
@@ -1229,7 +1370,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     final showBar = tab <= 1 || rec.active;
     final listPage = pc.connected && tab > 0 && tab < profile;
     final rows = listPage ? _filtered() : <RowData>[];
-    final bottom = showBar ? 106.0 : 28.0;
+    final bottom = showBar ? (rec.active ? 106.0 : 92.0) : 28.0;
     const gutter = 18.0;
     return Stack(
       children: [
@@ -1237,6 +1378,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
           child: Reveal(
             key: ValueKey(tab),
             child: CustomScrollView(
+              controller: listScroll,
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               slivers: [
                 CupertinoSliverRefreshControl(
@@ -1256,96 +1398,72 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                       if (tab == 0)
                         Padding(
                           padding: const EdgeInsets.only(top: 12),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _Shortcut(1, () => selectPage(1)),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: _Shortcut(2, () => selectPage(2)),
-                              ),
-                            ],
-                          ),
+                          child: _Shortcuts(selectPage),
                         ),
                       if (tab == profile)
                         profileView()
                       else if (!pc.connected)
                         _offline()
                       else if (tab == 0)
-                        ..._home()
-                      else ...[
-                        if (tab == 3) taskTabs(),
-                        Padding(
-                          padding: const EdgeInsets.only(top: 14, bottom: 16),
-                          child: CupertinoSearchTextField(
-                            placeholder: '搜索${labels[tab]}',
-                            backgroundColor: PerchInk.surface.resolveFrom(
-                              context,
-                            ),
-                            borderRadius: BorderRadius.circular(13),
-                            padding: const EdgeInsets.symmetric(
-                              vertical: 11,
-                              horizontal: 6,
-                            ),
-                            prefixInsets: const EdgeInsets.only(left: 12),
-                            onChanged: (v) => setState(() => query = v),
-                          ),
-                        ),
-                        if (rows.isEmpty)
-                          _Empty(
-                            _moduleIcons[tab],
-                            query.isNotEmpty || taskFilter != 'all'
-                                ? '没有匹配的记录'
-                                : '暂无记录',
-                            tone: PerchInk.module(tab),
-                          ),
-                      ],
+                        ..._home(),
                     ],
                   ),
                 ),
-                if (listPage)
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(gutter, 0, gutter, bottom),
-                    sliver: SliverList.builder(
-                      itemCount: rows.length,
-                      itemBuilder: (_, i) {
-                        const r = Radius.circular(18);
-                        return DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: PerchInk.surface.resolveFrom(context),
-                            borderRadius: BorderRadius.vertical(
-                              top: i == 0 ? r : Radius.zero,
-                              bottom: i == rows.length - 1 ? r : Radius.zero,
-                            ),
-                          ),
-                          child: Column(
-                            children: [
-                              if (i > 0)
-                                Container(
-                                  height: .6,
-                                  margin: const EdgeInsets.only(
-                                    left: 62,
-                                    right: 14,
-                                  ),
-                                  color: PerchInk.rule.resolveFrom(context),
-                                ),
-                              tile(tab, rows[i]),
-                            ],
-                          ),
-                        );
-                      },
+                if (listPage) ...[
+                  if (tab == 2 || tab == 3)
+                    PinnedHeaderSliver(child: statusTabs()),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        gutter,
+                        tab == 2 || tab == 3 ? 2 : 12,
+                        gutter,
+                        14,
+                      ),
+                      child: CupertinoSearchTextField(
+                        controller: search,
+                        placeholder: '搜索${labels[tab]}',
+                        style: TextStyle(
+                          color: PerchInk.ink.resolveFrom(context),
+                          fontSize: 16,
+                        ),
+                        placeholderStyle: TextStyle(
+                          color: PerchInk.muted.resolveFrom(context),
+                          fontSize: 15,
+                        ),
+                        backgroundColor: PerchInk.surface.resolveFrom(context),
+                        borderRadius: BorderRadius.circular(13),
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 11,
+                          horizontal: 6,
+                        ),
+                        prefixInsets: const EdgeInsets.only(left: 12),
+                        onChanged: (_) => setState(() {}),
+                      ),
                     ),
                   ),
+                  if (rows.isEmpty)
+                    SliverToBoxAdapter(
+                      child: Reveal(
+                        key: ValueKey(statusFilter),
+                        child: _Empty(
+                          _moduleIcons[tab],
+                          emptyLabel,
+                          tone: PerchInk.module(tab),
+                        ),
+                      ),
+                    ),
+                  _results(rows, gutter, bottom),
+                ],
               ],
             ),
           ),
         ),
         if (showBar)
           Positioned(
-            left: 16,
+            left: rec.active ? 16 : null,
             right: 16,
-            bottom: 12,
+            bottom: rec.active ? 12 : 16,
             child: Reveal(child: _recordBar()),
           ),
       ],
@@ -1388,44 +1506,13 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
               ),
             ),
           ),
-          CupertinoTabBar(
+          _Navigation(
             height: 57,
             currentIndex: navigation.contains(tab)
                 ? navigation.indexOf(tab)
                 : 0,
-            backgroundColor: PerchInk.surface,
-            activeColor: PerchInk.accent,
-            inactiveColor: PerchInk.muted,
-            border: const Border(
-              top: BorderSide(color: PerchInk.rule, width: .6),
-            ),
+            pages: navigation,
             onTap: (index) => selectPage(navigation[index]),
-            items: [
-              for (final k in navigation)
-                BottomNavigationBarItem(
-                  icon: Icon(switch (k) {
-                    0 => CupertinoIcons.house,
-                    3 => CupertinoIcons.checkmark_square,
-                    4 => CupertinoIcons.lightbulb,
-                    agent => CupertinoIcons.bubble_left_bubble_right,
-                    _ => CupertinoIcons.person,
-                  }, size: 24),
-                  activeIcon: TweenAnimationBuilder<double>(
-                    tween: Tween(
-                      begin: MediaQuery.disableAnimationsOf(context)
-                          ? 1.0
-                          : .78,
-                      end: 1,
-                    ),
-                    duration: PerchMotion.duration(context),
-                    curve: PerchMotion.spring,
-                    builder: (_, scale, child) =>
-                        Transform.scale(scale: scale, child: child),
-                    child: Icon(_moduleIcons[k], size: 25),
-                  ),
-                  label: labels[k],
-                ),
-            ],
           ),
         ],
       ),
@@ -1443,7 +1530,14 @@ class _ScanState extends State<Scan> {
   bool done = false;
   @override
   Widget build(BuildContext context) => CupertinoPageScaffold(
-    navigationBar: const CupertinoNavigationBar(middle: Text('扫描电脑二维码')),
+    navigationBar: CupertinoNavigationBar(
+      leading: CupertinoButton(
+        padding: EdgeInsets.zero,
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      middle: const Text('扫描电脑二维码'),
+    ),
     child: SafeArea(
       child: Stack(
         fit: StackFit.expand,

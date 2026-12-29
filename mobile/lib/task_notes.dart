@@ -217,6 +217,8 @@ enum BodyKind {
 
 bool containsRichText(String value) => _markup.hasMatch(value);
 
+typedef _PreviewImage = ({Future<Uint8List> bytes, String? alt});
+
 class RichBodyField extends StatefulWidget {
   const RichBodyField({
     super.key,
@@ -331,7 +333,7 @@ class _RichBodyFieldState extends State<RichBodyField> {
     return _decode(result['dataUrl']);
   }
 
-  Widget _image(dom.Element node) {
+  Widget _image(dom.Element node, List<_PreviewImage> gallery) {
     final src = node.attributes['src'];
     if (src == null ||
         (!_data.hasMatch(src) &&
@@ -343,6 +345,15 @@ class _RichBodyFieldState extends State<RichBodyField> {
       );
     }
     if (_owner != widget.pc.owner) return const Text('电脑已切换，请重新打开详情');
+    // 按正文顺序保留每次引用。轮播只复用已校验的加载流程，不再解析或请求地址。
+    final index = gallery.length;
+    final image = (
+      bytes: _images.putIfAbsent(src, () => _load(src)),
+      alt: node.attributes['alt'],
+    );
+    gallery.add(image);
+    final doc = _doc;
+    bool current() => mounted && doc == _doc && _owner == widget.pc.owner;
     Widget retry() => CupertinoButton(
       padding: EdgeInsets.zero,
       onPressed: () => setState(() {
@@ -351,8 +362,9 @@ class _RichBodyFieldState extends State<RichBodyField> {
       child: const Text('图片加载失败，重试'),
     );
     return FutureBuilder<Uint8List>(
-      future: _images.putIfAbsent(src, () => _load(src)),
+      future: image.bytes,
       builder: (context, snapshot) {
+        if (!current()) return const Text('电脑已切换，请重新打开详情');
         if (snapshot.connectionState != ConnectionState.done) {
           return const CupertinoActivityIndicator();
         }
@@ -360,7 +372,16 @@ class _RichBodyFieldState extends State<RichBodyField> {
         if (bytes == null) return retry();
         return _Picture(
           bytes: bytes,
-          alt: node.attributes['alt'],
+          alt: image.alt,
+          onTap: () {
+            if (!current()) return;
+            Navigator.of(context).push(
+              CupertinoPageRoute<void>(
+                fullscreenDialog: true,
+                builder: (_) => _PicturePreview(gallery, index, current),
+              ),
+            );
+          },
           onError: retry,
         );
       },
@@ -390,6 +411,7 @@ class _RichBodyFieldState extends State<RichBodyField> {
 
   List<Widget> _content(_Document doc, bool edit) {
     var rows = <Widget>[];
+    final gallery = <_PreviewImage>[];
     final line = <Widget>[];
     void flush() {
       if (line.isEmpty) return;
@@ -463,7 +485,7 @@ class _RichBodyFieldState extends State<RichBodyField> {
         }
         if (_blocks.contains(tag) || tag == 'img') flush();
         if (tag == 'img') {
-          rows.add(_image(node));
+          rows.add(_image(node, gallery));
           continue;
         }
         // 单元格复用正文渲染，保留链接、图片和编辑节点。宽表仅在表格内部滚动。
@@ -596,10 +618,10 @@ class _RichBodyFieldState extends State<RichBodyField> {
   Widget build(BuildContext context) {
     final doc = _doc;
     final edit = _editing && !widget.readOnly;
-    final (icon, tone) = switch (widget.kind) {
-      BodyKind.task => (CupertinoIcons.doc_text_fill, PerchInk.blue),
-      BodyKind.bug => (CupertinoIcons.list_number, PerchInk.coral),
-      BodyKind.requirement => (CupertinoIcons.doc_plaintext, PerchInk.violet),
+    final icon = switch (widget.kind) {
+      BodyKind.task => CupertinoIcons.doc_text,
+      BodyKind.bug => CupertinoIcons.list_number,
+      BodyKind.requirement => CupertinoIcons.doc_plaintext,
     };
     return PerchPanel(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
@@ -608,7 +630,7 @@ class _RichBodyFieldState extends State<RichBodyField> {
         children: [
           Row(
             children: [
-              ColorGlyph(icon, tone, size: 28),
+              ColorGlyph(icon, PerchInk.accent, size: 28),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -624,32 +646,34 @@ class _RichBodyFieldState extends State<RichBodyField> {
                 Flexible(
                   child: Align(
                     alignment: Alignment.centerRight,
-                    child: CupertinoButton(
-                      minimumSize: const Size(44, 38),
-                      padding: EdgeInsets.zero,
-                      onPressed: () => setState(() => _editing = !_editing),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            edit
-                                ? CupertinoIcons.eye_fill
-                                : CupertinoIcons.pencil,
-                            color: PerchInk.accent.resolveFrom(context),
-                            size: 16,
-                          ),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              edit ? '预览' : '编辑正文',
-                              style: TextStyle(
-                                fontSize: 14,
-                                color: PerchInk.accent.resolveFrom(context),
-                                fontWeight: FontWeight.w500,
+                    child: PressFeedback(
+                      child: CupertinoButton(
+                        minimumSize: const Size(44, 38),
+                        padding: EdgeInsets.zero,
+                        onPressed: () => setState(() => _editing = !_editing),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              edit
+                                  ? CupertinoIcons.eye_fill
+                                  : CupertinoIcons.pencil,
+                              color: PerchInk.accent.resolveFrom(context),
+                              size: 16,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                edit ? '预览' : '编辑正文',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  color: PerchInk.accent.resolveFrom(context),
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -730,48 +754,33 @@ class _EditableNodeState extends State<_EditableNode> {
   );
 }
 
+ImageProvider _pictureProvider(Uint8List bytes) => ResizeImage(
+  MemoryImage(bytes),
+  width: 1600,
+  height: 1600,
+  policy: ResizeImagePolicy.fit,
+);
+
 class _Picture extends StatelessWidget {
   const _Picture({
     required this.bytes,
     required this.alt,
+    required this.onTap,
     required this.onError,
   });
   final Uint8List bytes;
   final String? alt;
+  final VoidCallback onTap;
   final Widget Function() onError;
+
   @override
-  Widget build(BuildContext context) {
-    final provider = ResizeImage(
-      MemoryImage(bytes),
-      width: 1600,
-      height: 1600,
-      policy: ResizeImagePolicy.fit,
-    );
-    return Semantics(
-      button: true,
-      label: '放大查看图片',
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: '放大查看图片',
+    child: PressFeedback(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => Navigator.of(context).push(
-          CupertinoPageRoute<void>(
-            fullscreenDialog: true,
-            builder: (c) => CupertinoPageScaffold(
-              backgroundColor: PerchInk.canvas,
-              navigationBar: const CupertinoNavigationBar(middle: Text('图片预览')),
-              child: SafeArea(
-                child: InteractiveViewer(
-                  maxScale: 6,
-                  child: Center(
-                    child: Image(
-                      image: provider,
-                      errorBuilder: (_, _, _) => const Text('图片无法显示'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        onTap: onTap,
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 6),
           decoration: BoxDecoration(
@@ -785,11 +794,180 @@ class _Picture extends StatelessWidget {
             maxHeight: 220,
           ),
           child: Image(
-            image: provider,
+            image: _pictureProvider(bytes),
             fit: BoxFit.contain,
             semanticLabel: alt,
             errorBuilder: (_, _, _) => onError(),
           ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _PicturePreview extends StatefulWidget {
+  const _PicturePreview(this.images, this.initialIndex, this.current);
+  final List<_PreviewImage> images;
+  final int initialIndex;
+  final bool Function() current;
+
+  @override
+  State<_PicturePreview> createState() => _PicturePreviewState();
+}
+
+class _PicturePreviewState extends State<_PicturePreview> {
+  late int index = widget.initialIndex;
+  late final pages = PageController(initialPage: index);
+  final transform = TransformationController();
+  bool zoomed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    transform.addListener(() {
+      final enlarged = transform.value.getMaxScaleOnAxis() > 1.001;
+      if (enlarged != zoomed) setState(() => zoomed = enlarged);
+    });
+  }
+
+  @override
+  void dispose() {
+    pages.dispose();
+    transform.dispose();
+    super.dispose();
+  }
+
+  void resetZoom() => transform.value = Matrix4.identity();
+
+  void goTo(int page) {
+    resetZoom();
+    final duration = PerchMotion.duration(context);
+    if (duration == Duration.zero) {
+      pages.jumpToPage(page);
+    } else {
+      pages.animateToPage(page, duration: duration, curve: PerchMotion.settle);
+    }
+  }
+
+  Widget arrow(int offset) {
+    final page = index + offset;
+    final enabled = page >= 0 && page < widget.images.length;
+    return PressFeedback(
+      child: CupertinoButton(
+        padding: EdgeInsets.zero,
+        onPressed: enabled ? () => goTo(page) : null,
+        child: Icon(
+          offset < 0
+              ? CupertinoIcons.chevron_left
+              : CupertinoIcons.chevron_right,
+          semanticLabel: offset < 0 ? '上一张' : '下一张',
+          size: 20,
+          color: (enabled ? PerchInk.accent : PerchInk.rule).resolveFrom(
+            context,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget picture(BuildContext context, int i) {
+    final image = widget.images[i];
+    return FutureBuilder<Uint8List>(
+      future: image.bytes,
+      builder: (context, snapshot) {
+        if (!widget.current()) return const Center(child: Text('请重新打开详情'));
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CupertinoActivityIndicator());
+        }
+        final bytes = snapshot.data;
+        if (bytes == null) return const Center(child: Text('加载失败，请返回正文重试'));
+        return Image(
+          image: _pictureProvider(bytes),
+          fit: BoxFit.contain,
+          semanticLabel: image.alt,
+          errorBuilder: (_, _, _) => const Center(child: Text('图片无法显示')),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.images.length;
+    return CupertinoPageScaffold(
+      backgroundColor: PerchInk.canvas,
+      navigationBar: CupertinoNavigationBar(
+        backgroundColor: PerchInk.solid(context) ? PerchInk.surface : null,
+        leading: CupertinoButton(
+          padding: EdgeInsets.zero,
+          onPressed: () => Navigator.pop(context),
+          child: const Icon(
+            CupertinoIcons.xmark,
+            semanticLabel: '关闭预览',
+            size: 20,
+          ),
+        ),
+        middle: const Text('图片预览'),
+        trailing: zoomed
+            ? CupertinoButton(
+                padding: EdgeInsets.zero,
+                onPressed: resetZoom,
+                child: const Text('还原'),
+              )
+            : null,
+      ),
+      child: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              // 原尺寸优先让内层分页响应横滑，放大后由外层接管平移。
+              child: InteractiveViewer(
+                transformationController: transform,
+                maxScale: 6,
+                panEnabled: zoomed,
+                child: PageView.builder(
+                  controller: pages,
+                  physics: zoomed || count == 1
+                      ? const NeverScrollableScrollPhysics()
+                      : const ClampingScrollPhysics(),
+                  itemCount: count,
+                  onPageChanged: (i) => setState(() => index = i),
+                  itemBuilder: picture,
+                ),
+              ),
+            ),
+            if (count > 1)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: PerchPanel(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      arrow(-1),
+                      Flexible(
+                        child: Semantics(
+                          liveRegion: true,
+                          label: '第 ${index + 1} 张，共 $count 张',
+                          excludeSemantics: true,
+                          child: Text(
+                            '${index + 1} / $count',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: PerchInk.ink.resolveFrom(context),
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      arrow(1),
+                    ],
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );

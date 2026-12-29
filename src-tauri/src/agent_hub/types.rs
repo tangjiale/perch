@@ -206,12 +206,50 @@ pub struct AgentHubUsageSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentHubGitFileChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// modified | added | deleted | renamed | copied | untracked | unmerged
+    pub status: String,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub unstaged: bool,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default)]
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHubGitFileDiff {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub binary: bool,
+    pub truncated: bool,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentHubGitSnapshot {
     pub is_git: bool,
     pub branch: Option<String>,
     pub head: Option<String>,
     pub status_short: String,
     pub diff_stat: String,
+    #[serde(default)]
+    pub files: Vec<AgentHubGitFileChange>,
+    #[serde(default)]
+    pub total_additions: usize,
+    #[serde(default)]
+    pub total_deletions: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +265,60 @@ pub struct AgentHubConversationDetail {
     pub active_run_id: Option<String>,
     pub live_text: String,
     pub live_seq: i64,
+    #[serde(default)]
+    pub live_thinking: String,
+    #[serde(default)]
+    pub live_thinking_seq: i64,
+    #[serde(default)]
+    pub live_activity: Option<String>,
+    #[serde(default)]
+    pub live_compacting: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHubCompactInput {
+    pub conversation_id: String,
+    pub connection_id: String,
+    pub model_id: Option<String>,
+    pub focus: Option<String>,
+    pub trigger: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHubAgentTokenBreakdown {
+    pub connection_id: String,
+    pub agent_type: String,
+    pub display_name: String,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: u64,
+    pub thought_tokens: u64,
+    pub latest_context_tokens: u64,
+    pub handoff_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub session_count: usize,
+    pub run_count: usize,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHubConversationTokenStats {
+    pub conversation_id: String,
+    pub total_tokens: u64,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: Option<u64>,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: Option<f64>,
+    pub handoff_overhead_tokens: u64,
+    pub active_context_tokens: u64,
+    pub agent_count: usize,
+    pub by_agent: Vec<AgentHubAgentTokenBreakdown>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +387,10 @@ fn default_auto_refresh_minutes() -> u32 {
     15
 }
 
+fn default_permission_mode() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHubUsagePreferences {
@@ -320,6 +416,8 @@ pub struct AgentHubUsagePreferences {
     pub default_exec_fast_mode: bool,
     #[serde(default)]
     pub default_auto_handoff: bool,
+    #[serde(default = "default_permission_mode")]
+    pub default_permission_mode: String,
 }
 
 impl Default for AgentHubUsagePreferences {
@@ -336,6 +434,7 @@ impl Default for AgentHubUsagePreferences {
             default_exec_effort: None,
             default_exec_fast_mode: false,
             default_auto_handoff: false,
+            default_permission_mode: default_permission_mode(),
         }
     }
 }

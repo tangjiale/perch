@@ -30,7 +30,7 @@ pub fn default_capabilities(agent_type: &str) -> AgentHubCapabilities {
                 "xhigh".into(),
             ],
             fast_mode: false,
-            permission_callback: false,
+            permission_callback: true,
             readonly: true,
             cancel_and_drain: true,
             account: true,
@@ -52,7 +52,7 @@ pub fn default_capabilities(agent_type: &str) -> AgentHubCapabilities {
                 "max".into(),
             ],
             fast_mode: false,
-            permission_callback: false,
+            permission_callback: true,
             readonly: true,
             cancel_and_drain: true,
             account: false,
@@ -135,6 +135,49 @@ pub fn default_capabilities(agent_type: &str) -> AgentHubCapabilities {
             quota: true,
             ..Default::default()
         },
+        "kimi" => AgentHubCapabilities {
+            structured_events: true,
+            session_resume: true,
+            model_list: true,
+            model_switch: true,
+            effort: true,
+            effort_levels: vec!["low".into(), "medium".into(), "high".into()],
+            fast_mode: false,
+            permission_callback: true,
+            readonly: true,
+            cancel_and_drain: true,
+            account: true,
+            quota: true,
+            token_usage: true,
+            tool_events: true,
+        },
+        "pi" => AgentHubCapabilities {
+            structured_events: true,
+            session_resume: true,
+            model_list: true,
+            model_switch: true,
+            effort: true,
+            effort_levels: vec![
+                "none".into(),
+                "minimal".into(),
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ],
+            fast_mode: false,
+            permission_callback: true,
+            readonly: true,
+            cancel_and_drain: true,
+            account: false,
+            quota: false,
+            token_usage: true,
+            tool_events: true,
+        },
+        "minimax" => AgentHubCapabilities {
+            quota: true,
+            ..Default::default()
+        },
         "deepseek_api" => AgentHubCapabilities {
             account: true,
             quota: true,
@@ -170,8 +213,11 @@ pub fn ensure_default_connections(store: &Store) -> Result<(), String> {
         DefaultConn { id: "grok", kind: "executor", agent_type: "grok", name: "Grok", host_id: None, order: 40 },
         DefaultConn { id: "opencode", kind: "executor", agent_type: "opencode", name: "OpenCode", host_id: None, order: 50 },
         DefaultConn { id: "dsh", kind: "executor", agent_type: "dsh", name: "DSH Harness", host_id: None, order: 60 },
+        DefaultConn { id: "kimi", kind: "executor", agent_type: "kimi", name: "Kimi Code", host_id: None, order: 62 },
+        DefaultConn { id: "pi", kind: "executor", agent_type: "pi", name: "Pi", host_id: None, order: 64 },
         DefaultConn { id: "opencode_go", kind: "usage_only", agent_type: "opencode_go", name: "OpenCode Go", host_id: None, order: 70 },
         DefaultConn { id: "glm_coding_plan", kind: "usage_only", agent_type: "glm_coding_plan", name: "GLM Coding Plan", host_id: Some("claude"), order: 80 },
+        DefaultConn { id: "minimax", kind: "usage_only", agent_type: "minimax", name: "MiniMax", host_id: Some("claude"), order: 85 },
         DefaultConn { id: "deepseek_api", kind: "usage_only", agent_type: "deepseek_api", name: "DeepSeek API", host_id: Some("dsh"), order: 90 },
     ];
     for item in defaults {
@@ -762,18 +808,20 @@ pub fn create_conversation(
     };
     let mode = mode.unwrap_or("direct");
     let objective = objective.unwrap_or("").trim();
+    let default_perm_mode = read_usage_preferences(store).default_permission_mode;
     let fast_flag = i64::from(fast_mode.unwrap_or(false));
     let exec_fast_flag = i64::from(exec_fast_mode.unwrap_or(false));
     let auto_handoff_flag = i64::from(auto_handoff.unwrap_or(false));
     let conn = store.conn.lock().map_err(|e| e.to_string())?;
     conn.execute(
-        "INSERT INTO agent_hub_conversations (id, project_id, workspace_path, title, status, mode, permission_mode, objective, pinned_constraints_json, accepted_plan_version, active_connection_id, active_model_id, active_effort, active_fast_mode, exec_connection_id, exec_model_id, exec_effort, exec_fast_mode, auto_handoff, next_seq, revision, archived, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'ready', ?5, 'default', ?6, '[]', 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, 1, 0, ?16, ?16)",
+        "INSERT INTO agent_hub_conversations (id, project_id, workspace_path, title, status, mode, permission_mode, objective, pinned_constraints_json, accepted_plan_version, active_connection_id, active_model_id, active_effort, active_fast_mode, exec_connection_id, exec_model_id, exec_effort, exec_fast_mode, auto_handoff, next_seq, revision, archived, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'ready', ?5, ?6, ?7, '[]', 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, 1, 0, ?17, ?17)",
         params![
             id,
             project.id,
             project.canonical_root,
             title,
             mode,
+            default_perm_mode,
             objective,
             connection_id,
             model_id,
@@ -1291,6 +1339,16 @@ pub fn upsert_native_binding(
         .ok_or_else(|| "保存原生绑定失败".into())
 }
 
+pub fn supersede_active_bindings(store: &Store, conversation_id: &str) -> Result<usize, String> {
+    let now = now_ms();
+    let conn = store.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE agent_hub_native_bindings SET status='superseded', last_seen_at=?1 WHERE conversation_id=?2 AND status='active'",
+        params![now, conversation_id],
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn list_bindings(
     store: &Store,
     conversation_id: &str,
@@ -1569,8 +1627,18 @@ fn normalize_opt_string(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+fn normalize_permission_mode(raw: &str) -> String {
+    match raw.trim() {
+        "acceptEdits" => "acceptEdits".to_string(),
+        "bypassPermissions" => "bypassPermissions".to_string(),
+        "plan" => "plan".to_string(),
+        _ => "default".to_string(),
+    }
+}
+
 fn normalize_usage_preferences(mut prefs: AgentHubUsagePreferences) -> AgentHubUsagePreferences {
     prefs.auto_refresh_minutes = normalize_auto_refresh_minutes(prefs.auto_refresh_minutes);
+    prefs.default_permission_mode = normalize_permission_mode(&prefs.default_permission_mode);
     prefs.default_connection_id = normalize_opt_string(prefs.default_connection_id);
     prefs.default_model_id = normalize_opt_string(prefs.default_model_id);
     prefs.default_effort = normalize_opt_string(prefs.default_effort);

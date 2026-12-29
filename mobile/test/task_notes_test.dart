@@ -189,13 +189,93 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('图片预览'), findsOneWidget);
     expect(find.byType(InteractiveViewer), findsOneWidget);
-    Navigator.of(t.element(find.byType(InteractiveViewer))).pop();
+    await t.tap(find.byIcon(CupertinoIcons.xmark));
     await t.pumpAndSettle();
     await t.tap(find.text('编辑正文'));
     await t.pump();
     await t.enterText(find.byType(CupertinoTextField), '新增说明');
     expect(controller.text, contains(png));
     expect(controller.text, contains('新增说明'));
+  });
+
+  testWidgets('轮播从点击处打开，跨表格横滑和按钮翻页不重复请求、不改写正文', (t) async {
+    const raw =
+        '<img src="{7.png}" alt="首图">'
+        '<img src="https://evil.invalid/x.png">'
+        '<table><tr><td><img src="$png" alt="表内"></td></tr></table>'
+        '<img src="{7.png}" alt="尾图">';
+    controller.text = raw;
+    await show(t, readOnly: true);
+    await t.tap(find.byType(Image).at(1));
+    await t.pumpAndSettle();
+    expect(find.text('2 / 3'), findsOneWidget);
+    final pages = find.byType(PageView);
+    await t.drag(pages, Offset(-t.getSize(pages).width * .8, 0));
+    await t.pumpAndSettle();
+    expect(find.text('3 / 3'), findsOneWidget);
+    expect(
+      t.widget<Image>(find.byType(Image).hitTestable()).semanticLabel,
+      '尾图',
+    );
+    await t.tap(find.byIcon(CupertinoIcons.chevron_left));
+    await t.pumpAndSettle();
+    expect(find.text('2 / 3'), findsOneWidget);
+    expect(pc.calls, [
+      {'id': 'task', 'source': '{7.png}'},
+    ]);
+    expect(controller.text, raw);
+  });
+
+  testWidgets('双指缩放后横拖只平移，点还原后可再次翻页', (t) async {
+    controller.text = '<img src="$png"><img src="$png">';
+    await show(t);
+    await t.tap(find.byType(Image).first);
+    await t.pumpAndSettle();
+    final viewer = find.byType(InteractiveViewer);
+    final center = t.getCenter(viewer);
+    final a = await t.startGesture(center - const Offset(30, 0));
+    final b = await t.startGesture(center + const Offset(30, 0));
+    for (var i = 0; i < 10; i++) {
+      await a.moveBy(const Offset(-8, 0));
+      await b.moveBy(const Offset(8, 0));
+      await t.pump(const Duration(milliseconds: 20));
+    }
+    await a.up();
+    await b.up();
+    await t.pumpAndSettle();
+    final transform = t
+        .widget<InteractiveViewer>(viewer)
+        .transformationController!;
+    expect(transform.value.getMaxScaleOnAxis(), greaterThan(1));
+    final before = transform.value.getTranslation().x;
+    await t.drag(viewer, const Offset(-550, 0));
+    await t.pumpAndSettle();
+    expect(transform.value.getTranslation().x, lessThan(before));
+    expect(find.text('1 / 2'), findsOneWidget);
+    await t.tap(find.text('还原'));
+    await t.pumpAndSettle();
+    expect(transform.value.isIdentity(), isTrue);
+    await t.drag(viewer, const Offset(-550, 0));
+    await t.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+  });
+
+  testWidgets('减少动态效果时按钮直接翻页，换绑后不展示旧电脑的图片', (t) async {
+    t.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    controller.text = '<img src="$png"><img src="{12.png}">';
+    await show(t);
+    await t.tap(find.byType(Image).first);
+    await t.pumpAndSettle();
+    pc.owner = 'other';
+    await t.tap(find.byIcon(CupertinoIcons.chevron_right));
+    await t.pump();
+    expect(find.text('2 / 2'), findsOneWidget);
+    await t.pumpAndSettle();
+    expect(find.text('请重新打开详情'), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+    expect(pc.calls, hasLength(1));
   });
 
   testWidgets('图片失败后主动重试，拒绝 URL 作为图片响应，附件按原引用读取', (t) async {

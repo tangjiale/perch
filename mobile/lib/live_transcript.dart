@@ -1,6 +1,67 @@
 import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
+class CaptionRevealStep {
+  const CaptionRevealStep({
+    required this.text,
+    required this.budget,
+    required this.done,
+  });
+  final String text;
+  final double budget;
+  final bool done;
+}
+
+/// 与电脑端一致的会议实时字幕自适应打字机步进函数（按 Unicode runes 安全切分）。
+CaptionRevealStep stepCaptionReveal(
+  String current,
+  String target,
+  double elapsedMs,
+  double budget,
+) {
+  if (target.isEmpty) {
+    return const CaptionRevealStep(text: '', budget: 0, done: true);
+  }
+  if (current == target) {
+    return CaptionRevealStep(text: target, budget: 0, done: true);
+  }
+  final curRunes = current.runes.toList(growable: false);
+  final tgtRunes = target.runes.toList(growable: false);
+  final minLen = curRunes.length < tgtRunes.length
+      ? curRunes.length
+      : tgtRunes.length;
+  var common = 0;
+  while (common < minLen && curRunes[common] == tgtRunes[common]) {
+    common++;
+  }
+  final baseLen = common < curRunes.length
+      ? (curRunes.length < tgtRunes.length ? curRunes.length : tgtRunes.length)
+      : curRunes.length;
+  if (baseLen >= tgtRunes.length) {
+    return CaptionRevealStep(text: target, budget: 0, done: true);
+  }
+  final backlog = tgtRunes.length - baseLen;
+  final dt = elapsedMs.clamp(0.0, 120.0) / 1000.0;
+  final charsPerSec = (backlog / 0.28) > 22.0 ? (backlog / 0.28) : 22.0;
+  final nextBudget = budget + dt * charsPerSec;
+  final step = nextBudget.floor();
+  if (step <= 0) {
+    final aligned = common < curRunes.length
+        ? String.fromCharCodes(tgtRunes.sublist(0, baseLen))
+        : current;
+    return CaptionRevealStep(text: aligned, budget: nextBudget, done: false);
+  }
+  final nextLen = (baseLen + step) < tgtRunes.length
+      ? (baseLen + step)
+      : tgtRunes.length;
+  final done = nextLen >= tgtRunes.length;
+  return CaptionRevealStep(
+    text: String.fromCharCodes(tgtRunes.sublist(0, nextLen)),
+    budget: done ? 0 : nextBudget - step,
+    done: done,
+  );
+}
+
 class CaptionLine {
   const CaptionLine(
     this.startMs,

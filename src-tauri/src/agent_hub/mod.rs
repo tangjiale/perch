@@ -2,6 +2,7 @@ pub mod context;
 pub mod engines;
 pub mod path_probe;
 pub mod runtime;
+pub mod session_tokens;
 pub mod store;
 pub mod types;
 
@@ -20,8 +21,8 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-use self::context::{capture_git_snapshot, mask_secrets};
-use self::engines::{acp, codex, stream_json, EngineCallbacks, EngineTurnRequest};
+use self::context::{capture_git_snapshot, mask_secrets, read_git_file_diff};
+use self::engines::{acp, codex, pi, stream_json, EngineCallbacks, EngineTurnRequest};
 use self::path_probe::{binary_name_for_agent, probe_version, resolve_binary};
 pub use self::runtime::{ActiveRunHandle, AgentHubManager};
 use self::types::*;
@@ -183,7 +184,7 @@ pub fn agent_hub_conversation_get(
     manager: State<AgentHubManager>,
     id: String,
 ) -> Result<AgentHubConversationDetail, String> {
-    let (conversation, project, messages, bindings, runs, events, live) = {
+    let (conversation, project, messages, bindings, runs, events, live, live_progress, live_compacting) = {
         let guard = state.store.lock().map_err(|e| e.to_string())?;
         let conversation = store::get_conversation(&guard, &id)?;
         let project = store::list_projects(&guard)?
@@ -194,10 +195,21 @@ pub fn agent_hub_conversation_get(
         let bindings = store::list_bindings(&guard, &id)?;
         let runs = store::list_runs(&guard, &id)?;
         let events = store::list_events(&guard, &id)?;
-        (conversation, project, messages, bindings, runs, events, manager.live_snapshot(&id))
+        (
+            conversation,
+            project,
+            messages,
+            bindings,
+            runs,
+            events,
+            manager.live_snapshot(&id),
+            manager.live_progress_snapshot(&id),
+            manager.live_compacting_snapshot(&id),
+        )
     };
     let git = capture_git_snapshot(&PathBuf::from(&conversation.workspace_path));
     let (active_run_id, live_seq, live_text) = live;
+    let (live_thinking_seq, live_thinking, live_activity) = live_progress;
     Ok(AgentHubConversationDetail {
         conversation,
         project,
@@ -209,7 +221,71 @@ pub fn agent_hub_conversation_get(
         active_run_id,
         live_seq,
         live_text: mask_secrets(&live_text),
+        live_thinking: mask_secrets(&live_thinking),
+        live_thinking_seq,
+        live_activity: live_activity.map(|s| mask_secrets(&s)),
+        live_compacting,
     })
+}
+
+#[tauri::command]
+pub async fn agent_hub_git_file_diff(
+    app: AppHandle,
+    conversation_id: String,
+    path: String,
+) -> Result<AgentHubGitFileDiff, String> {
+    tokio::task::spawn_blocking(move || {
+        let workspace_path = {
+            let state = app.state::<AppState>();
+            let guard = state.store.lock().map_err(|e| e.to_string())?;
+            store::get_conversation(&guard, &conversation_id)?.workspace_path
+        };
+        read_git_file_diff(&PathBuf::from(&workspace_path), &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn agent_hub_conversation_token_stats(
+    app: AppHandle,
+    conversation_id: String,
+) -> Result<AgentHubConversationTokenStats, String> {
+    tokio::task::spawn_blocking(move || {
+        let (bindings, runs, messages, connections) = {
+            let state = app.state::<AppState>();
+            let guard = state.store.lock().map_err(|e| e.to_string())?;
+            let bindings = store::list_bindings(&guard, &conversation_id)?;
+            let runs = store::list_runs(&guard, &conversation_id)?;
+            let messages = store::list_messages(&guard, &conversation_id)?;
+            let connections = store::list_connections(&guard)?;
+            (bindings, runs, messages, connections)
+        };
+        let conn_type_map: std::collections::HashMap<String, String> = connections
+            .iter()
+            .map(|c| (c.id.clone(), c.agent_type.clone()))
+            .collect();
+        Ok(session_tokens::compute_conversation_token_stats(
+            &conversation_id,
+            &bindings,
+            &runs,
+            &messages,
+            &connections,
+            |binding, binary| {
+                let agent_type = conn_type_map
+                    .get(&binding.connection_id)
+                    .map(String::as_str)
+                    .unwrap_or(binding.connection_id.as_str());
+                session_tokens::fetch_native_session_usage(
+                    agent_type,
+                    &binding.native_session_id,
+                    binary,
+                )
+            },
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -361,8 +437,22 @@ pub async fn agent_hub_probe(
     let override_path = conn.binary_path.clone();
     let agent_type = conn.agent_type.clone();
     let cid = conn.id.clone();
+    let kimi_cfg_site = conn
+        .config
+        .get("site")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kimi_saved_key = if agent_type == "kimi" {
+        let state = app.state::<AppState>();
+        let locked = state.store.lock();
+        locked
+            .ok()
+            .and_then(|g| store::read_usage_secret(&g, &cid).unwrap_or(None))
+    } else {
+        None
+    };
 
-    let (resolved, version, models, account_label, usage_snaps) =
+    let (resolved, version, mut models, mut account_label, mut usage_snaps) =
         tokio::task::spawn_blocking(move || {
             let Some(bin) = resolve_binary(bin_name, override_path.as_deref()) else {
                 return (None, None, Vec::new(), None, Vec::new());
@@ -395,11 +485,14 @@ pub async fn agent_hub_probe(
                         usage_snaps = snaps;
                     }
                 }
-                "opencode" | "dsh" | "antigravity" => {
+                "opencode" | "dsh" | "antigravity" | "kimi" => {
                     models = acp::list_models_for_acp_agent(&bin, &cid, &agent_type);
                     if agent_type == "antigravity" {
                         usage_snaps = acp::probe_agy_usage(&bin, &cid);
                     }
+                }
+                "pi" => {
+                    models = pi::probe_pi_models(&bin, &cid);
                 }
                 _ => {}
             }
@@ -407,6 +500,40 @@ pub async fn agent_hub_probe(
         })
         .await
         .map_err(|e| e.to_string())?;
+
+    if conn.agent_type == "kimi" && resolved.is_some() {
+        let (local_models, cfg_key, cfg_base) = acp::read_local_kimi_config(&conn.id);
+        if !local_models.is_empty() {
+            models = local_models;
+        }
+        let key_opt = kimi_saved_key
+            .or(cfg_key)
+            .or_else(|| {
+                std::env::var("KIMI_API_KEY")
+                    .or_else(|_| std::env::var("KIMI_CODING_API_KEY"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(key) = key_opt {
+            let site = resolve_kimi_site(kimi_cfg_site.as_deref(), cfg_base.as_deref());
+            if models.is_empty() {
+                let fetched_models = fetch_kimi_models(&conn.id, &key, site).await;
+                if !fetched_models.is_empty() {
+                    models = fetched_models;
+                }
+            }
+            if let Ok((lbl, snaps)) =
+                fetch_kimi_usage(&conn.id, &key, site, cfg_base.as_deref()).await
+            {
+                if lbl.is_some() {
+                    account_label = lbl;
+                }
+                if !snaps.is_empty() {
+                    usage_snaps = snaps;
+                }
+            }
+        }
+    }
 
     let (updated, merged_models) = {
         let state = app.state::<AppState>();
@@ -540,6 +667,237 @@ async fn fetch_deepseek_models(
     acp::default_deepseek_models(connection_id, agent_type, provider_label, fallback_desc)
 }
 
+fn resolve_kimi_site(config_site: Option<&str>, base_url: Option<&str>) -> &'static str {
+    match config_site.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("global") | Some("kimi_ai") | Some("ai") => return "global",
+        Some("cn") | Some("kimi_com") | Some("com") => return "cn",
+        _ => {}
+    }
+    if let Some(base) = base_url {
+        let lower = base.to_lowercase();
+        if lower.contains("kimi.ai") || lower.contains("moonshot.ai") {
+            return "global";
+        }
+    }
+    "cn"
+}
+
+async fn fetch_kimi_models(
+    connection_id: &str,
+    api_key: &str,
+    site: &str,
+) -> Vec<AgentHubModel> {
+    let url = if site == "global" {
+        "https://api.kimi.ai/coding/v1/models"
+    } else {
+        "https://api.kimi.com/coding/v1/models"
+    };
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        if let Ok(resp) = client.get(url).bearer_auth(api_key).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    let parsed = acp::parse_kimi_models_json(connection_id, &body);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+async fn fetch_kimi_coding_usage(
+    client: &reqwest::Client,
+    connection_id: &str,
+    api_key: &str,
+    site: &str,
+) -> Result<(Option<String>, Vec<AgentHubUsageSnapshot>), (u16, String)> {
+    let url = if site == "global" {
+        "https://api.kimi.ai/coding/v1/usages"
+    } else {
+        "https://api.kimi.com/coding/v1/usages"
+    };
+    let resp = client
+        .get(url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|_| (0, "无法连接 Kimi Code 额度接口，请检查网络".to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err((
+            status,
+            format!("HTTP {status} 鉴权失败，请检查 Kimi Code API Key 或切换国内/国际站点"),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err((status, format!("Kimi Code 额度接口返回 HTTP {status}")));
+    }
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|_| (0, "Kimi Code 额度接口返回格式无法解析".to_string()))?;
+    let (label, snaps) = acp::parse_kimi_usage_json(connection_id, &body);
+    if snaps.is_empty() {
+        return Err((0, "未在 Kimi Code 响应中解析到订阅额度窗口".into()));
+    }
+    Ok((label, snaps))
+}
+
+async fn fetch_moonshot_balance(
+    client: &reqwest::Client,
+    connection_id: &str,
+    api_key: &str,
+    site: &str,
+    base_url_hint: Option<&str>,
+) -> Result<(Option<String>, Vec<AgentHubUsageSnapshot>), (u16, String)> {
+    let use_global = base_url_hint
+        .map(|b| b.to_lowercase().contains("moonshot.ai"))
+        .unwrap_or(site == "global");
+    let (url, currency) = if use_global {
+        ("https://api.moonshot.ai/v1/users/me/balance", "USD")
+    } else {
+        ("https://api.moonshot.cn/v1/users/me/balance", "CNY")
+    };
+    let resp = client
+        .get(url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|_| (0, "无法连接 Moonshot 余额接口，请检查网络".to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err((
+            status,
+            format!("HTTP {status} 鉴权失败，请检查 Moonshot / Kimi API Key"),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err((status, format!("Moonshot 余额接口返回 HTTP {status}")));
+    }
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|_| (0, "Moonshot 余额接口返回格式无法解析".to_string()))?;
+    let snaps = acp::parse_moonshot_balance_json(connection_id, &body, currency);
+    if snaps.is_empty() {
+        return Err((0, "未在 Moonshot 响应中解析到账户余额".into()));
+    }
+    let label = Some(if use_global {
+        "Moonshot 开放平台 (USD)".to_string()
+    } else {
+        "Moonshot 开放平台 (CNY)".to_string()
+    });
+    Ok((label, snaps))
+}
+
+async fn fetch_kimi_usage(
+    connection_id: &str,
+    api_key: &str,
+    site: &str,
+    base_url_hint: Option<&str>,
+) -> Result<(Option<String>, Vec<AgentHubUsageSnapshot>), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| "网络客户端初始化失败".to_string())?;
+    let prefer_moonshot = base_url_hint
+        .map(|b| b.to_lowercase().contains("moonshot."))
+        .unwrap_or(false);
+
+    if prefer_moonshot {
+        match fetch_moonshot_balance(&client, connection_id, api_key, site, base_url_hint).await {
+            Ok(res) => return Ok(res),
+            Err((401 | 403, ms_err)) => {
+                return fetch_kimi_coding_usage(&client, connection_id, api_key, site)
+                    .await
+                    .map_err(|(_, _)| ms_err);
+            }
+            Err((_, ms_err)) => return Err(ms_err),
+        }
+    }
+
+    match fetch_kimi_coding_usage(&client, connection_id, api_key, site).await {
+        Ok(res) => Ok(res),
+        Err((401 | 403, kc_err)) => {
+            fetch_moonshot_balance(&client, connection_id, api_key, site, base_url_hint)
+                .await
+                .map_err(|(_, _)| kc_err)
+        }
+        Err((_, kc_err)) => Err(kc_err),
+    }
+}
+
+async fn fetch_minimax_usage(
+    connection_id: &str,
+    api_key: &str,
+    site: &str,
+) -> Result<Vec<AgentHubUsageSnapshot>, String> {
+    let urls = if site == "minimax_io" {
+        [
+            "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+            "https://www.minimax.io/v1/token_plan/remains",
+        ]
+    } else {
+        [
+            "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+            "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+        ]
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| "网络客户端初始化失败".to_string())?;
+    let mut last_err = "无法连接 MiniMax 额度接口，请检查网络".to_string();
+    for url in urls {
+        match client.get(url).bearer_auth(api_key).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    return Err(format!(
+                        "HTTP {} 鉴权失败，请检查 MiniMax API Key 或切换国内/国际站点",
+                        status.as_u16()
+                    ));
+                }
+                if !status.is_success() {
+                    last_err = format!("MiniMax 额度接口返回 HTTP {}", status.as_u16());
+                    continue;
+                }
+                let Ok(body) = resp.json::<Value>().await else {
+                    last_err = "MiniMax 额度接口返回格式无法解析".to_string();
+                    continue;
+                };
+                if let Some(code) = body
+                    .pointer("/base_resp/status_code")
+                    .and_then(Value::as_i64)
+                {
+                    if code != 0 {
+                        let msg = body
+                            .pointer("/base_resp/status_msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("接口返回异常状态");
+                        last_err = format!("MiniMax 额度查询失败（{code}）：{msg}");
+                        continue;
+                    }
+                }
+                let snaps = acp::parse_minimax_quota_json(connection_id, &body);
+                if !snaps.is_empty() {
+                    return Ok(snaps);
+                }
+                last_err = "未在 MiniMax 响应中解析到 Coding Plan 额度窗口".into();
+            }
+            Err(_) => {
+                last_err = "无法连接 MiniMax 额度接口，请检查网络".to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
 static MODELS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static MODELS_SESSION_WARMED: AtomicBool = AtomicBool::new(false);
 
@@ -551,8 +909,11 @@ fn sort_models_by_agent_order(models: &mut [AgentHubModel]) {
         "grok" => 3,
         "opencode" => 4,
         "dsh" => 5,
-        "glm_coding_plan" => 6,
-        "deepseek_api" => 7,
+        "kimi" => 6,
+        "pi" => 7,
+        "glm_coding_plan" => 8,
+        "minimax" => 9,
+        "deepseek_api" => 10,
         _ => 99,
     });
 }
@@ -592,10 +953,11 @@ async fn refresh_models_internal(
             let list: Vec<(AgentHubConnection, Option<String>)> = connections
                 .into_iter()
                 .map(|c| {
-                    let secret = if c.agent_type == "glm_coding_plan" {
-                        store::read_usage_secret(&guard, &c.id).unwrap_or(None)
-                    } else {
-                        None
+                    let secret = match c.agent_type.as_str() {
+                        "glm_coding_plan" | "kimi" | "minimax" => {
+                            store::read_usage_secret(&guard, &c.id).unwrap_or(None)
+                        }
+                        _ => None,
                     };
                     (c, secret)
                 })
@@ -651,7 +1013,51 @@ async fn refresh_models_internal(
                 }
                 continue;
             }
+            if conn.agent_type == "minimax" {
+                let host = conn
+                    .host_connection_id
+                    .clone()
+                    .unwrap_or_else(|| "claude".into());
+                all.extend(acp::default_minimax_models(&conn.id, &host));
+                continue;
+            }
             if conn.kind == "usage_only" {
+                continue;
+            }
+            if conn.agent_type == "kimi" {
+                if conn.resolved_path.is_some() {
+                    let cid = conn.id.clone();
+                    let cfg_site = conn
+                        .config
+                        .get("site")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let (local_models, cfg_key, cfg_base) = acp::read_local_kimi_config(&cid);
+                    let key_opt = secret
+                        .filter(|s| !s.trim().is_empty())
+                        .or(cfg_key)
+                        .or_else(|| {
+                            std::env::var("KIMI_API_KEY")
+                                .or_else(|_| std::env::var("KIMI_CODING_API_KEY"))
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if !local_models.is_empty() {
+                        all.extend(local_models);
+                    } else if let Some(key) = key_opt {
+                        let site = resolve_kimi_site(cfg_site.as_deref(), cfg_base.as_deref());
+                        handles.push(tokio::spawn(async move {
+                            let fetched = fetch_kimi_models(&cid, &key, site).await;
+                            if !fetched.is_empty() {
+                                fetched
+                            } else {
+                                acp::default_kimi_models(&cid)
+                            }
+                        }));
+                    } else {
+                        all.extend(acp::default_kimi_models(&cid));
+                    }
+                }
                 continue;
             }
             if conn.agent_type == "dsh" {
@@ -688,9 +1094,10 @@ async fn refresh_models_internal(
                         .unwrap_or_default(),
                     "claude" => stream_json::default_claude_models(&cid),
                     "grok" => stream_json::list_grok_models(&bin, &cid),
-                    "opencode" | "dsh" | "antigravity" => {
+                    "opencode" | "dsh" | "antigravity" | "kimi" => {
                         acp::list_models_for_acp_agent(&bin, &cid, &agent_type)
                     }
+                    "pi" => pi::probe_pi_models(&bin, &cid),
                     _ => Vec::new(),
                 }
             }));
@@ -995,6 +1402,21 @@ async fn refresh_usage_internal(
                                 .filter(|s| !s.trim().is_empty())
                         }),
                     "glm_coding_plan" => store::read_usage_secret(&guard, &c.id).unwrap_or(None),
+                    "kimi" => store::read_usage_secret(&guard, &c.id)
+                        .unwrap_or(None)
+                        .or_else(|| {
+                            std::env::var("KIMI_API_KEY")
+                                .or_else(|_| std::env::var("KIMI_CODING_API_KEY"))
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        }),
+                    "minimax" => store::read_usage_secret(&guard, &c.id)
+                        .unwrap_or(None)
+                        .or_else(|| {
+                            std::env::var("MINIMAX_API_KEY")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        }),
                     "opencode_go" => store::read_usage_secret(&guard, &c.id)
                         .unwrap_or(None)
                         .or_else(|| {
@@ -1366,6 +1788,151 @@ async fn refresh_usage_internal(
                         observed_at: now,
                     });
                 }
+                "kimi" => {
+                    let (_, cfg_key, cfg_base) = acp::read_local_kimi_config(&cid);
+                    let key_opt = secret.or(cfg_key);
+                    if let Some(key) = key_opt {
+                        let site = resolve_kimi_site(
+                            conn.config.get("site").and_then(Value::as_str),
+                            cfg_base.as_deref(),
+                        );
+                        match fetch_kimi_usage(&cid, &key, site, cfg_base.as_deref()).await {
+                            Ok((label, snaps)) => {
+                                outcome.account_label = label;
+                                outcome.snapshots = snaps;
+                                outcome.clear_stale_weekly = true;
+                            }
+                            Err(msg) => {
+                                outcome.error = Some(msg);
+                                outcome.snapshots.push(AgentHubUsageSnapshot {
+                                    id: format!("{cid}:default:quota_used_percent:primary"),
+                                    connection_id: cid,
+                                    account_key: "default".into(),
+                                    metric_kind: "quota_used_percent".into(),
+                                    window_key: "primary".into(),
+                                    window_label: "5h / 每周".into(),
+                                    value: None,
+                                    unit: "%".into(),
+                                    direction: "used".into(),
+                                    reset_at: None,
+                                    source_kind: "kimi code api".into(),
+                                    confidence: "unknown".into(),
+                                    status: "error".into(),
+                                    observed_at: now,
+                                });
+                            }
+                        }
+                    } else if resolved_bin.is_some() {
+                        outcome.snapshots.push(AgentHubUsageSnapshot {
+                            id: format!("{cid}:default:quota_used_percent:primary"),
+                            connection_id: cid,
+                            account_key: "default".into(),
+                            metric_kind: "quota_used_percent".into(),
+                            window_key: "primary".into(),
+                            window_label: "5h / 每周".into(),
+                            value: None,
+                            unit: "%".into(),
+                            direction: "used".into(),
+                            reset_at: None,
+                            source_kind: "native".into(),
+                            confidence: "unknown".into(),
+                            status: "auth_required".into(),
+                            observed_at: now,
+                        });
+                    }
+                }
+                "minimax" => {
+                    let mut cli_err: Option<String> = None;
+                    let mut got_cli = false;
+                    if let Some(mmx_bin) = resolved_bin {
+                        let cid2 = cid.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            acp::probe_minimax_cli_quota(&mmx_bin, &cid2)
+                        })
+                        .await
+                        {
+                            Ok(Ok(snaps)) => {
+                                outcome.snapshots = snaps;
+                                outcome.clear_stale_weekly = true;
+                                got_cli = true;
+                            }
+                            Ok(Err(msg)) => cli_err = Some(msg),
+                            Err(_) => cli_err = Some("调用 mmx CLI 读取额度失败".into()),
+                        }
+                    }
+                    if !got_cli {
+                        if let Some(key) = secret {
+                            let site = conn
+                                .config
+                                .get("site")
+                                .and_then(Value::as_str)
+                                .unwrap_or("minimaxi");
+                            match fetch_minimax_usage(&cid, &key, site).await {
+                                Ok(snaps) => {
+                                    outcome.snapshots = snaps;
+                                    outcome.clear_stale_weekly = true;
+                                }
+                                Err(msg) => {
+                                    outcome.error = Some(msg);
+                                    outcome.snapshots.push(AgentHubUsageSnapshot {
+                                        id: format!("{cid}:default:quota_used_percent:primary"),
+                                        connection_id: cid,
+                                        account_key: "default".into(),
+                                        metric_kind: "quota_used_percent".into(),
+                                        window_key: "primary".into(),
+                                        window_label: "5h / 每周".into(),
+                                        value: None,
+                                        unit: "%".into(),
+                                        direction: "used".into(),
+                                        reset_at: None,
+                                        source_kind: "minimax quota api".into(),
+                                        confidence: "unknown".into(),
+                                        status: "error".into(),
+                                        observed_at: now,
+                                    });
+                                }
+                            }
+                        } else if let Some(msg) = cli_err {
+                            outcome.error = Some(msg);
+                            outcome.snapshots.push(AgentHubUsageSnapshot {
+                                id: format!("{cid}:default:quota_used_percent:primary"),
+                                connection_id: cid,
+                                account_key: "default".into(),
+                                metric_kind: "quota_used_percent".into(),
+                                window_key: "primary".into(),
+                                window_label: "5h / 每周".into(),
+                                value: None,
+                                unit: "%".into(),
+                                direction: "used".into(),
+                                reset_at: None,
+                                source_kind: "mmx cli".into(),
+                                confidence: "unknown".into(),
+                                status: "unavailable".into(),
+                                observed_at: now,
+                            });
+                        } else {
+                            outcome.snapshots.push(AgentHubUsageSnapshot {
+                                id: format!("{cid}:default:quota_used_percent:primary"),
+                                connection_id: cid,
+                                account_key: "default".into(),
+                                metric_kind: "quota_used_percent".into(),
+                                window_key: "primary".into(),
+                                window_label: "5h / 每周".into(),
+                                value: None,
+                                unit: "%".into(),
+                                direction: "used".into(),
+                                reset_at: None,
+                                source_kind: "native".into(),
+                                confidence: "unknown".into(),
+                                status: "auth_required".into(),
+                                observed_at: now,
+                            });
+                        }
+                    }
+                }
+                "pi" => {
+                    outcome.clear_stale_weekly = true;
+                }
                 _ => {}
             }
             outcome
@@ -1696,6 +2263,667 @@ pub fn agent_hub_save_attachment(
     })
 }
 
+const MAX_LOCAL_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+
+pub(crate) fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(h1), Some(h2)) = (
+                (raw[i + 1] as char).to_digit(16),
+                (raw[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h1 << 4) | h2) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub(crate) fn normalize_local_image_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('<').trim_matches('>').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("vbscript:")
+    {
+        return None;
+    }
+    if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else {
+            rest.to_string()
+        };
+        let without_frag = path_part
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&path_part);
+        let decoded = percent_decode_utf8(without_frag);
+        let clean = decoded.trim();
+        return (!clean.is_empty()).then(|| clean.to_string());
+    }
+    let without_frag = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    (!without_frag.is_empty()).then(|| without_frag.to_string())
+}
+
+#[tauri::command]
+pub fn agent_hub_read_local_image(
+    state: State<AppState>,
+    conversation_id: String,
+    raw_path: String,
+) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let normalized = normalize_local_image_ref(&raw_path)
+        .ok_or_else(|| "不支持的图片路径格式".to_string())?;
+
+    let (workspace_root, project_roots, att_root) = {
+        let guard = state.store.lock().map_err(|e| e.to_string())?;
+        let conv = store::get_conversation(&guard, &conversation_id)?;
+        let proj = store::get_project(&guard, &conv.project_id)?;
+        let att = guard.root.join("attachments").join("agent-hub");
+        (PathBuf::from(conv.workspace_path), proj.workspace_roots, att)
+    };
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if let Ok(canon) = std::fs::canonicalize(&p) {
+            if canon.is_dir() && !allowed_roots.iter().any(|existing| existing == &canon) {
+                allowed_roots.push(canon);
+            }
+        }
+    };
+    push_root(workspace_root.clone());
+    for root in &project_roots {
+        push_root(PathBuf::from(root));
+    }
+    push_root(att_root.clone());
+    push_root(std::env::temp_dir());
+    push_root(PathBuf::from("/tmp"));
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(ref home) = home_dir {
+        push_root(home.join(".gemini").join("antigravity").join("brain"));
+    }
+
+    let expanded = if let Some(rest) = normalized.strip_prefix("~/") {
+        if let Some(ref home) = home_dir {
+            home.join(rest)
+        } else {
+            PathBuf::from(&normalized)
+        }
+    } else {
+        PathBuf::from(&normalized)
+    };
+
+    let resolved = if expanded.is_absolute() {
+        std::fs::canonicalize(&expanded)
+            .map_err(|_| "图片文件不存在或无法访问".to_string())?
+    } else {
+        let mut found: Option<PathBuf> = None;
+        let mut bases = vec![workspace_root];
+        for root in &project_roots {
+            bases.push(PathBuf::from(root));
+        }
+        bases.push(att_root);
+        for base in bases {
+            let candidate = base.join(&expanded);
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                if canon.is_file() {
+                    found = Some(canon);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| "图片文件不存在或无法访问".to_string())?
+    };
+
+    if !resolved.is_file() {
+        return Err("目标路径不是有效图片文件".into());
+    }
+    if !allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        return Err("无权读取工作区与受管目录之外的图片".into());
+    }
+    let meta = std::fs::metadata(&resolved).map_err(|e| format!("无法读取图片信息：{e}"))?;
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("图片过大，超出 15 MB 预览限制".into());
+    }
+    let bytes = std::fs::read(&resolved).map_err(|e| format!("无法读取图片：{e}"))?;
+    let mime = detect_raster_image_mime(&bytes)
+        .ok_or_else(|| "仅支持 PNG / JPEG / GIF / WebP 位图预览".to_string())?;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+pub(crate) fn extract_run_context_tokens_from_usage(
+    usage: &Value,
+    agent_type: &str,
+) -> Option<u64> {
+    let obj = usage.as_object()?;
+    let read_u64 = |keys: &[&str]| -> Option<u64> {
+        keys.iter().find_map(|k| {
+            let v = obj.get(*k)?;
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+    };
+
+    let raw_input = read_u64(&[
+        "inputTokens",
+        "input_tokens",
+        "promptTokens",
+        "prompt_tokens",
+        "promptTokenCount",
+        "prompt_token_count",
+    ]);
+    let cache_read = read_u64(&[
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cachedInputTokens",
+        "cached_input_tokens",
+        "cachedReadTokens",
+        "cached_read_tokens",
+        "cachedContentTokenCount",
+        "cached_content_token_count",
+        "prompt_cache_hit_tokens",
+    ]);
+    let cache_write = read_u64(&[
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+        "cachedWriteTokens",
+        "cached_write_tokens",
+        "cacheCreationTokens",
+    ]);
+    let output = read_u64(&[
+        "outputTokens",
+        "output_tokens",
+        "completionTokens",
+        "completion_tokens",
+        "candidatesTokenCount",
+        "candidates_token_count",
+    ]);
+    let thought = read_u64(&[
+        "thoughtTokens",
+        "thought_tokens",
+        "thoughtsTokenCount",
+        "reasoningTokens",
+        "reasoning_tokens",
+    ]);
+    let explicit_total = read_u64(&[
+        "totalTokens",
+        "total_tokens",
+        "totalTokenCount",
+        "total_token_count",
+        "used",
+    ])
+    .filter(|&n| n > 0);
+
+    if let Some(total) = explicit_total {
+        return Some(total);
+    }
+
+    let has_anthropic_keys = obj.contains_key("cache_read_input_tokens")
+        || obj.contains_key("cacheReadInputTokens")
+        || obj.contains_key("cache_creation_input_tokens")
+        || obj.contains_key("cacheCreationInputTokens")
+        || agent_type.eq_ignore_ascii_case("claude");
+
+    let total_input = match raw_input {
+        Some(inp) if has_anthropic_keys || cache_read.is_some_and(|c| inp < c) => {
+            inp.saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(cache_write.unwrap_or(0))
+        }
+        Some(inp) => inp,
+        None => cache_read.unwrap_or(0).saturating_add(cache_write.unwrap_or(0)),
+    };
+    let total = total_input
+        .saturating_add(output.unwrap_or(0))
+        .saturating_add(thought.unwrap_or(0));
+    (total > 0).then_some(total)
+}
+
+#[tauri::command]
+pub async fn agent_hub_compact(
+    app: AppHandle,
+    input: AgentHubCompactInput,
+) -> Result<String, String> {
+    let (conv, effective_conn, existing_binding, history, runs, requested_conn) = {
+        let state = app.state::<AppState>();
+        let guard = state.store.lock().map_err(|e| e.to_string())?;
+        let conv = store::get_conversation(&guard, &input.conversation_id)?;
+        let requested_conn = store::get_connection(&guard, &input.connection_id)?;
+        let effective_conn = if requested_conn.kind == "usage_only" {
+            let host_id = requested_conn
+                .host_connection_id
+                .as_deref()
+                .ok_or_else(|| format!("{} 未绑定承载执行工具，请先在设置中配置", requested_conn.display_name))?;
+            store::get_connection(&guard, host_id)?
+        } else {
+            requested_conn.clone()
+        };
+        let existing_binding = store::get_active_binding(
+            &guard,
+            &conv.id,
+            &effective_conn.id,
+            &conv.workspace_path,
+        )?;
+        let history = store::list_messages(&guard, &conv.id)?;
+        let runs = store::list_runs(&guard, &conv.id)?;
+        (conv, effective_conn, existing_binding, history, runs, requested_conn)
+    };
+
+    let binary_str = effective_conn
+        .resolved_path
+        .clone()
+        .ok_or_else(|| format!("未在本机找到 {} CLI，请先安装或在设置中指定路径", effective_conn.display_name))?;
+    let binary_path = PathBuf::from(&binary_str);
+    let workspace_path = PathBuf::from(&conv.workspace_path);
+    if !workspace_path.is_dir() {
+        return Err("工作区目录不存在或无法访问".into());
+    }
+
+    let model_opt = if requested_conn.kind == "usage_only" {
+        None
+    } else {
+        input.model_id.clone()
+    };
+    let rule = context::CompactionRule::for_agent(&effective_conn.agent_type, model_opt.as_deref());
+    let use_native_slash = rule.native_slash_compact && existing_binding.is_some();
+    let focus_clean = input
+        .focus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let trigger = input
+        .trigger
+        .clone()
+        .unwrap_or_else(|| "manual".to_string());
+
+    let last_compaction = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "system" && m.message_kind == "compaction");
+    let last_compaction_seq = last_compaction.map(|m| m.seq).unwrap_or(0);
+    let last_compaction_ts = last_compaction.map(|m| m.created_at).unwrap_or(-1);
+
+    let pre_tokens_from_run = runs
+        .iter()
+        .filter(|r| r.stage != "compacting" && r.ended_at.unwrap_or(r.started_at) >= last_compaction_ts)
+        .filter_map(|r| {
+            let u = r.usage.as_ref()?;
+            let tokens = extract_run_context_tokens_from_usage(u, &r.agent_type)?;
+            Some((r.ended_at.unwrap_or(r.started_at), tokens))
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, tokens)| tokens);
+
+    let pre_tokens_est: u64 = if let Some(actual) = pre_tokens_from_run {
+        actual
+    } else {
+        let mut total = context::estimate_text_tokens(conv.objective.trim());
+        for c in &conv.pinned_constraints {
+            total = total.saturating_add(context::estimate_text_tokens(c.text.trim()));
+        }
+        if let Some(plan) = conv.accepted_plan_md.as_deref() {
+            total = total.saturating_add(context::estimate_text_tokens(plan.trim()));
+        }
+        for m in &history {
+            if m.seq >= last_compaction_seq {
+                total = total.saturating_add(context::estimate_text_tokens(&m.content));
+            }
+        }
+        total
+    };
+
+    let prompt = if use_native_slash {
+        match focus_clean.as_deref() {
+            Some(f) => format!("/compact {f}"),
+            None => "/compact".to_string(),
+        }
+    } else {
+        context::build_compaction_prompt(
+            &conv.objective,
+            &conv.pinned_constraints,
+            conv.accepted_plan_md.as_deref(),
+            &history,
+            focus_clean.as_deref(),
+        )
+    };
+
+    let run_id = Uuid::now_v7().to_string();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pid = Arc::new(AtomicU32::new(0));
+    let handle = ActiveRunHandle {
+        run_id: run_id.clone(),
+        conversation_id: conv.id.clone(),
+        workspace_lock_key: None,
+        cancelled: cancelled.clone(),
+        pid: pid.clone(),
+    };
+    app.state::<AgentHubManager>().try_register_run(handle)?;
+
+    let now = Utc::now().timestamp_millis();
+    let compacting_payload = json!({
+        "agentType": effective_conn.agent_type,
+        "ruleLabel": rule.rule_label,
+        "trigger": trigger,
+        "source": if use_native_slash { "native" } else { "summary" },
+        "preTokens": pre_tokens_est,
+        "startedAt": now,
+    });
+    app.state::<AgentHubManager>()
+        .set_compacting(&run_id, Some(compacting_payload.clone()));
+
+    {
+        let state = app.state::<AppState>();
+        let guard = match state.store.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                app.state::<AgentHubManager>().release_run(&run_id);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = store::create_run(
+            &guard,
+            &run_id,
+            &conv.id,
+            existing_binding.as_ref().map(|b| b.id.as_str()),
+            &effective_conn.id,
+            &effective_conn.agent_type,
+            &format!("compact-{run_id}"),
+            "compacting",
+            model_opt.as_deref(),
+            None,
+            false,
+            Some(&json!({ "mode": "compact", "ruleLabel": rule.rule_label, "native": use_native_slash })),
+            None,
+            None,
+        ) {
+            app.state::<AgentHubManager>().release_run(&run_id);
+            return Err(e);
+        }
+    }
+
+    emit_stream(
+        &app,
+        AgentHubStreamEvent {
+            conversation_id: conv.id.clone(),
+            run_id: Some(run_id.clone()),
+            seq: 0,
+            event_type: "run.started".into(),
+            payload: json!({
+                "connectionId": effective_conn.id,
+                "displayConnectionId": requested_conn.id,
+                "agentType": effective_conn.agent_type,
+                "stage": "compacting",
+                "isResume": use_native_slash,
+            }),
+            timestamp: now,
+        },
+    );
+    emit_stream(
+        &app,
+        AgentHubStreamEvent {
+            conversation_id: conv.id.clone(),
+            run_id: Some(run_id.clone()),
+            seq: 0,
+            event_type: "context.compacting".into(),
+            payload: compacting_payload,
+            timestamp: now,
+        },
+    );
+
+    let app_bg = app.clone();
+    let run_id_bg = run_id.clone();
+    let conv_id_bg = conv.id.clone();
+    let workspace_str = conv.workspace_path.clone();
+    let rule_label = rule.rule_label;
+    let turn_req = EngineTurnRequest {
+        run_id: run_id.clone(),
+        conversation_id: conv.id.clone(),
+        connection_id: effective_conn.id.clone(),
+        agent_type: effective_conn.agent_type.clone(),
+        binary_path,
+        workspace_path,
+        additional_dirs: Vec::new(),
+        prompt,
+        resume_session_id: if use_native_slash {
+            existing_binding.as_ref().map(|b| b.native_session_id.clone())
+        } else {
+            None
+        },
+        model_id: model_opt.clone(),
+        effort: None,
+        fast_mode: false,
+        permission_mode: "plan".to_string(),
+        stage: "planning".to_string(),
+        cancelled,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        struct CompactCallbacks<R: tauri::Runtime> {
+            app: AppHandle<R>,
+            conversation_id: String,
+            run_id: String,
+            pid: Arc<AtomicU32>,
+        }
+        impl<R: tauri::Runtime> EngineCallbacks for CompactCallbacks<R> {
+            fn on_process_started(&self, pid: u32) {
+                self.pid.store(pid, Ordering::SeqCst);
+            }
+            fn on_delta(&self, _text: &str) {}
+            fn on_thinking(&self, _text: &str) {}
+            fn on_activity(&self, summary: &str) {
+                let summary = mask_secrets(summary);
+                if summary.trim().is_empty() {
+                    return;
+                }
+                self.app
+                    .state::<AgentHubManager>()
+                    .set_activity(&self.run_id, &summary);
+                emit_stream(
+                    &self.app,
+                    AgentHubStreamEvent {
+                        conversation_id: self.conversation_id.clone(),
+                        run_id: Some(self.run_id.clone()),
+                        seq: 0,
+                        event_type: "activity.updated".into(),
+                        payload: json!({ "summary": summary }),
+                        timestamp: Utc::now().timestamp_millis(),
+                    },
+                );
+            }
+            fn on_tool(&self, _phase: &str, _name: &str, _detail: &Value, _dedup: Option<&str>) {}
+            fn on_status(&self, _status: &str) {}
+            fn on_permission(&self, _id: &str, _title: &str, _detail: &Value) -> String {
+                "deny".into()
+            }
+            fn on_native_session(&self, _sid: &str) {}
+        }
+
+        let cb = CompactCallbacks {
+            app: app_bg.clone(),
+            conversation_id: conv_id_bg.clone(),
+            run_id: run_id_bg.clone(),
+            pid,
+        };
+        cb.on_activity(&format!("正在按 {rule_label} 压缩上下文…"));
+
+        let res = match turn_req.agent_type.as_str() {
+            "codex" => codex::run_codex_turn(&turn_req, &cb),
+            "claude" | "grok" => stream_json::run_stream_json_turn(&turn_req, &cb),
+            "opencode" | "dsh" | "antigravity" | "kimi" => acp::run_acp_turn(&turn_req, &cb),
+            "pi" => pi::run_pi_turn(&turn_req, &cb),
+            _ => engines::EngineTurnResult {
+                error_code: Some("unsupported_agent".into()),
+                error_message: Some(format!("不支持的 Agent 类型：{}", turn_req.agent_type)),
+                ..Default::default()
+            },
+        };
+
+        let final_status = if res.cancelled {
+            "cancelled"
+        } else if res.error_message.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
+
+        let clean_summary = mask_secrets(res.final_text.trim());
+        let summary_text = if clean_summary.is_empty() && use_native_slash {
+            "已通过原生 `/compact` 完成当前会话上下文压缩。".to_string()
+        } else {
+            engines::truncate_utf8_prefix(&clean_summary, 24 * 1024).to_string()
+        };
+        let post_tokens_est = context::estimate_text_tokens(&summary_text);
+        let done_ts = Utc::now().timestamp_millis();
+
+        let state = app_bg.state::<AppState>();
+        if let Ok(guard) = state.store.lock() {
+            if final_status == "succeeded" {
+                if !use_native_slash {
+                    let _ = store::supersede_active_bindings(&guard, &conv_id_bg);
+                } else if let Some(ref sid) = res.native_session_id {
+                    let _ = store::upsert_native_binding(
+                        &guard,
+                        &conv_id_bg,
+                        &turn_req.connection_id,
+                        &workspace_str,
+                        sid,
+                        res.actual_model.as_deref().or(model_opt.as_deref()),
+                        0,
+                        0,
+                    );
+                }
+                if !summary_text.is_empty() {
+                    let _ = store::append_message(
+                        &guard,
+                        &conv_id_bg,
+                        "system",
+                        Some(&turn_req.connection_id),
+                        Some(&turn_req.agent_type),
+                        Some(&run_id_bg),
+                        &summary_text,
+                        "compaction",
+                        json!({
+                            "trigger": trigger,
+                            "agentType": turn_req.agent_type,
+                            "ruleLabel": rule_label,
+                            "native": use_native_slash,
+                            "preTokens": pre_tokens_est,
+                            "postTokens": post_tokens_est,
+                        }),
+                    );
+                }
+                let _ = store::append_event(
+                    &guard,
+                    &conv_id_bg,
+                    Some(&run_id_bg),
+                    Some(&format!("compact-done:{run_id_bg}")),
+                    "context.compacted",
+                    json!({
+                        "agentType": turn_req.agent_type,
+                        "ruleLabel": rule_label,
+                        "trigger": trigger,
+                        "source": if use_native_slash { "native" } else { "summary" },
+                        "preTokens": pre_tokens_est,
+                        "postTokens": post_tokens_est,
+                    }),
+                );
+            }
+            let _ = store::finish_run(
+                &guard,
+                &run_id_bg,
+                final_status,
+                None,
+                res.native_turn_id.as_deref(),
+                res.actual_model.as_deref(),
+                res.usage_json.as_ref(),
+                res.error_code.as_deref(),
+                res.error_message.as_deref(),
+            );
+            let _ = store::set_conversation_status(&guard, &conv_id_bg, "ready");
+        }
+
+        app_bg.state::<AgentHubManager>().release_run(&run_id_bg);
+        if final_status == "succeeded" {
+            emit_stream(
+                &app_bg,
+                AgentHubStreamEvent {
+                    conversation_id: conv_id_bg.clone(),
+                    run_id: Some(run_id_bg.clone()),
+                    seq: 0,
+                    event_type: "context.compacted".into(),
+                    payload: json!({
+                        "agentType": turn_req.agent_type,
+                        "ruleLabel": rule_label,
+                        "trigger": trigger,
+                        "source": if use_native_slash { "native" } else { "summary" },
+                        "preTokens": pre_tokens_est,
+                        "postTokens": post_tokens_est,
+                    }),
+                    timestamp: done_ts,
+                },
+            );
+        }
+        emit_stream(
+            &app_bg,
+            AgentHubStreamEvent {
+                conversation_id: conv_id_bg,
+                run_id: Some(run_id_bg),
+                seq: 0,
+                event_type: match final_status {
+                    "cancelled" => "run.cancelled",
+                    "failed" => "run.failed",
+                    _ => "run.completed",
+                }
+                .into(),
+                payload: json!({
+                    "status": final_status,
+                    "stage": "compacting",
+                    "errorCode": res.error_code,
+                    "errorMessage": res.error_message,
+                }),
+                timestamp: done_ts,
+            },
+        );
+    });
+
+    Ok(run_id)
+}
+
 #[tauri::command]
 pub async fn agent_hub_send(
     app: AppHandle,
@@ -1816,6 +3044,11 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
     };
 
     let git = capture_git_snapshot(&workspace_path);
+    let model_for_rule = if requested_conn.kind == "usage_only" {
+        None
+    } else {
+        input.model_id.as_deref()
+    };
     let envelope = context::build_dispatch_prompt(
         &conv.id,
         &conv.objective,
@@ -1827,6 +3060,8 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
         &history,
         &dispatch_text,
         &effective_conn.id,
+        &effective_conn.agent_type,
+        model_for_rule,
         existing_binding.as_ref().map(|b| b.acknowledged_seq).unwrap_or(0),
         existing_binding.is_some(),
         &stage,
@@ -1875,7 +3110,7 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
             "user",
             None,
             None,
-            None,
+            Some(&run_id),
             &stored_text,
             "text",
             msg_meta,
@@ -1908,6 +3143,13 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
                 input.effort.as_deref(),
                 input.fast_mode,
             );
+        }
+        let mut prefs_now = store::read_usage_preferences(&guard);
+        if prefs_now.default_permission_mode != perm_mode {
+            prefs_now.default_permission_mode = perm_mode.clone();
+            if let Ok(saved_prefs) = store::save_usage_preferences(&guard, prefs_now) {
+                let _ = app.emit("agent-hub-usage-prefs-updated", &saved_prefs);
+            }
         }
         let _ = store::set_conversation_status(&guard, &conv.id, &stage);
         if let Err(e) = store::create_run(
@@ -1984,6 +3226,8 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
             app: AppHandle<R>,
             conversation_id: String,
             run_id: String,
+            agent_type: String,
+            model_id: Option<String>,
             pid: Arc<AtomicU32>,
         }
         impl<R: tauri::Runtime> EngineCallbacks for DirectCallbacks<R> {
@@ -2018,13 +3262,155 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
                     },
                 );
             }
-            fn on_tool(&self, phase: &str, name: &str, detail: &Value, dedup_key: Option<&str>) {
-                let ev_type = if phase == "started" {
-                    "tool.started"
+            fn on_thinking(&self, text: &str) {
+                let text = mask_secrets(text);
+                let seq = self
+                    .app
+                    .state::<AgentHubManager>()
+                    .append_thinking(&self.run_id, &text);
+                emit_stream(
+                    &self.app,
+                    AgentHubStreamEvent {
+                        conversation_id: self.conversation_id.clone(),
+                        run_id: Some(self.run_id.clone()),
+                        seq,
+                        event_type: "thinking.delta".into(),
+                        payload: json!({ "text": text }),
+                        timestamp: Utc::now().timestamp_millis(),
+                    },
+                );
+            }
+            fn on_activity(&self, summary: &str) {
+                let summary = mask_secrets(summary);
+                if summary.trim().is_empty() {
+                    return;
+                }
+                self.app
+                    .state::<AgentHubManager>()
+                    .set_activity(&self.run_id, &summary);
+                emit_stream(
+                    &self.app,
+                    AgentHubStreamEvent {
+                        conversation_id: self.conversation_id.clone(),
+                        run_id: Some(self.run_id.clone()),
+                        seq: 0,
+                        event_type: "activity.updated".into(),
+                        payload: json!({ "summary": summary }),
+                        timestamp: Utc::now().timestamp_millis(),
+                    },
+                );
+            }
+            fn on_compaction(&self, phase: &str, detail: &Value) {
+                let rule = context::CompactionRule::for_agent(
+                    &self.agent_type,
+                    self.model_id.as_deref(),
+                );
+                let now = Utc::now().timestamp_millis();
+                if phase == "started" {
+                    let payload = json!({
+                        "agentType": self.agent_type,
+                        "ruleLabel": rule.rule_label,
+                        "trigger": detail.get("trigger").and_then(Value::as_str).unwrap_or("auto"),
+                        "source": detail.get("source").and_then(Value::as_str).unwrap_or("native"),
+                        "startedAt": now,
+                    });
+                    self.app
+                        .state::<AgentHubManager>()
+                        .set_compacting(&self.run_id, Some(payload.clone()));
+                    emit_stream(
+                        &self.app,
+                        AgentHubStreamEvent {
+                            conversation_id: self.conversation_id.clone(),
+                            run_id: Some(self.run_id.clone()),
+                            seq: 0,
+                            event_type: "context.compacting".into(),
+                            payload,
+                            timestamp: now,
+                        },
+                    );
                 } else {
-                    "tool.completed"
+                    self.app
+                        .state::<AgentHubManager>()
+                        .set_compacting(&self.run_id, None);
+                    let mut payload = json!({
+                        "agentType": self.agent_type,
+                        "ruleLabel": rule.rule_label,
+                        "trigger": detail.get("trigger").and_then(Value::as_str).unwrap_or("auto"),
+                        "source": detail.get("source").and_then(Value::as_str).unwrap_or("native"),
+                    });
+                    if let Some(pt) = detail.get("preTokens") {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("preTokens".into(), pt.clone());
+                        }
+                    }
+                    let state = self.app.state::<AppState>();
+                    let locked = state.store.lock();
+                    if let Ok(guard) = locked {
+                        let dedup = format!("compact:{}:{now}", self.run_id);
+                        if let Ok(Some(ev)) = store::append_event(
+                            &guard,
+                            &self.conversation_id,
+                            Some(&self.run_id),
+                            Some(&dedup),
+                            "context.compacted",
+                            payload.clone(),
+                        ) {
+                            emit_stream(
+                                &self.app,
+                                AgentHubStreamEvent {
+                                    conversation_id: ev.conversation_id,
+                                    run_id: ev.run_id,
+                                    seq: ev.seq,
+                                    event_type: ev.event_type,
+                                    payload: ev.payload,
+                                    timestamp: ev.created_at,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    emit_stream(
+                        &self.app,
+                        AgentHubStreamEvent {
+                            conversation_id: self.conversation_id.clone(),
+                            run_id: Some(self.run_id.clone()),
+                            seq: 0,
+                            event_type: "context.compacted".into(),
+                            payload,
+                            timestamp: now,
+                        },
+                    );
+                }
+            }
+            fn on_tool(&self, phase: &str, name: &str, detail: &Value, dedup_key: Option<&str>) {
+                let ev_type = match phase {
+                    "started" => "tool.started",
+                    "updated" => "tool.updated",
+                    "failed" => "tool.failed",
+                    _ => "tool.completed",
                 };
-                let payload = json!({ "name": name, "detail": detail });
+                let tool_id = engines::extract_tool_call_id(detail);
+                let clean_name = mask_secrets(name);
+                let mut payload = json!({ "name": clean_name, "detail": detail });
+                if let Some(ref tid) = tool_id {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("toolId".into(), json!(tid));
+                    }
+                }
+                if phase == "updated" {
+                    emit_stream(
+                        &self.app,
+                        AgentHubStreamEvent {
+                            conversation_id: self.conversation_id.clone(),
+                            run_id: Some(self.run_id.clone()),
+                            seq: 0,
+                            event_type: ev_type.into(),
+                            payload,
+                            timestamp: Utc::now().timestamp_millis(),
+                        },
+                    );
+                    return;
+                }
                 let state = self.app.state::<AppState>();
                 let locked = state.store.lock();
                 if let Ok(guard) = locked {
@@ -2112,14 +3498,54 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
             app: app_bg.clone(),
             conversation_id: conv_id_bg.clone(),
             run_id: run_id_bg.clone(),
+            agent_type: turn_req.agent_type.clone(),
+            model_id: model_opt.clone(),
             pid,
         };
         cb.on_status("running");
+        if envelope.truncated {
+            let rule = context::CompactionRule::for_agent(
+                &turn_req.agent_type,
+                model_opt.as_deref(),
+            );
+            let payload = json!({
+                "agentType": turn_req.agent_type,
+                "ruleLabel": rule.rule_label,
+                "trigger": "budget",
+                "source": "handoff_budget",
+            });
+            let state = app_bg.state::<AppState>();
+            let locked = state.store.lock();
+            if let Ok(guard) = locked {
+                let dedup = format!("compact-budget:{run_id_bg}");
+                if let Ok(Some(ev)) = store::append_event(
+                    &guard,
+                    &conv_id_bg,
+                    Some(&run_id_bg),
+                    Some(&dedup),
+                    "context.compacted",
+                    payload,
+                ) {
+                    emit_stream(
+                        &app_bg,
+                        AgentHubStreamEvent {
+                            conversation_id: ev.conversation_id,
+                            run_id: ev.run_id,
+                            seq: ev.seq,
+                            event_type: ev.event_type,
+                            payload: ev.payload,
+                            timestamp: ev.created_at,
+                        },
+                    );
+                }
+            }
+        }
 
         let res = match turn_req.agent_type.as_str() {
             "codex" => codex::run_codex_turn(&turn_req, &cb),
             "claude" | "grok" => stream_json::run_stream_json_turn(&turn_req, &cb),
-            "opencode" | "dsh" | "antigravity" => acp::run_acp_turn(&turn_req, &cb),
+            "opencode" | "dsh" | "antigravity" | "kimi" => acp::run_acp_turn(&turn_req, &cb),
+            "pi" => pi::run_pi_turn(&turn_req, &cb),
             _ => engines::EngineTurnResult {
                 error_code: Some("unsupported_agent".into()),
                 error_message: Some(format!("不支持的 Agent 类型：{}", turn_req.agent_type)),
@@ -2157,6 +3583,18 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
             };
             let mut ack_seq = user_msg_seq;
             if !clean_reply.trim().is_empty() {
+                let clean_thinking = mask_secrets(&res.thinking_text);
+                let capped_thinking = engines::truncate_utf8_prefix(clean_thinking.trim(), 64 * 1024);
+                let mut msg_meta = json!({
+                    "model": res.actual_model.as_deref().or(model_opt.as_deref()),
+                    "usage": res.usage_json,
+                    "stage": stage_bg,
+                });
+                if !capped_thinking.is_empty() {
+                    if let Some(obj) = msg_meta.as_object_mut() {
+                        obj.insert("thinking".into(), json!(capped_thinking));
+                    }
+                }
                 if let Ok(m) = store::append_message(
                     &guard,
                     &conv_id_bg,
@@ -2166,11 +3604,7 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
                     Some(&run_id_bg),
                     &clean_reply,
                     msg_kind,
-                    json!({
-                        "model": res.actual_model.as_deref().or(model_opt.as_deref()),
-                        "usage": res.usage_json,
-                        "stage": stage_bg,
-                    }),
+                    msg_meta,
                 ) {
                     ack_seq = m.seq;
                 }

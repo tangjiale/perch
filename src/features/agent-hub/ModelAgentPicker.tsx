@@ -208,7 +208,7 @@ export default function ModelAgentPicker({
               {PICKER_AGENT_ORDER.map((agentType) => {
                 const conn = connections.find((c) => c.agentType === agentType);
                 const available =
-                  agentType === "glm_coding_plan"
+                  agentType === "glm_coding_plan" || agentType === "minimax"
                     ? Boolean(conn?.hostConnectionId)
                     : Boolean(conn?.resolvedPath);
                 const selected = !query.trim() && activeAgent === agentType;

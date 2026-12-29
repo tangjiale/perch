@@ -76,6 +76,10 @@ void main() {
       expect(recorder.seconds, 2);
       await control('resume', id);
       mic.feed(16000);
+      await control('mark', id);
+      expect(recorder.markCount, 1);
+      final markUpdate = calls.lastWhere((c) => c.method == 'update');
+      expect(markUpdate.arguments['marks'], 1);
       await control('stop', 'stale-id');
       expect(recorder.active, isTrue);
       await control('stop', id);
@@ -86,6 +90,7 @@ void main() {
         calls.map((c) => c.method),
         containsAllInOrder([
           'start',
+          'update',
           'update',
           'update',
           if (!android) 'finalizing',

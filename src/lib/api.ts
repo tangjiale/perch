@@ -20,10 +20,13 @@ import type { EntityKind, Base, Snapshot, Requirement, TaskAttachment, Requireme
 import type { TaskPageQuery, TaskPageResult } from "./task-page";
 import type {
   AgentHubAttachment,
+  AgentHubCompactInput,
   AgentHubConnection,
   AgentHubConnectionSaveInput,
   AgentHubConversation,
   AgentHubConversationDetail,
+  AgentHubConversationTokenStats,
+  AgentHubGitFileDiff,
   AgentHubModel,
   AgentHubProbeResult,
   AgentHubProject,
@@ -423,6 +426,15 @@ export const api = {
   }) => command<AgentHubConversation>("agent_hub_conversation_collab_save", input),
   agentHubConversationGet: (id: string) =>
     command<AgentHubConversationDetail>("agent_hub_conversation_get", { id }),
+  agentHubGitFileDiff: (conversationId: string, path: string) =>
+    command<AgentHubGitFileDiff>("agent_hub_git_file_diff", {
+      conversationId,
+      path,
+    }),
+  agentHubConversationTokenStats: (conversationId: string) =>
+    command<AgentHubConversationTokenStats>("agent_hub_conversation_token_stats", {
+      conversationId,
+    }),
   agentHubPinConstraint: (conversationId: string, text: string, sourceMsgId?: string) =>
     command<AgentHubConversation>("agent_hub_conversation_pin_constraint", {
       conversationId,
@@ -466,7 +478,11 @@ export const api = {
   agentHubUsagePreferences: () =>
     native
       ? command<AgentHubUsagePreferences>("agent_hub_usage_preferences")
-      : Promise.resolve({ showInGlobalStatusbar: false, autoRefreshMinutes: 15 }),
+      : Promise.resolve<AgentHubUsagePreferences>({
+          showInGlobalStatusbar: false,
+          autoRefreshMinutes: 15,
+          defaultPermissionMode: "default",
+        }),
   agentHubUsagePreferencesSave: (prefs: AgentHubUsagePreferences) =>
     command<AgentHubUsagePreferences>("agent_hub_usage_preferences_save", { prefs }),
   agentHubActiveCount: () =>
@@ -482,6 +498,10 @@ export const api = {
     dataBase64?: string;
     sourcePath?: string;
   }) => command<AgentHubAttachment>("agent_hub_save_attachment", input),
+  agentHubReadLocalImage: (conversationId: string, rawPath: string) =>
+    command<string>("agent_hub_read_local_image", { conversationId, rawPath }),
+  agentHubCompact: (input: AgentHubCompactInput) =>
+    command<string>("agent_hub_compact", { input }),
   agentHubSend: (input: AgentHubSendInput) =>
     command<string>("agent_hub_send", { input }),
   agentHubCreateFromWorkItem: (
