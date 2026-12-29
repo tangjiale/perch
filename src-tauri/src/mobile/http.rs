@@ -211,6 +211,7 @@ async fn handle<R: tauri::Runtime>(
     let limit = match path.as_str() {
         "/pair" => 2048,
         "/chunk" => 920_000,
+        "/agent/send" => 28 * 1024 * 1024,
         "/save" | "/delete" => 36 * 1024 * 1024,
         _ => 2 * 1024 * 1024,
     };
@@ -558,11 +559,13 @@ mod tests {
                 .unwrap();
             file.write_all(
                 r#"#!/bin/sh
-cat >/dev/null
+# 当前 Claude 协议保持 stdin 打开以响应权限请求，只读取初始化与首条消息。
+IFS= read -r init || exit 1
+IFS= read -r prompt || exit 1
 echo '{"type":"assistant","message":{"model":"test-actual","content":[]}}'
 echo '{"type":"content_block_delta","delta":{"text":"模拟回复"}}'
 sleep 0.6
-echo '{"type":"result","result":"模拟回复"}'
+echo '{"type":"result","result":"模拟回复","usage":{"input_tokens":61,"output_tokens":7}}'
 "#
                 .as_bytes(),
             )
@@ -578,6 +581,11 @@ echo '{"type":"result","result":"模拟回复"}'
                     [binary.to_str().unwrap()],
                 )
                 .unwrap();
+            store::save_models_cache(&guard, &[crate::agent_hub::types::AgentHubModel {
+                id: "test-requested".into(), display_name: "测试模型".into(), description: None,
+                connection_id: "claude".into(), agent_type: "claude".into(), provider_label: "测试".into(),
+                effort_levels: vec!["high".into()], supports_fast: false, is_default: true, source: "test".into(),
+            }]).unwrap();
             let mut prefs = store::read_usage_preferences(&guard);
             prefs.default_connection_id = Some("claude".into());
             store::save_usage_preferences(&guard, prefs).unwrap();

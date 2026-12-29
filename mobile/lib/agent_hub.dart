@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'package:flutter/cupertino.dart';
+import 'dart:convert';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'package:flutter/cupertino.dart';
+import 'agent_controls.dart';
+import 'agent_timeline.dart';
 import 'agent_feed.dart';
-import 'agent_provider.dart';
 import 'agent_usage.dart';
 import 'desktop.dart';
 import 'perch_ui.dart';
@@ -69,7 +69,13 @@ class _AgentHubPageState extends State<AgentHubPage>
   }
 
   void _changed() {
-    if (feed.denied || !widget.pc.connected) _closePanel();
+    if (feed.denied ||
+        !widget.pc.connected ||
+        (displayed != null &&
+            feed.selected != displayed &&
+            overlay?.isCurrent == true)) {
+      _closePanel();
+    }
     final id = feed.selected;
     final value = feed.memory.drafts[id] ?? '';
     if (id != displayed || input.text != value) {
@@ -170,7 +176,10 @@ class _AgentHubPageState extends State<AgentHubPage>
     final project = feed.projects
         .where((p) => p['id'] == current?['projectId'])
         .firstOrNull;
-    final model = feed.detail?['model'] ?? feed.detail?['connection'];
+    final model =
+        feed.selection?['label'] ??
+        feed.detail?['model'] ??
+        feed.detail?['connection'];
     final subtitle = [if (project != null) project['name'], ?model].join(' · ');
     return Padding(
       padding: const EdgeInsets.fromLTRB(6, 6, 8, 8),
@@ -218,6 +227,12 @@ class _AgentHubPageState extends State<AgentHubPage>
               ),
             ),
           ),
+          if (feed.enhanced)
+            _action(
+              CupertinoIcons.ellipsis_circle,
+              '管理会话',
+              feed.canSend ? () => manageConversation(context, feed) : null,
+            ),
           _action(
             CupertinoIcons.chart_bar_alt_fill,
             '用量查询',
@@ -315,11 +330,24 @@ class _AgentHubPageState extends State<AgentHubPage>
     }
     final status = feed.detail?['runStatus'];
     final waiting = status == 'awaiting_permission';
+    final last = feed.messages.lastOrNull;
+    final finished =
+        feed.active &&
+        last?['role'] == 'assistant' &&
+        last?['runId'] == feed.detail?['runId'];
+    RowData? previous;
+    final prior = <String, RowData>{};
+    for (final m in feed.messages) {
+      if (m['role'] == 'assistant') {
+        if (previous != null) prior[m['id']] = previous;
+        previous = m;
+      }
+    }
     final tail =
-        feed.active ||
-        feed.writing ||
+        (feed.active && !finished) ||
+        (feed.writing && !feed.active) ||
         ['cancelled', 'failed', 'uncertain'].contains(status) ||
-        feed.detail?['status'] == 'awaiting_plan_approval';
+        (!feed.enhanced && feed.detail?['status'] == 'awaiting_plan_approval');
     return Stack(
       children: [
         ListView.builder(
@@ -333,11 +361,13 @@ class _AgentHubPageState extends State<AgentHubPage>
           itemBuilder: (context, i) {
             if (tail && i == 0) {
               final label = feed.writing
-                  ? '正在发送…'
+                  ? '正在提交…'
                   : waiting
                   ? '等待在电脑上审批'
                   : feed.active
-                  ? '正在回复…'
+                  ? (feed.liveProgress?['compacting'] == true
+                        ? '正在压缩上下文…'
+                        : (feed.liveProgress?['activity'] ?? '正在回复…'))
                   : status == 'failed'
                   ? '这次运行失败，请在电脑端查看详情'
                   : status == 'cancelled'
@@ -379,11 +409,21 @@ class _AgentHubPageState extends State<AgentHubPage>
               return Reveal(
                 offset: 5,
                 child: feed.active
-                    ? _ReplyPanel(
-                        type: feed.detail?['runAgentType'],
-                        model: feed.detail?['runModel'],
-                        content: feed.live,
+                    ? AgentMessage(
+                        feed,
+                        {
+                          'agentType': feed.detail?['runAgentType'],
+                          'model': feed.detail?['runModel'],
+                          'modelLabel': feed.detail?['runLabel'],
+                          'connection': feed.detail?['runConnection'],
+                          'startedAt': feed.detail?['startedAt'],
+                          'stage': feed.detail?['stage'],
+                          'content': feed.live,
+                          ...?feed.liveProgress,
+                        },
+                        previous: previous,
                         notice: notice,
+                        key: ValueKey(feed.detail?['runId']),
                       )
                     : Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10),
@@ -399,7 +439,13 @@ class _AgentHubPageState extends State<AgentHubPage>
               );
             }
             final m = feed.messages[pos];
-            return _Message(m, key: ValueKey(m['id']));
+            return AgentMessage(
+              feed,
+              m,
+              previous: prior[m['id']],
+              latest: pos == feed.messages.length - 1,
+              key: ValueKey(m['id']),
+            );
           },
         ),
         if (away)
@@ -428,61 +474,244 @@ class _AgentHubPageState extends State<AgentHubPage>
     );
   }
 
+  Future<void> _pickFile() async {
+    final id = feed.selected;
+    FocusScope.of(context).unfocus();
+    try {
+      final picked = await const MethodChannel(
+        'perch/agent-files',
+      ).invokeMapMethod<String, dynamic>('pick');
+      if (!mounted || picked == null || feed.selected != id) return;
+      feed.attach({
+        'name': picked['name'],
+        'bytes': base64Encode(picked['bytes'] as Uint8List),
+      });
+    } catch (_) {
+      if (mounted && id == feed.selected) {
+        setState(() => feed.writeNotice = '无法读取附件，请选择 20 MB 以内的非空文件。');
+      }
+    }
+  }
+
+  Future<void> _overview() async {
+    FocusScope.of(context).unfocus();
+    await Navigator.push(
+      context,
+      CupertinoPageRoute<void>(
+        builder: (ctx) => _panel(ctx, AgentOverview(feed)),
+      ),
+    );
+  }
+
+  Future<void> _pickModel() async {
+    final id = feed.selected;
+    FocusScope.of(context).unfocus();
+    final choice = await Navigator.push(
+      context,
+      CupertinoPageRoute<(RowData?, String)>(
+        builder: (ctx) => _panel(ctx, AgentPicker(feed)),
+      ),
+    );
+    if (mounted && choice != null && id == feed.selected) {
+      feed.choose(choice.$1, choice.$2);
+    }
+  }
+
   Widget _composer() => Padding(
     padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
     child: PerchPanel(
       padding: const EdgeInsets.fromLTRB(8, 5, 6, 5),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            child: CupertinoTextField(
-              controller: input,
-              readOnly: feed.writing,
-              placeholder: '发消息给 Agent',
-              placeholderStyle: TextStyle(
-                fontSize: 16,
-                color: PerchInk.muted.resolveFrom(context),
-              ),
-              decoration: null,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
-              style: TextStyle(
-                fontSize: 16,
-                color: PerchInk.ink.resolveFrom(context),
-              ),
-              minLines: 1,
-              maxLines: 4,
-              maxLength: 12000,
-              keyboardType: TextInputType.multiline,
-              onChanged: (value) {
-                final id = feed.selected;
-                if (id != null) feed.memory.drafts[id] = value;
-              },
-            ),
-          ),
-          ValueListenableBuilder(
-            valueListenable: input,
-            builder: (_, value, _) {
-              final ready = feed.canSend && value.text.trim().isNotEmpty;
-              return PressFeedback(
-                child: CupertinoButton(
-                  padding: EdgeInsets.zero,
-                  onPressed: ready ? () => feed.send(value.text) : null,
-                  child: AnimatedScale(
-                    duration: PerchMotion.duration(context),
-                    curve: PerchMotion.spring,
-                    scale: ready ? 1 : .9,
-                    child: Icon(
-                      CupertinoIcons.arrow_up_circle_fill,
-                      color: (ready ? PerchInk.accent : PerchInk.muted)
-                          .resolveFrom(context),
-                      size: 36,
-                      semanticLabel: '发送消息',
+          if (feed.file != null)
+            Row(
+              children: [
+                const Icon(CupertinoIcons.doc, size: 16),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    feed.file!['name'],
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: PerchInk.ink.resolveFrom(context),
+                      fontSize: 14,
                     ),
                   ),
                 ),
-              );
-            },
+                _action(
+                  CupertinoIcons.xmark,
+                  '移除附件',
+                  feed.writing ? null : () => feed.attach(null),
+                ),
+              ],
+            ),
+          if (feed.queue.isNotEmpty)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 90),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final (i, q) in feed.queue.indexed)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            "${q['after'] == null ? '待核对' : '排队 ${i + 1}'} · ${q['content']}",
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: PerchInk.muted.resolveFrom(context),
+                            ),
+                          ),
+                        ),
+                        if (i > 0)
+                          _action(
+                            CupertinoIcons.arrow_up,
+                            '上移',
+                            () => feed.editQueue(i, up: true),
+                          ),
+                        _action(
+                          CupertinoIcons.pencil,
+                          '放回输入框编辑',
+                          () => feed.editQueue(i, edit: true),
+                        ),
+                        _action(
+                          CupertinoIcons.xmark,
+                          '移除排队消息',
+                          () => feed.editQueue(i),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          if (feed.enhanced)
+            Row(
+              children: [
+                Expanded(
+                  child: CupertinoButton(
+                    sizeStyle: CupertinoButtonSize.small,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    onPressed: feed.canSend ? _pickModel : null,
+                    child: Row(
+                      children: [
+                        const Icon(
+                          CupertinoIcons.slider_horizontal_3,
+                          size: 16,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            [
+                              modes[feed.mode] ?? feed.mode,
+                              feed.selection?['label'] ??
+                                  feed.detail?['model'] ??
+                                  '选择模型',
+                              if (feed.selection?['fast'] == true ||
+                                  feed.selection == null &&
+                                      feed.detail?['fast'] == true)
+                                'Fast',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                        const Icon(CupertinoIcons.chevron_down, size: 12),
+                      ],
+                    ),
+                  ),
+                ),
+                _action(CupertinoIcons.chart_pie, '会话用量与变更', _overview),
+                if (!feed.active)
+                  _action(
+                    CupertinoIcons.paperclip,
+                    '添加附件',
+                    feed.canSend ? _pickFile : null,
+                  ),
+                if (feed.active)
+                  _action(
+                    CupertinoIcons.stop_circle_fill,
+                    '停止生成',
+                    feed.writing
+                        ? null
+                        : () => feed.action('cancel', feed.detail!),
+                  ),
+              ],
+            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: CupertinoTextField(
+                  controller: input,
+                  readOnly: feed.writing,
+                  placeholder: feed.active && feed.enhanced
+                      ? '排队发送下一条消息'
+                      : '发消息给 Agent',
+                  placeholderStyle: TextStyle(
+                    fontSize: 16,
+                    color: PerchInk.muted.resolveFrom(context),
+                  ),
+                  decoration: null,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 12,
+                  ),
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: PerchInk.ink.resolveFrom(context),
+                  ),
+                  minLines: 1,
+                  maxLines: 4,
+                  maxLength: 12000,
+                  keyboardType: TextInputType.multiline,
+                  onChanged: (value) {
+                    final id = feed.selected;
+                    if (id != null) feed.memory.drafts[id] = value;
+                  },
+                ),
+              ),
+              ValueListenableBuilder(
+                valueListenable: input,
+                builder: (_, value, _) {
+                  final ready =
+                      (feed.canSend ||
+                          (feed.active &&
+                              feed.enhanced &&
+                              !feed.writing &&
+                              feed.queue.length < 10 &&
+                              feed.file == null &&
+                              feed.error.isEmpty)) &&
+                      (value.text.trim().isNotEmpty || feed.file != null);
+                  return PressFeedback(
+                    child: CupertinoButton(
+                      padding: EdgeInsets.zero,
+                      onPressed: ready ? () => feed.send(value.text) : null,
+                      child: AnimatedScale(
+                        duration: PerchMotion.duration(context),
+                        curve: PerchMotion.spring,
+                        scale: ready ? 1 : .9,
+                        child: Icon(
+                          feed.active && feed.enhanced
+                              ? CupertinoIcons.plus_circle_fill
+                              : CupertinoIcons.arrow_up_circle_fill,
+                          color: (ready ? PerchInk.accent : PerchInk.muted)
+                              .resolveFrom(context),
+                          size: 36,
+                          semanticLabel: feed.active && feed.enhanced
+                              ? '加入队列'
+                              : '发送消息',
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
           ),
         ],
       ),
@@ -509,197 +738,6 @@ class _AgentHubPageState extends State<AgentHubPage>
       if (feed.detail != null) _composer(),
     ],
   );
-}
-
-class _ReplyPanel extends StatelessWidget {
-  const _ReplyPanel({
-    required this.type,
-    required this.model,
-    required this.content,
-    this.time,
-    this.notice,
-  });
-  final String? type, model, time;
-  final String content;
-  final Widget? notice;
-
-  @override
-  Widget build(BuildContext context) {
-    final muted = PerchInk.muted.resolveFrom(context);
-    final label = model?.trim() ?? '';
-    return PerchPanel(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              AgentIcon(type),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      agentName(type),
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: PerchInk.ink.resolveFrom(context),
-                      ),
-                    ),
-                    Text(
-                      label.isNotEmpty
-                          ? label
-                          : time == null
-                          ? '正在确认模型'
-                          : '模型未记录',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: muted,
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (time != null) ...[
-                const SizedBox(width: 8),
-                Text(
-                  time!,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: muted,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-                PressFeedback(
-                  child: CupertinoButton(
-                    padding: EdgeInsets.zero,
-                    sizeStyle: CupertinoButtonSize.small,
-                    onPressed: () =>
-                        Clipboard.setData(ClipboardData(text: content)),
-                    child: Icon(
-                      CupertinoIcons.doc_on_doc,
-                      color: muted,
-                      size: 16,
-                      semanticLabel: '复制回复',
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          if (content.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            _Answer(content),
-          ],
-          if (notice != null) ...[const SizedBox(height: 12), notice!],
-        ],
-      ),
-    );
-  }
-}
-
-class _Message extends StatelessWidget {
-  const _Message(this.data, {super.key});
-  final RowData data;
-  @override
-  Widget build(BuildContext context) {
-    final user = data['role'] == 'user';
-    final time = _time(data['createdAt']);
-    final content = data['content'] as String;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: user
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  '我  $time',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: PerchInk.muted.resolveFrom(context),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  constraints: BoxConstraints(
-                    maxWidth: MediaQuery.sizeOf(context).width * .80,
-                  ),
-                  decoration: BoxDecoration(
-                    color: PerchInk.accent
-                        .resolveFrom(context)
-                        .withValues(alpha: PerchInk.dark(context) ? .18 : .11),
-                    borderRadius: BorderRadius.circular(17),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 15,
-                    vertical: 11,
-                  ),
-                  child: Text(
-                    content,
-                    style: TextStyle(
-                      color: PerchInk.ink.resolveFrom(context),
-                      fontSize: 16,
-                      height: 1.48,
-                    ),
-                  ),
-                ),
-              ],
-            )
-          : _ReplyPanel(
-              type: data['agentType'],
-              model: data['model'],
-              time: time,
-              content: content,
-            ),
-    );
-  }
-}
-
-class _Answer extends StatelessWidget {
-  const _Answer(this.text);
-  final String text;
-  @override
-  Widget build(BuildContext context) {
-    final ink = PerchInk.ink.resolveFrom(context);
-    final accent = PerchInk.accent.resolveFrom(context);
-    return MarkdownBody(
-      data: text,
-      styleSheetTheme: MarkdownStyleSheetBaseTheme.cupertino,
-      styleSheet: MarkdownStyleSheet(
-        p: TextStyle(color: ink, fontSize: 16, height: 1.56),
-        strong: TextStyle(color: ink, fontWeight: FontWeight.w700),
-        a: TextStyle(color: accent, decoration: TextDecoration.underline),
-        code: TextStyle(
-          color: ink,
-          fontFamily: 'monospace',
-          fontSize: 14,
-          backgroundColor: PerchInk.canvas.resolveFrom(context),
-        ),
-        codeblockDecoration: BoxDecoration(
-          color: PerchInk.canvas.resolveFrom(context),
-          borderRadius: BorderRadius.circular(12),
-        ),
-      ),
-      imageBuilder: (_, _, alt) =>
-          Text(alt?.isNotEmpty == true ? '[图片 · $alt]' : '[图片]'),
-      onTapLink: (_, link, _) async {
-        final uri = Uri.tryParse(link ?? '');
-        if (uri == null ||
-            !['https', 'http'].contains(uri.scheme) ||
-            uri.host.isEmpty ||
-            uri.userInfo.isNotEmpty) {
-          return;
-        }
-        try {
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
-        } catch (_) {}
-      },
-    );
-  }
 }
 
 class _Drawer extends StatefulWidget {

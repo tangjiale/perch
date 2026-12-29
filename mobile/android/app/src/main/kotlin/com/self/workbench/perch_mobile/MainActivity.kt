@@ -16,12 +16,28 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var fileResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
     private var channel: MethodChannel? = null
     private var updates: UpdateChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "perch/agent-files")
+            .setMethodCallHandler { call, reply ->
+                if (call.method != "pick") return@setMethodCallHandler reply.notImplemented()
+                if (fileResult != null) return@setMethodCallHandler reply.error("busy", "正在选择文件", null)
+                fileResult = reply
+                try {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }, 7031)
+                } catch (_: RuntimeException) {
+                    fileResult = null
+                    reply.error("picker", "无法打开文件选择器", null)
+                }
+            }
         updates = UpdateChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         val bridge = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "perch/recorder")
         channel = bridge
@@ -75,6 +91,37 @@ class MainActivity : FlutterActivity() {
             }
             result.success(null)
         }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != 7031) return super.onActivityResult(requestCode, resultCode, data)
+        val reply = fileResult ?: return
+        fileResult = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri?.scheme != "content") return reply.success(null)
+        Thread {
+            try {
+                val field = android.provider.OpenableColumns.DISPLAY_NAME
+                val name = contentResolver.query(uri, arrayOf(field), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                } ?: "attachment.bin"
+                val output = java.io.ByteArrayOutputStream()
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        require(output.size() + n <= 20 * 1024 * 1024)
+                        output.write(buf, 0, n)
+                    }
+                }
+                require(output.size() > 0)
+                val bytes = output.toByteArray()
+                runOnUiThread { reply.success(mapOf("name" to name, "bytes" to bytes)) }
+            } catch (_: Exception) {
+                runOnUiThread { reply.error("file", "请选择 20 MB 以内的可读非空文件", null) }
+            }
+        }.start()
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {

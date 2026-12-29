@@ -17,6 +17,7 @@ dependencies:
   audioplayers: ^6.5.1
   html: ^0.15.6
   flutter_markdown_plus: ^1.0.12
+  markdown: ^7.3.1
   url_launcher: ^6.3.2
   timezone: ^0.10.1
   flutter_timezone: ^5.0.0

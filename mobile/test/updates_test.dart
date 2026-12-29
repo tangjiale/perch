@@ -201,21 +201,17 @@ void main() {
     );
     expect(Release.parse(data, '0.1.0', ios: true)!.manifestUrl, isNull);
   });
-  test('LiveContainer 主环境有清单时直接调用 open_updater，不下载 IPA', () async {
-    final withManifest = {
-      ...data,
-      'assets': [
-        ...(data['assets'] as List),
-        {
-          'name': 'Perch_0.2.20_manifest.plist',
-          'state': 'uploaded',
-          'size': 512,
-        },
-      ],
-    };
+  test('LiveContainer 无远端清单也先下载校验，离开后可复用本地包继续安装', () async {
+    final temp = await Directory.systemTemp.createTemp();
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('perch/update');
+    messenger.setMockMethodCallHandler(paths, (call) async => temp.path);
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(paths, null);
+      await temp.delete(recursive: true);
+    });
     Map<dynamic, dynamic>? openArgs;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'version') {
@@ -223,6 +219,7 @@ void main() {
           'version': '0.2.19',
           'build': '48',
           'iosInstaller': 'livecontainer',
+          'altStoreAvailable': 'true',
         };
       }
       expect(call.method, 'open_updater');
@@ -230,22 +227,42 @@ void main() {
       return 'opened';
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    final client = _Client(withManifest), u = AppUpdates(ios: true);
+    final client = _Client(data), u = AppUpdates(ios: true);
     await HttpOverrides.runZoned(() async {
       await u.check();
       expect(u.supportsIosOnlineUpdate, isTrue);
-      expect(u.primaryActionLabel, '在 LiveContainer 中在线更新');
-      await u.update(() => true);
+      expect(u.primaryActionLabel, '下载并更新');
+      expect(u.showAltStoreOption, isTrue);
+      await u.openAltStore(() => true);
+      expect(openArgs!['mode'], 'altstore');
+      expect(openArgs!['ipaUrl'], u.release!.url.toString());
       expect(client.urls.length, 1);
+      expect(u.primaryActionLabel, '下载并更新');
+      u.iosInstaller = 'altstore';
+      expect(u.showAltStoreOption, isFalse);
+      expect(u.primaryActionLabel, '在 AltStore 中在线更新');
+      u.iosInstaller = 'livecontainer';
+      openArgs = null;
+      var checks = 0;
+      await u.update(() => ++checks == 1);
+      expect(openArgs, isNull);
+      expect(u.ready, isTrue);
+      expect(u.primaryActionLabel, '继续在 LiveContainer 中安装');
+      final file = File('${temp.path}/updates/Perch.ipa');
+      expect(await verified(file, u.release!), isTrue);
+      await u.update(() => true);
+      expect(client.urls.length, 2);
       expect(openArgs!['mode'], 'livecontainer');
       expect(
         openArgs!['ipaUrl'],
         'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_unsigned.ipa',
       );
-      expect(
-        openArgs!['manifestUrl'],
-        'https://github.com/tangjiale/perch/releases/download/v0.2.20/Perch_0.2.20_manifest.plist',
-      );
+      openArgs = null;
+      await file.writeAsBytes([3, 2, 1]);
+      await u.update(() => true);
+      expect(client.urls.length, 3);
+      expect(await verified(file, u.release!), isTrue);
+      expect(openArgs, isNotNull);
     }, createHttpClient: (_) => client);
     u.dispose();
   });
@@ -300,6 +317,25 @@ void main() {
     }, createHttpClient: (_) => client);
     u.dispose();
   });
+  testWidgets('更新日志渲染标题和列表，不加载外部图片', (tester) async {
+    final updates = AppUpdates(ios: true)
+      ..release = Release.parse(
+        {
+          ...data,
+          'body':
+              '# 栖点 v0.2.20\n\n## 问题修复\n\n- **解决闪退**\n\n![示例](https://example.org/img)',
+        },
+        '0.2.19',
+        ios: true,
+      );
+    await tester.pumpWidget(
+      CupertinoApp(home: UpdatePage(updates, () => true)),
+    );
+    for (final text in ['栖点 v0.2.20', '问题修复', '解决闪退', '示例']) {
+      expect(find.text(text, findRichText: true), findsOneWidget);
+    }
+    expect(find.byType(Image), findsNothing);
+  });
   testWidgets('iOS LiveContainer 更新页展示在线更新、订阅源和手动备用按钮', (tester) async {
     final withManifest = {
       ...data,
@@ -320,7 +356,8 @@ void main() {
     await tester.pumpWidget(
       CupertinoApp(home: UpdatePage(updates, () => false)),
     );
-    expect(find.text('在 LiveContainer 中在线更新'), findsOneWidget);
+    expect(find.text('下载并更新'), findsOneWidget);
+    expect(find.text('在 AltStore 中在线更新'), findsNothing);
     expect(find.text('下载并分享 IPA（手动备用）'), findsOneWidget);
     expect(find.text('复制订阅源地址（LiveContainer / AltStore）'), findsOneWidget);
   });

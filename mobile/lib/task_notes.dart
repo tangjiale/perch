@@ -217,6 +217,28 @@ enum BodyKind {
 
 bool containsRichText(String value) => _markup.hasMatch(value);
 
+/// 工作项转为提问草稿时只提取可见正文，附件地址、HTML 属性不会进入提示词。
+String workItemText(String value) {
+  if (!containsRichText(value)) return value.trim();
+  final buffer = StringBuffer();
+  void visit(dom.Node node) {
+    if (node is dom.Text) {
+      buffer.write(node.data);
+      return;
+    }
+    final tag = node is dom.Element ? node.localName : null;
+    if (tag == 'img') buffer.write('【图片见原工作项】');
+    for (final child in node.nodes) {
+      visit(child);
+    }
+    if (tag == 'br' || _blocks.contains(tag)) buffer.writeln();
+    if (tag == 'td' || tag == 'th') buffer.write(' ');
+  }
+
+  visit(_Document(value).root);
+  return buffer.toString().trim();
+}
+
 typedef _PreviewImage = ({Future<Uint8List> bytes, String? alt});
 
 class RichBodyField extends StatefulWidget {

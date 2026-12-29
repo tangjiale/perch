@@ -16,6 +16,8 @@ class AgentUsagePage extends StatefulWidget {
 class _AgentUsagePageState extends State<AgentUsagePage> {
   List<List<RowData>>? _groups;
   bool _busy = false;
+  bool _detailed = false, _remaining = false;
+  String? _expanded;
   int _request = 0;
 
   @override
@@ -29,6 +31,7 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
     super.didUpdateWidget(oldWidget);
     if (widget.pc != oldWidget.pc) {
       _groups = null;
+      _expanded = null;
       _load();
     }
   }
@@ -48,6 +51,10 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
     setState(() {
       _busy = false;
       _groups = groups;
+      if (groups?.any((g) => g.first.text('connectionId') == _expanded) !=
+          true) {
+        _expanded = null;
+      }
     });
   }
 
@@ -62,13 +69,48 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
       }
       (groups[row.text('connectionId')] ??= []).add(row);
     }
-    // 兼容旧桌面返回的全部快照。按连接判断，保留入选连接的其他时间窗口。
-    groups.removeWhere((_, rows) => !rows.any((row) => row.usageValue != null));
-    for (final rows in groups.values) {
-      rows.sort((a, b) => a.rank.compareTo(b.rank));
-    }
-    return groups.values.toList();
+    // 桌面已校验执行器路径并按连接排序。旧快照仍需按连接判断可用性。
+    groups.removeWhere((_, rows) {
+      final c = rows.first;
+      return c['enabled'] == false ||
+          c['visibleInBar'] == false ||
+          (c['kind'] == 'executor' &&
+              c.containsKey('resolvedPath') &&
+              c.text('resolvedPath').isEmpty) ||
+          !rows.any((row) => row.usageValue != null);
+    });
+    // Dart 的 List.sort 不保证同优先级的相对顺序，沿用电脑端顺序打破平局。
+    return groups.values.map((rows) {
+      final sorted = rows.indexed.toList()
+        ..sort((a, b) {
+          final order = a.$2.rank.compareTo(b.$2.rank);
+          return order == 0 ? a.$1.compareTo(b.$1) : order;
+        });
+      return sorted.map((e) => e.$2).toList();
+    }).toList();
   }
+
+  Widget _options() => Wrap(
+    alignment: WrapAlignment.spaceBetween,
+    spacing: 8,
+    runSpacing: 8,
+    children: [
+      CupertinoSlidingSegmentedControl<bool>(
+        groupValue: _detailed,
+        children: const {true: Text('详细'), false: Text('精简')},
+        onValueChanged: (value) => setState(() {
+          _detailed = value ?? _detailed;
+          _expanded = null;
+        }),
+      ),
+      CupertinoSlidingSegmentedControl<bool>(
+        groupValue: _remaining,
+        children: const {true: Text('剩余'), false: Text('已用')},
+        onValueChanged: (value) =>
+            setState(() => _remaining = value ?? _remaining),
+      ),
+    ],
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -111,12 +153,22 @@ class _AgentUsagePageState extends State<AgentUsagePage> {
               )
             : ListView.separated(
                 padding: const EdgeInsets.all(16),
-                itemCount: groups.length,
+                itemCount: groups.length + 1,
                 separatorBuilder: (_, _) => const SizedBox(height: 14),
-                itemBuilder: (_, index) => _UsagePanel(
-                  groups[index],
-                  key: ValueKey(groups[index].first.text('connectionId')),
-                ),
+                itemBuilder: (_, index) {
+                  if (index == 0) return _options();
+                  final rows = groups[index - 1];
+                  final id = rows.first.text('connectionId');
+                  return _UsagePanel(
+                    rows,
+                    key: ValueKey(id),
+                    detailed: _detailed,
+                    remaining: _remaining,
+                    expanded: _expanded == id,
+                    onToggle: () =>
+                        setState(() => _expanded = _expanded == id ? null : id),
+                  );
+                },
               ),
       ),
     );
@@ -158,73 +210,219 @@ extension _Usage on RowData {
     if (agent == 'deepseek_api') return 'DeepSeek';
     final display = text('displayName');
     if (display.isNotEmpty) return display;
-    return agent.isEmpty ? '智能体' : agent;
+    return agent.isEmpty ? '智能体' : agentName(agent);
   }
 
-  String get label {
-    final window = text('windowLabel');
-    return switch (this['metricKind']) {
-      'credits' => '可用积分',
-      'daily_spend' => '今日消费',
-      'balance' when window.isEmpty => '余额',
-      'mcp_quota_percent' when window.isEmpty => 'MCP 额度',
-      'quota_used_percent' ||
-      'quota_remaining_percent' when window.isEmpty => '额度',
-      _ => window.isEmpty ? '用量' : window,
+  String get account {
+    final label = text('accountLabel');
+    if (label.isNotEmpty) return label;
+    return switch (text('kind')) {
+      'usage_only' => '仅用量订阅',
+      'executor' => '系统默认',
+      _ => '',
     };
   }
+
+  bool get quota =>
+      this['metricKind'] == 'quota_used_percent' ||
+      this['metricKind'] == 'mcp_quota_percent';
+
+  String get money {
+    final value = this['value'] as num;
+    final zero = this['metricKind'] == 'daily_spend' && value == 0;
+    return "${text('unit')}${zero ? '0' : value.toStringAsFixed(2)}";
+  }
+
+  DateTime? get reset => DateTime.tryParse(text('resetAt'));
 }
 
-String _date(DateTime time) => time.toLocal().toString().substring(0, 16);
+String _relative(int ms, DateTime now) {
+  final diff = Duration(milliseconds: now.millisecondsSinceEpoch - ms);
+  if (diff.inMinutes < 1) return '刚刚';
+  if (diff.inHours < 1) return '${diff.inMinutes}分钟前';
+  if (diff.inDays < 1) return '${diff.inHours}小时前';
+  return '${diff.inDays}天前';
+}
 
+String _countdown(DateTime? reset, DateTime now, {bool suffix = false}) {
+  if (reset == null) return '';
+  final minutes = (reset.difference(now).inMilliseconds / 60000).round();
+  if (minutes <= 0) return '即将重置';
+  final hours = minutes ~/ 60;
+  final time = [
+    if (hours >= 24) '${hours ~/ 24}天',
+    if (hours % 24 != 0) '${hours % 24}小时',
+    if (hours < 24 && minutes % 60 != 0) '${minutes % 60}分钟',
+  ].join(' ');
+  return suffix ? '$time后重置' : time;
+}
+
+// 与 UsageBar 一样，摘要仅使用最新的额度，详情仍可查看有数值的过期窗口。
 class _UsagePanel extends StatelessWidget {
-  const _UsagePanel(this.rows, {super.key});
+  const _UsagePanel(
+    this.rows, {
+    super.key,
+    required this.detailed,
+    required this.remaining,
+    required this.expanded,
+    required this.onToggle,
+  });
   final List<RowData> rows;
+  final bool detailed, remaining, expanded;
+  final VoidCallback onToggle;
 
   @override
   Widget build(BuildContext context) {
+    final conn = rows.first;
+    final now = DateTime.now();
+    final muted = TextStyle(
+      fontSize: 13,
+      color: PerchInk.muted.resolveFrom(context),
+    );
+    final quotas = <RowData>[],
+        credits = <RowData>[],
+        balances = <RowData>[],
+        daily = <RowData>[];
+    RowData? primary;
+    DateTime? earliest;
     var latest = 0;
     for (final row in rows) {
       final ms = row['observedAt'];
       if (ms is int && ms > latest && ms <= 8640000000000000) latest = ms;
+      // 桌面仅对额度另查状态，积分、余额和今日消费按有限数值展示。
+      final raw = row['value'];
+      if (raw is! num || !raw.isFinite) continue;
+      if (row.quota && row.usageValue != null) {
+        quotas.add(row);
+        if (row['status'] == 'fresh' &&
+            (primary == null || raw > primary.usageValue!)) {
+          primary = row;
+        }
+        final reset = row.reset;
+        if (reset != null && (earliest == null || reset.isBefore(earliest))) {
+          earliest = reset;
+        }
+      } else {
+        switch (row['metricKind']) {
+          case 'credits':
+            credits.add(row);
+          case 'balance':
+            balances.add(row);
+          case 'daily_spend':
+            daily.add(row);
+        }
+      }
     }
+    final showMetrics = detailed || expanded;
+    final reset = _countdown(earliest, now, suffix: true);
+    final label = primary?.text('windowLabel') ?? '';
+    final meta = [
+      _countdown(primary?.reset, now),
+      if (label.contains('Gemini'))
+        'Gemini'
+      else if (label.contains('Claude/GPT'))
+        'Claude/GPT',
+    ].where((s) => s.isNotEmpty).join(' ');
+    final secondary = primary?['metricKind'] == 'mcp_quota_percent'
+        ? 'MCP'
+        : credits.isNotEmpty
+        ? "${(credits.first['value'] as num).floor()} 积分"
+        : '';
     return PerchPanel(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              AgentIcon(rows.first.text('agentType')),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  rows.first.name,
-                  style: TextStyle(
-                    color: PerchInk.ink.resolveFrom(context),
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                  ),
+          Semantics(
+            expanded: expanded,
+            hint: expanded ? '收起用量详情' : '展开用量详情',
+            child: PressFeedback(
+              child: CupertinoButton(
+                padding: EdgeInsets.zero,
+                onPressed: onToggle,
+                child: Row(
+                  children: [
+                    AgentIcon(conn.text('agentType')),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: showMetrics
+                          ? Text(
+                              conn.name,
+                              style: TextStyle(
+                                color: PerchInk.ink.resolveFrom(context),
+                                fontSize: 17,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            )
+                          : _Metric(
+                              conn.name,
+                              quota: primary,
+                              remaining: remaining,
+                              secondary: secondary,
+                              compact: true,
+                              reset: meta,
+                              amount: balances.isNotEmpty
+                                  ? balances.first.money
+                                  : daily.isNotEmpty
+                                  ? '${daily.first.money} 今日'
+                                  : '--',
+                            ),
+                    ),
+                    const SizedBox(width: 8),
+                    AnimatedRotation(
+                      turns: expanded ? .25 : 0,
+                      curve: PerchMotion.spring,
+                      duration: PerchMotion.duration(context),
+                      child: Icon(
+                        CupertinoIcons.chevron_right,
+                        size: 14,
+                        color: muted.color,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
-          for (final row in rows) _Metric(row),
-          if (latest > 0) ...[
-            const SizedBox(height: 16),
-            ColoredBox(
-              color: PerchInk.rule.resolveFrom(context),
-              child: const SizedBox(width: double.infinity, height: .5),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '电脑端最近更新 ${_date(DateTime.fromMillisecondsSinceEpoch(latest))}',
-              style: TextStyle(
-                fontSize: 12,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: PerchInk.muted.resolveFrom(context),
+          if (expanded)
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (conn.account.isNotEmpty) Text(conn.account, style: muted),
+                if (latest > 0)
+                  Text('更新于 ${_relative(latest, now)}', style: muted),
+              ],
+            )
+          else if (detailed && reset.isNotEmpty)
+            Text(reset, style: muted),
+          if (showMetrics) ...[
+            for (final row in quotas)
+              _Metric(
+                row.text('windowLabel'),
+                quota: row,
+                remaining: remaining,
+                reset: expanded ? _countdown(row.reset, now, suffix: true) : '',
               ),
-            ),
+            for (final row in credits)
+              _Metric(
+                expanded ? '积分' : '',
+                amount: "可用积分 ${(row['value'] as num).floor()}",
+              ),
+            for (final row in balances)
+              _Metric(
+                expanded ? row.text('windowLabel') : '',
+                amount: row.money,
+              ),
+            if (expanded &&
+                conn['agentType'] == 'opencode_go' &&
+                balances.isEmpty) ...[
+              const _Metric('Zen 余额', amount: '不可用'),
+              Text('此用量响应中不包含余额', style: muted),
+            ],
+            for (final row in daily)
+              _Metric(expanded ? '今日消费' : '今日', amount: row.money),
           ],
         ],
       ),
@@ -233,65 +431,44 @@ class _UsagePanel extends StatelessWidget {
 }
 
 class _Metric extends StatelessWidget {
-  const _Metric(this.row);
-  final RowData row;
+  const _Metric(
+    this.label, {
+    this.amount = '',
+    this.quota,
+    this.remaining = false,
+    this.secondary = '',
+    this.reset = '',
+    this.compact = false,
+  });
+
+  final String label, amount, secondary, reset;
+  final RowData? quota;
+  final bool remaining, compact;
 
   @override
   Widget build(BuildContext context) {
-    final kind = row['metricKind'], status = row['status'];
-    final value = row.usageValue;
-    final unit = row.text('unit');
-    final quota =
-        kind == 'quota_used_percent' ||
-        kind == 'mcp_quota_percent' ||
-        kind == 'quota_remaining_percent';
-    final remaining =
-        kind == 'quota_remaining_percent' || row['direction'] == 'remaining';
-    final percent = quota ? value?.clamp(0, 100).round() : null;
-    final reset = DateTime.tryParse(row.text('resetAt'));
-    final muted = PerchInk.muted.resolveFrom(context);
-    var tone = value == null ? muted : PerchInk.ink.resolveFrom(context);
-    String amount;
-    if (value == null) {
-      amount = switch (status) {
-        'auth_required' => '需配置密钥',
-        'error' => '查询失败',
-        _ => '不可用',
-      };
-    } else if (percent != null) {
-      final used = remaining ? 100 - percent : percent;
+    final row = quota;
+    int? percent;
+    var tone = PerchInk.ink.resolveFrom(context);
+    var reading = amount;
+    if (row != null) {
+      // 精简视图先取主窗口整数值，详细视图先换算再舍入。
+      final raw = row.usageValue!;
+      final used = (compact ? raw.round() : raw).clamp(0, 100);
+      percent = (remaining ? 100 - used : used).round();
+      final pressure = remaining ? 100 - percent : percent;
       tone =
-          (used >= 90
+          (pressure >= 90
                   ? PerchInk.coral
-                  : used >= 70
+                  : pressure >= 70
                   ? PerchInk.orange
                   : PerchInk.accent)
               .resolveFrom(context);
-      amount = '${remaining ? "剩余" : "已用"} $percent%';
-    } else {
-      amount = switch (kind) {
-        'credits' => value.floor().toString(),
-        'daily_spend' when value == 0 => '${unit}0',
-        'balance' ||
-        'daily_spend' ||
-        'estimated_cost' => '$unit${value.toStringAsFixed(2)}',
-        _ => '$value$unit',
-      };
+      reading = secondary.isEmpty ? '$percent%' : '$percent% $secondary';
     }
-    final reading = Text(
-      status == 'stale' && value != null ? '$amount（已过期）' : amount,
-      key: ValueKey(amount),
-      style: TextStyle(
-        fontSize: value == null ? 15 : 17,
-        fontWeight: value == null ? FontWeight.w500 : FontWeight.w600,
-        fontFeatures: const [FontFeature.tabularFigures()],
-        color: tone,
-      ),
-    );
     return Padding(
-      // 切换窗口、指标或单位时，不沿用上一项的进度。
-      key: ValueKey((kind, row.text('windowKey'), unit, remaining)),
-      padding: const EdgeInsets.only(top: 16),
+      key: ValueKey((row?['metricKind'], row?['windowKey'])),
+      padding: EdgeInsets.only(top: compact ? 0 : 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -301,29 +478,40 @@ class _Metric extends StatelessWidget {
             spacing: 8,
             runSpacing: 4,
             children: [
-              Text(
-                row.label,
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  color: PerchInk.ink.resolveFrom(context),
+              if (label.isNotEmpty)
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: compact ? 17 : 15,
+                    fontWeight: compact ? FontWeight.w600 : FontWeight.w500,
+                    color: PerchInk.ink.resolveFrom(context),
+                  ),
+                ),
+              NumberFeedback(
+                child: Text(
+                  reading,
+                  key: ValueKey(reading),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: tone,
+                  ),
                 ),
               ),
-              if (value == null) reading else NumberFeedback(child: reading),
             ],
           ),
           if (percent != null) ...[
-            const SizedBox(height: 8),
-            PerchProgress(percent / 100, tone),
+            const SizedBox(height: 7),
+            PerchProgress(percent == 1 ? .02 : percent / 100, tone),
           ],
-          if (reset != null) ...[
+          if (reset.isNotEmpty) ...[
             const SizedBox(height: 5),
             Text(
-              '重置时间 ${_date(reset)}',
+              reset,
               style: TextStyle(
-                fontSize: 12,
-                color: muted,
-                fontFeatures: const [FontFeature.tabularFigures()],
+                fontSize: 13,
+                color: PerchInk.muted.resolveFrom(context),
               ),
             ),
           ],

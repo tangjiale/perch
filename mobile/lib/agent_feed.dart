@@ -6,10 +6,18 @@ import 'desktop.dart';
 class AgentMemory {
   String? selected;
   final drafts = <String, String>{};
+  final files = <String, RowData>{};
+  final selections = <String, RowData>{};
+  final modes = <String, String>{};
+  final queues = <String, List<RowData>>{};
   final _sending = <String, String>{};
   void clear() {
     selected = null;
     drafts.clear();
+    files.clear();
+    selections.clear();
+    modes.clear();
+    queues.clear();
     _sending.clear();
   }
 }
@@ -29,6 +37,18 @@ class AgentFeed extends ChangeNotifier {
       loaded = false,
       writing = false,
       paging = false;
+  RowData? liveProgress;
+  bool get enhanced => detail?['mobileActions'] == true;
+  RowData? get file => memory.files[selected];
+  RowData? get selection => memory.selections[selected];
+  RowData? get _selectionInput => selection == null
+      ? null
+      : {
+          for (final key in ['connection', 'model', 'effort', 'fast'])
+            if (selection!.containsKey(key)) key: selection![key],
+        };
+  String get mode => memory.modes[selected] ?? detail?['mode'] ?? 'direct';
+  List<RowData> get queue => memory.queues[selected] ?? const [];
   bool get active => detail?['runId'] != null;
   bool get canSend =>
       detail != null &&
@@ -53,6 +73,7 @@ class AgentFeed extends ChangeNotifier {
     memory.selected = id;
     messages.clear();
     detail = null;
+    liveProgress = null;
     live = writeNotice = '';
     more = paging = false;
   }
@@ -72,6 +93,7 @@ class AgentFeed extends ChangeNotifier {
       projects = [];
       conversations = [];
       detail = null;
+      liveProgress = null;
       live = '';
       if (pc.revoked) memory.clear();
       onDisconnect();
@@ -129,6 +151,8 @@ class AgentFeed extends ChangeNotifier {
                       'after': messages.last['seq'],
                   },
                   if (detail != null) 'stamp': detail!['stamp'],
+                  if (liveProgress != null)
+                    'progressStamp': detail?['progressStamp'],
                 })
                 as RowData;
         if (!_valid(version)) return;
@@ -144,14 +168,58 @@ class AgentFeed extends ChangeNotifier {
             more = data['more'] == true;
           }
           messages.addAll(batch);
-          detail = data;
-          if (data['liveText'] is String) live = data['liveText'];
-          if (!active || messages.lastOrNull?['runId'] == data['runId']) {
+          // 实时提问先于用量入库，拿到最终回复后同步补全该轮的输入和缓存。
+          if (batch.isNotEmpty) {
+            final usage = {
+              for (final row in batch)
+                if (row['role'] == 'assistant' &&
+                    row['runId'] != null &&
+                    row['usage'] != null)
+                  row['runId']: row['usage'],
+            };
+            if (usage.isNotEmpty) {
+              for (final row in messages) {
+                if (row['role'] == 'user' && usage.containsKey(row['runId'])) {
+                  row['usage'] = usage[row['runId']];
+                }
+              }
+            }
+          }
+          if (detail?['runId'] != data['runId']) {
+            liveProgress = null;
             live = '';
+          }
+          detail = data;
+          if (data['liveProgress'] is RowData) {
+            liveProgress = data['liveProgress'];
+          }
+          if (data['liveText'] is String) live = data['liveText'];
+          // 用户提问也会带有本轮 runId，只有正式回复可以替换增量。
+          if (!active ||
+              (messages.lastOrNull?['role'] == 'assistant' &&
+                  messages.lastOrNull?['runId'] == data['runId'])) {
+            live = '';
+            liveProgress = null;
           }
         }
       }
       error = '';
+      if (!older && queue.isNotEmpty && !memory._sending.containsKey(id)) {
+        // 停止、失败、等待批准或电脑抢先发言后，不把旧问题交给新一轮。
+        final expected = detail?[active ? 'runId' : 'lastRunId'];
+        final completed =
+            enhanced &&
+            detail?['runStatus'] == 'succeeded' &&
+            detail?['status'] != 'awaiting_plan_approval';
+        for (final item in queue) {
+          if (item['after'] != expected || (!active && !completed)) {
+            item['after'] = null;
+          }
+        }
+        if (canSend && !_paused && queue.first['after'] != null) {
+          unawaited(_send(queue.first, queued: true));
+        }
+      }
     } catch (e) {
       if (!_valid(version)) return;
       _lastIndex = null;
@@ -180,23 +248,158 @@ class AgentFeed extends ChangeNotifier {
     await _write('/agent/create', {'projectId': project, 'title': title});
   }
 
-  Future<void> send(String text) async {
-    if (!canSend || text.trim().isEmpty) return;
-    await _write('/agent/send', {
-      'id': selected,
-      'revision': detail!['revision'],
+  void choose(RowData? model, String mode) {
+    if (!canSend || !enhanced) return;
+    if (model == null) {
+      memory.selections.remove(selected);
+    } else {
+      memory.selections[selected!] = model;
+    }
+    memory.modes[selected!] = mode;
+    notifyListeners();
+  }
+
+  void insertDraft(String text) {
+    if (selected == null || writing) return;
+    memory.drafts[selected!] = text;
+    notifyListeners();
+  }
+
+  void editQueue(int index, {bool edit = false, bool up = false}) {
+    if (writing ||
+        memory._sending.containsKey(selected) ||
+        index < 0 ||
+        index >= queue.length) {
+      return;
+    }
+    final item = queue.removeAt(index);
+    if (up) {
+      queue.insert(index > 0 ? index - 1 : 0, item);
+    } else if (edit) {
+      final draft = memory.drafts[selected] ?? '';
+      memory.drafts[selected!] = [
+        draft,
+        item['content'],
+      ].where((s) => s.isNotEmpty).join('\n');
+    }
+    notifyListeners();
+  }
+
+  void attach(RowData? value) {
+    if (selected == null || writing || !enhanced) return;
+    if (value == null) {
+      memory.files.remove(selected);
+    } else {
+      memory.files[selected!] = value;
+    }
+    notifyListeners();
+  }
+
+  Future<void> send(String text, {bool fromComposer = true}) async {
+    if ((text.trim().isEmpty && file == null) || writing || selected == null) {
+      return;
+    }
+    final item = <String, dynamic>{
       'content': text.trim(),
+      if (fromComposer && file != null) 'file': file,
+      if (enhanced) 'mode': mode,
+      if (enhanced && selection != null) 'selection': _selectionInput,
+    };
+    if (active && enhanced && !denied && error.isEmpty && pc.connected) {
+      if (queue.length >= 10 || file != null || !fromComposer) return;
+      (memory.queues[selected!] ??= []).add({
+        ...item,
+        'after': detail!['runId'],
+      });
+      memory.drafts.remove(selected);
+      notifyListeners();
+      return;
+    }
+    if (canSend) await _send(item);
+  }
+
+  Future<void> _send(RowData item, {bool queued = false}) async {
+    final id = selected!;
+    await _write('/agent/send', {
+      ...item,
+      'id': id,
+      'revision': detail!['revision'],
       'requestId': newId(),
+    }, queued: queued);
+  }
+
+  Future<void> action(
+    String op,
+    RowData snapshot, [
+    RowData args = const {},
+  ]) async {
+    if (!enhanced ||
+        snapshot['id'] != selected ||
+        (op != 'cancel' && !canSend)) {
+      return;
+    }
+    if (op == 'cancel') {
+      for (final item in queue) {
+        item['after'] = null;
+      }
+    }
+    await _write('/agent/action', {
+      'id': selected,
+      'revision': snapshot['revision'],
+      'action': op,
+      if (op == 'cancel') 'runId': snapshot['runId'],
+      ...args,
     });
   }
 
-  Future<void> _write(String path, RowData body) async {
-    if (writing || _disposed || denied) return;
+  Future<void> approve(
+    RowData message, {
+    required bool execute,
+    required bool approved,
+  }) async {
+    if (!enhanced || !canSend || messages.lastOrNull?['id'] != message['id']) {
+      return;
+    }
+    final id = selected;
+    final confirmed = approved
+        ? detail
+        : await _write('/agent/action', {
+            'id': id,
+            'revision': detail!['revision'],
+            'action': 'approve',
+            'messageId': message['id'],
+          });
+    if (!execute ||
+        _disposed ||
+        _paused ||
+        !canSend ||
+        confirmed == null ||
+        selected != id ||
+        detail?['revision'] != confirmed['revision']) {
+      return;
+    }
+    await _send({
+      'executePlan': true,
+      'planVersion': confirmed['planVersion'],
+      'mode': 'plan_and_implement',
+      if (selection != null) 'selection': _selectionInput,
+      'content': '请严格按照上述已批准方案开始实现，并在完成后给出验证结果。',
+    });
+  }
+
+  Future<RowData?> _write(
+    String path,
+    RowData body, {
+    bool queued = false,
+  }) async {
+    if (writing || _disposed || denied || !pc.connected) return null;
     _timer?.cancel();
     _epoch++;
     // 离开底栏再回来时旧页面可能还在等回执，不能让同一草稿再次提交。
     final id = body['id'] as String?;
-    if (id != null) memory._sending[id] = body['requestId'];
+    if (id != null && path == '/agent/send') {
+      memory._sending[id] = body['requestId'];
+    }
     writing = true;
     writeNotice = '';
     notifyListeners();
@@ -204,16 +407,45 @@ class AgentFeed extends ChangeNotifier {
       final result = await pc.post(path, body) as RowData;
       if (id == null) {
         if (!_disposed) _reset(result['id'] as String);
+      } else if (path == '/agent/action') {
+        if (result['ok'] != true) throw const FormatException();
+        if (body['action'] == 'archive') {
+          memory.drafts.remove(id);
+          memory.files.remove(id);
+          memory.queues.remove(id);
+          memory.selections.remove(id);
+          memory.modes.remove(id);
+        }
       } else if (memory._sending[id] == body['requestId']) {
         if (result['runId'] is! String) throw const FormatException();
-        if (memory.drafts[id]?.trim() == body['content']) {
+        if (body['file'] != null && identical(memory.files[id], body['file'])) {
+          memory.files.remove(id);
+        }
+        if (!queued &&
+            body['executePlan'] != true &&
+            memory.drafts[id]?.trim() == body['content']) {
           memory.drafts.remove(id);
         }
+        final pending = memory.queues[id];
+        if (queued && pending != null && pending.isNotEmpty) {
+          pending.removeAt(0);
+          for (final item in pending) {
+            if (item['after'] == body['after']) item['after'] = result['runId'];
+          }
+        }
+        memory.modes.remove(id);
+        memory.selections.remove(id);
         if (!_disposed) detail?['runId'] = result['runId'];
       }
+      return result;
     } catch (e) {
-      if (_disposed) return;
       // 写入结果未知时只读取电脑状态，不自动重发。
+      if (queued && id != null && memory._sending[id] == body['requestId']) {
+        for (final item in memory.queues[id] ?? const <RowData>[]) {
+          item['after'] = null;
+        }
+      }
+      if (_disposed) return null;
       if (e is AgentRequestError && e.status == 403) {
         _fail(e);
       } else {
@@ -222,8 +454,11 @@ class AgentFeed extends ChangeNotifier {
             : '操作未确认，请先核对电脑上的会话。';
         if (!pc.connected) _fail(e);
       }
+      return null;
     } finally {
-      if (id != null && memory._sending[id] == body['requestId']) {
+      if (path == '/agent/send' &&
+          id != null &&
+          memory._sending[id] == body['requestId']) {
         memory._sending.remove(id);
       }
       if (!_disposed) {

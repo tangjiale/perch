@@ -95,7 +95,9 @@ class Editor extends StatefulWidget {
     this.item,
     this.recording = false,
     this.onStartMeeting,
+    this.onAgentDraft,
   });
+  final void Function(String id, String draft)? onAgentDraft;
   final VoidCallback? onStartMeeting;
   final bool recording;
   final Desktop pc;
@@ -484,6 +486,74 @@ class _EditorState extends State<Editor> {
           ),
         ),
       );
+  Future<void> handOffToAgent() async {
+    if (k == 3 && plan.edited) {
+      setState(() => error = '请先保存排期，再交给 Agent');
+      return;
+    }
+    if (!readyForAction()) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    bool submitted = false;
+    try {
+      final index = await widget.pc.post('/agent/index', {});
+      if (!mounted || !sameDesktop) return;
+      final projects = List<RowData>.from(index['projects']);
+      if (projects.isEmpty) {
+        setState(() => error = '请先在电脑端的 Agent Hub 添加项目。');
+        return;
+      }
+      setState(() => busy = false);
+      final project = await pick('选择项目新建会话，草稿需手动发送', {
+        for (final p in projects) p['id']: p['name'],
+      });
+      if (!mounted || project == null || !readyForAction()) return;
+      setState(() => busy = true);
+      final number = row['remoteId']?.toString() ?? '';
+      final subject =
+          '${labels[k]}${number.isEmpty ? '' : ' #$number'} · ${title.text.trim()}';
+      final text = workItemText(body.text);
+      final draft = [
+        k == 2 ? '请分析这个 BUG 的原因、修复方案和验证步骤。' : '请分析以下${labels[k]}，给出实施方案和验收要点。',
+        subject,
+        if (row['productName'] != null) '产品：${row['productName']}',
+        if (text.isNotEmpty) text,
+      ].join('\n\n');
+      // 只创建共享会话，正文作为手机草稿。用户检查并发送前不运行 Agent。
+      submitted = true;
+      final result = await widget.pc.post('/agent/create', {
+        'projectId': project,
+        'title': String.fromCharCodes(subject.runes.take(100)),
+      });
+      if (!mounted || !sameDesktop) return;
+      final id = result['id'] as String;
+      if (id.isEmpty) throw const FormatException();
+      widget.onAgentDraft!(
+        id,
+        draft.characters.length <= 12000
+            ? draft
+            : '${draft.characters.take(11950)}\n（内容过长，已截取部分正文）',
+      );
+      Navigator.pop(context, false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        final denied = e is AgentRequestError && e.status == 403;
+        uncertain = submitted && !denied;
+        error = denied
+            ? '请在电脑「移动端连接」中为这台手机开启 Agent。'
+            : uncertain
+            ? '新建结果未确认，请先在 Agent 会话列表核对。'
+            : '无法准备草稿，请检查电脑连接和工作项内容。';
+      });
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> transition(String action, String label) async {
     if (!readyForAction()) return;
     final payload = <String, dynamic>{};
@@ -905,6 +975,18 @@ class _EditorState extends State<Editor> {
               for (final segment in _segments.reversed)
                 _transcriptSegment(segment),
             ],
+            if (widget.onAgentDraft != null && widget.item != null && k >= 2)
+              CupertinoButton(
+                onPressed: unavailable ? null : handOffToAgent,
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(CupertinoIcons.sparkles, size: 18),
+                    SizedBox(width: 7),
+                    Flexible(child: Text('交给 Agent Hub')),
+                  ],
+                ),
+              ),
             if (canDelete)
               CupertinoButton(
                 onPressed: unavailable ? null : () => commit(true),

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -144,11 +146,17 @@ class AppUpdates extends ChangeNotifier {
   bool get isIos => _ios;
   String get label => version.isEmpty ? '版本与更新' : '栖点 $version · 构建 $build';
   bool get showNotice => release != null && dismissed != release!.version;
+  bool _altStoreAvailable = false;
+  bool get showAltStoreOption =>
+      _ios &&
+      _altStoreAvailable &&
+      iosInstaller != 'altstore' &&
+      release != null;
+
   bool get supportsIosOnlineUpdate {
     if (!_ios || release == null) return false;
     switch (iosInstaller) {
       case 'livecontainer':
-        return release!.manifestUrl != null;
       case 'livecontainer_secondary':
       case 'livecontainer_external':
       case 'sidestore':
@@ -165,6 +173,8 @@ class AppUpdates extends ChangeNotifier {
       return ready ? '分享 IPA' : '下载并分享 IPA';
     }
     switch (iosInstaller) {
+      case 'livecontainer':
+        return ready ? '继续在 LiveContainer 中安装' : '下载并更新';
       case 'sidestore':
         return '在 SideStore 中在线更新';
       case 'altstore':
@@ -213,6 +223,7 @@ class AppUpdates extends ChangeNotifier {
         if (_closed) return;
         version = info!['version']!;
         build = info['build']!;
+        _altStoreAvailable = info['altStoreAvailable'] == 'true';
         iosInstaller = info['iosInstaller'] ?? 'share';
         _refresh();
       }
@@ -259,35 +270,46 @@ class AppUpdates extends ChangeNotifier {
     _refresh();
   }
 
+  Future<void> openAltStore(bool Function() canOpen) async {
+    if (busy || _closed || !showAltStoreOption || !canOpen()) return;
+    busy = true;
+    try {
+      await _openUpdater(release!, mode: 'altstore');
+    } finally {
+      _finish();
+    }
+  }
+
+  Future<void> _openUpdater(Release item, {required String mode}) async {
+    message = '正在打开安装器…';
+    _refresh();
+    try {
+      await _channel
+          .invokeMethod<String>('open_updater', {
+            'mode': mode,
+            'ipaUrl': item.url.toString(),
+          })
+          .timeout(const Duration(seconds: 10));
+      message = mode.startsWith('livecontainer')
+          ? '请在 LiveContainer 中确认替换现有「栖点」，请勿卸载。'
+          : '请在安装器中确认覆盖安装「栖点」';
+    } catch (_) {
+      message = '无法打开安装器，请使用下方的分享 IPA 备用入口';
+    }
+  }
+
   Future<void> update(
     bool Function() canOpen, {
     bool forceShare = false,
   }) async {
     final item = release;
     if (busy || item == null || _closed) return;
-    if (_ios && !forceShare && supportsIosOnlineUpdate) {
-      if (_closed || !canOpen()) return;
+    final online = _ios && !forceShare && supportsIosOnlineUpdate;
+    if (online && !canOpen()) return;
+    if (online && iosInstaller != 'livecontainer') {
       busy = true;
-      message = '正在唤起安装器…';
-      _refresh();
       try {
-        await _channel.invokeMethod<String>('open_updater', {
-          'mode': iosInstaller,
-          'ipaUrl': item.url.toString(),
-          if (item.manifestUrl != null)
-            'manifestUrl': item.manifestUrl.toString(),
-        });
-        message = iosInstaller == 'livecontainer'
-            ? '请在 LiveContainer 弹窗点击确定，下载完成后选择替换现有『栖点』即可保留数据更新'
-            : iosInstaller == 'sidestore'
-            ? '已唤起 SideStore，请确认覆盖安装『栖点』'
-            : iosInstaller == 'altstore'
-            ? '已唤起 AltStore，请确认覆盖安装『栖点』'
-            : '已唤起 LiveContainer，下载完成后选择替换现有『栖点』即可保留数据更新';
-      } on PlatformException catch (e) {
-        message = e.message ?? '无法打开安装器，请改用复制订阅源或手动分享 IPA';
-      } catch (_) {
-        message = '无法打开安装器，请改用复制订阅源或手动分享 IPA';
+        await _openUpdater(item, mode: iosInstaller);
       } finally {
         _finish();
       }
@@ -333,6 +355,10 @@ class AppUpdates extends ChangeNotifier {
       message = '已下载，点击继续';
       // 用户离开页面、切到后台或开始录音后，不主动弹出安装器。
       if (_closed || !canOpen()) return;
+      if (online) {
+        await _openUpdater(item, mode: iosInstaller);
+        return;
+      }
       final result = await _channel.invokeMethod<String>('install', {
         'version': item.version,
       });
@@ -422,25 +448,15 @@ class UpdatePage extends StatelessWidget {
                       if (item.notes.isNotEmpty)
                         Padding(
                           padding: const EdgeInsets.symmetric(vertical: 14),
-                          child: Text(
-                            item.notes,
-                            style: const TextStyle(fontSize: 15),
-                          ),
+                          child: _ReleaseNotes(item.notes),
                         ),
                       if (u.isIos)
                         Text(
-                          u.supportsIosOnlineUpdate
-                              ? (u.iosInstaller == 'livecontainer' ||
-                                        u.iosInstaller ==
-                                            'livecontainer_secondary' ||
-                                        u.iosInstaller ==
-                                            'livecontainer_external'
-                                    ? '点击在线更新后将跳转 LiveContainer 自动下载，完成后选择替换现有『栖点』即可保留数据。请勿卸载栖点。'
-                                    : '点击在线更新后将唤起安装器自动下载并覆盖安装，请勿卸载栖点。')
-                              : u.iosInstaller == 'livecontainer' &&
-                                    item.manifestUrl == null
-                              ? '当前正式版暂未附带在线更新清单（manifest.plist）。下个正式版起支持一键在线更新，本次可先复制订阅源或手动分享 IPA。'
-                              : '此 IPA 未签名。可复制订阅源添加到 LiveContainer「源」或 AltStore，也可下载后分享至 LiveContainer / Mac 重新签名覆盖安装。请勿卸载栖点。',
+                          u.iosInstaller == 'livecontainer'
+                              ? '栖点将从 GitHub 下载并校验安装包。请在 LiveContainer 弹窗中点「确定」，再选择替换现有「栖点」。请勿卸载。'
+                              : u.supportsIosOnlineUpdate
+                              ? '安装器将下载更新，请确认替换现有「栖点」。请勿卸载。'
+                              : '此 IPA 未签名，下载后可分享至 LiveContainer 或重新签名覆盖安装。请勿卸载。',
                         ),
                     ],
                   ),
@@ -463,6 +479,11 @@ class UpdatePage extends StatelessWidget {
                     child: Text(u.primaryActionLabel),
                   ),
                 ),
+                if (u.showAltStoreOption)
+                  CupertinoButton(
+                    onPressed: u.busy ? null : () => u.openAltStore(canOpen),
+                    child: const Text('在 AltStore 中在线更新'),
+                  ),
                 if (u.supportsIosOnlineUpdate)
                   CupertinoButton(
                     onPressed: u.busy
@@ -477,7 +498,7 @@ class UpdatePage extends StatelessWidget {
                               forceShare: true,
                             );
                           },
-                    child: const Text('下载并分享 IPA（手动备用）'),
+                    child: Text(u.ready ? '分享已下载的 IPA' : '下载并分享 IPA（手动备用）'),
                   ),
               ],
               if (u.isIos)
@@ -495,4 +516,47 @@ class UpdatePage extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _ReleaseNotes extends StatelessWidget {
+  const _ReleaseNotes(this.notes);
+  final String notes;
+
+  @override
+  Widget build(BuildContext context) {
+    final ink = PerchInk.ink.resolveFrom(context);
+    final heading = TextStyle(
+      color: ink,
+      fontSize: 17,
+      fontWeight: FontWeight.w600,
+    );
+    final body = TextStyle(color: ink, fontSize: 15, height: 1.5);
+    return MarkdownBody(
+      data: notes,
+      styleSheetTheme: MarkdownStyleSheetBaseTheme.cupertino,
+      styleSheet: MarkdownStyleSheet(
+        h1: heading.copyWith(fontSize: 20),
+        h2: heading,
+        h3: heading,
+        p: body,
+        listBullet: body,
+        listIndent: 20,
+        blockSpacing: 10,
+        a: TextStyle(color: PerchInk.accent.resolveFrom(context)),
+      ),
+      imageBuilder: (_, _, alt) => Text(alt ?? '[图片]'),
+      onTapLink: (_, link, _) async {
+        final uri = Uri.tryParse(link ?? '');
+        if (uri == null ||
+            uri.scheme != 'https' ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty) {
+          return;
+        }
+        try {
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } catch (_) {}
+      },
+    );
+  }
 }

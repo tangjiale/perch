@@ -1,8 +1,15 @@
-//! 手机只提交会话、正文和已读版本。路径、执行器、模型及审批策略由电脑决定。
+//! 仅允许已授权设备操作已有项目。模型、附件及工具权限以电脑记录为准。
+mod actions;
+mod files;
+#[cfg(test)]
+mod tests;
+mod timeline;
 use super::*;
 use crate::agent_hub::{self, context::mask_secrets, store, types::*, AgentHubManager};
+use actions::turn;
 use rusqlite::{params, OptionalExtension};
 use tauri::Emitter;
+use timeline::chat;
 
 const DENIED: &str = "agent-disabled";
 const PAGE: usize = 50;
@@ -41,14 +48,13 @@ fn usage(db: &Store) -> Result<Value, String> {
     use agent_hub::path_probe::{binary_name_for_agent, resolve_binary};
 
     // 与 UsageBar 一致，按连接判断是否有有效值，保留入选连接的所有窗口。
-    let candidates =
-        {
-            let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
-            let mut query = conn
-                .prepare(
-                    "SELECT c.id,c.display_name,c.agent_type,c.kind,c.binary_path,
+    let candidates = {
+        let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
+        let mut query = conn
+            .prepare(
+                "SELECT c.id,c.display_name,c.agent_type,c.kind,c.binary_path,
                     s.metric_kind,s.window_key,s.window_label,s.value,s.unit,s.direction,
-                    s.reset_at,s.source_kind,s.confidence,s.status,s.observed_at
+                    s.reset_at,s.source_kind,s.confidence,s.status,s.observed_at,c.account_label
              FROM agent_hub_connections c
              JOIN agent_hub_usage_snapshots s ON s.connection_id=c.id
              WHERE c.enabled=1 AND c.visible_in_bar=1
@@ -58,15 +64,16 @@ fn usage(db: &Store) -> Result<Value, String> {
                    AND v.status NOT IN ('unavailable','auth_required','error')
                )
              ORDER BY c.sort_order,c.id,s.window_key",
-                )
-                .map_err(|_| UNAVAILABLE)?;
-            let result = query.query_map([f64::MAX], |r| {
+            )
+            .map_err(|_| UNAVAILABLE)?;
+        let result = query.query_map([f64::MAX], |r| {
             let id: String = r.get(0)?;
             let agent: String = r.get(2)?;
             let kind: String = r.get(3)?;
             let path: Option<String> = r.get(4)?;
             let row = json!({
-                "connectionId":id,"displayName":r.get::<_,String>(1)?,"agentType":agent,
+                "connectionId":id,"displayName":mask_secrets(&r.get::<_,String>(1)?),"agentType":agent,
+                "kind":kind, "accountLabel":r.get::<_,Option<String>>(16)?.as_deref().map(mask_secrets),
                 "metricKind":r.get::<_,String>(5)?,"windowKey":r.get::<_,String>(6)?,
                 "windowLabel":r.get::<_,String>(7)?,"value":r.get::<_,Option<f64>>(8)?,
                 "unit":r.get::<_,String>(9)?,"direction":r.get::<_,String>(10)?,
@@ -76,10 +83,10 @@ fn usage(db: &Store) -> Result<Value, String> {
             });
             Ok((id, agent, kind, path, row))
         }).map_err(|_| UNAVAILABLE)?;
-            result
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| UNAVAILABLE)?
-        };
+        result
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| UNAVAILABLE)?
+    };
     // 释放数据库锁后，每个执行器只探测一次路径。
     let mut rows = Vec::new();
     let mut previous = None;
@@ -108,71 +115,6 @@ fn conversation(db: &Store, body: &Value) -> Result<AgentHubConversation, String
     Ok(c)
 }
 
-fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Result<Value, String> {
-    let c = conversation(db, body)?;
-    let before = body["before"].as_i64().unwrap_or(i64::MAX);
-    let after = body["after"].as_i64().unwrap_or(0);
-    let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
-    // 与桌面回复一致，优先显示这一次实际使用的模型，旧会话只读取元数据中的模型字段。
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id,m.seq,m.role,m.content,m.message_kind,
-                COALESCE(NULLIF(m.agent_type,''),r.agent_type),m.created_at,m.run_id,
-                COALESCE(NULLIF(r.actual_model,''), NULLIF(r.requested_model,''),
-                  CASE WHEN json_valid(m.metadata_json) THEN
-                    CASE WHEN json_type(m.metadata_json,'$.model')='text'
-                         THEN json_extract(m.metadata_json,'$.model') END END)
-           FROM agent_hub_messages m LEFT JOIN agent_hub_runs r
-             ON r.id=m.run_id AND r.conversation_id=m.conversation_id
-          WHERE m.conversation_id=?1 AND m.seq>?2 AND m.seq<?3
-          ORDER BY m.seq DESC LIMIT ?4",
-        )
-        .map_err(|_| UNAVAILABLE)?;
-    let mut rows = stmt
-        .query_map(params![c.id, after, before, PAGE + 1], |r| {
-            Ok(json!({
-                "id":r.get::<_,String>(0)?, "seq":r.get::<_,i64>(1)?, "role":r.get::<_,String>(2)?,
-                "content":mask_secrets(&r.get::<_,String>(3)?), "kind":r.get::<_,String>(4)?,
-                "agentType":r.get::<_,Option<String>>(5)?, "createdAt":r.get::<_,i64>(6)?,
-                "runId":r.get::<_,Option<String>>(7)?,
-                "model":r.get::<_,Option<String>>(8)?.map(|name|mask_secrets(&name))
-            }))
-        })
-        .map_err(|_| UNAVAILABLE)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| UNAVAILABLE)?;
-    let more = rows.len() > PAGE;
-    rows.truncate(PAGE);
-    rows.reverse();
-    let (run, _, text) = manager.live_snapshot(&c.id);
-    let last = conn
-        .query_row(
-            "SELECT status, agent_type, COALESCE(NULLIF(actual_model,''),requested_model)
-           FROM agent_hub_runs WHERE conversation_id=?1 AND (?2 IS NULL OR id=?2)
-           ORDER BY started_at DESC,id DESC LIMIT 1",
-            params![c.id, run],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|_| UNAVAILABLE)?;
-    let (status, agent, model) = last.unwrap_or_default();
-    let live = mask_secrets(&text);
-    let stamp = digest(&live);
-    Ok(
-        json!({"id":c.id,"title":mask_secrets(&c.title),"revision":c.revision,"messages":rows,"more":more,
-        "status":c.status,"model":c.active_model_id,"connection":c.active_connection_id,
-        "runId":run,"runStatus":status,"stamp":stamp,
-        "runAgentType":agent,"runModel":model.map(|name|mask_secrets(&name)),
-        "liveText":(body["stamp"].as_str()!=Some(&stamp)).then_some(live)}),
-    )
-}
-
 fn create(db: &Store, body: &Value) -> Result<Value, String> {
     let project = store::get_project(db, crate::data::text(body, "projectId"))?;
     let title = crate::data::text(body, "title").trim();
@@ -190,84 +132,30 @@ fn create(db: &Store, body: &Value) -> Result<Value, String> {
         prefs.default_model_id.as_deref(),
         prefs.default_effort.as_deref(),
         Some(prefs.default_fast_mode),
-        None,
-        None,
-        None,
-        None,
-        None,
+        prefs.default_exec_connection_id.as_deref(),
+        prefs.default_exec_model_id.as_deref(),
+        prefs.default_exec_effort.as_deref(),
+        Some(prefs.default_exec_fast_mode),
+        Some(false),
     )?;
     Ok(json!({"id":c.id}))
 }
 
-fn turn(db: &Store, body: &Value) -> Result<AgentHubSendInput, String> {
-    let c = conversation(db, body)?;
-    let content = crate::data::text(body, "content").trim();
-    let request =
-        uuid::Uuid::parse_str(crate::data::text(body, "requestId")).map_err(|_| "invalid")?;
-    if content.is_empty() || content.len() > 65536 || body["revision"].as_i64() != Some(c.revision)
-    {
+fn ensure_new_request(db: &Store, request: &str) -> Result<(), String> {
+    let seen: bool = db
+        .conn
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_hub_runs WHERE dispatch_key=?1)",
+            [request],
+            |r| r.get(0),
+        )
+        .map_err(|_| UNAVAILABLE)?;
+    if seen {
         return Err("conflict".into());
     }
-    let prefs = store::read_usage_preferences(db);
-    let connections = store::list_connections(db)?;
-    let preferred = c
-        .active_connection_id
-        .as_ref()
-        .or(prefs.default_connection_id.as_ref());
-    let target = connections
-        .iter()
-        .find(|v| {
-            v.enabled
-                && match preferred {
-                    Some(id) => &v.id == id,
-                    None => v.kind == "executor" && v.resolved_path.is_some(),
-                }
-        })
-        .ok_or("no-agent")?;
-    let executor = if target.kind == "usage_only" {
-        connections
-            .iter()
-            .find(|v| v.enabled && Some(&v.id) == target.host_connection_id.as_ref())
-            .ok_or("no-agent")?
-    } else {
-        target
-    };
-    if executor.resolved_path.is_none() {
-        return Err("no-agent".into());
-    }
-    let defaults = c.active_connection_id.is_none();
-    Ok(AgentHubSendInput {
-        conversation_id: c.id,
-        client_request_id: format!("mobile:{request}"),
-        content: content.to_owned(),
-        mode: None,
-        permission_mode: None,
-        connection_id: target.id.clone(),
-        model_id: if defaults {
-            prefs.default_model_id
-        } else {
-            c.active_model_id
-        },
-        effort: if defaults {
-            prefs.default_effort
-        } else {
-            c.active_effort
-        },
-        fast_mode: Some(if defaults {
-            prefs.default_fast_mode
-        } else {
-            c.active_fast_mode
-        }),
-        stage: Some(
-            if c.mode == "direct" {
-                "implementing"
-            } else {
-                "planning"
-            }
-            .into(),
-        ),
-        attachments: vec![],
-    })
+    Ok(())
 }
 
 pub(super) fn dispatch<R: tauri::Runtime>(
@@ -278,6 +166,49 @@ pub(super) fn dispatch<R: tauri::Runtime>(
     body: &Value,
 ) -> Result<Value, String> {
     let manager = app.state::<AgentHubManager>();
+    if path == "/agent/overview" {
+        // Git 和原生会话统计可能调用本地工具，不能在持有服务锁时执行。
+        let (c, bindings, runs, messages, connections) = http::with_service(app, stop, |s, db| {
+            if !s.identity.agent_allowed(token) {
+                return Err(DENIED.into());
+            }
+            let c = conversation(db, body)?;
+            Ok((
+                c.clone(),
+                store::list_bindings(db, &c.id)?,
+                store::list_runs(db, &c.id)?,
+                store::list_messages(db, &c.id)?,
+                store::list_connections(db)?,
+            ))
+        })?;
+        let stats = agent_hub::session_tokens::compute_conversation_token_stats(
+            &c.id,
+            &bindings,
+            &runs,
+            &messages,
+            &connections,
+            |binding, binary| {
+                let agent = connections.iter().find(|v| v.id == binding.connection_id)?;
+                agent_hub::session_tokens::fetch_native_session_usage(
+                    &agent.agent_type,
+                    &binding.native_session_id,
+                    binary,
+                )
+            },
+        );
+        let git = agent_hub::context::capture_git_snapshot(std::path::Path::new(&c.workspace_path));
+        return http::with_service(app, stop, |s, db| {
+            if !s.identity.agent_allowed(token) {
+                return Err(DENIED.into());
+            }
+            if conversation(db, body)?.workspace_path != c.workspace_path {
+                return Err("conflict".into());
+            }
+            Ok(
+                json!({"stats":stats,"branch":git.branch,"isGit":git.is_git,"files":git.files,"additions":git.total_additions,"deletions":git.total_deletions}),
+            )
+        });
+    }
     if path != "/agent/send" {
         let result = http::with_service(app, stop, |s, db| {
             if !s.identity.agent_allowed(token) {
@@ -285,14 +216,24 @@ pub(super) fn dispatch<R: tauri::Runtime>(
             }
             match path {
                 "/agent/index" => index(db),
+                "/agent/image" => files::image(db, body),
+                "/agent/models" => actions::models(db),
+                "/agent/action" => actions::action(db, &manager, body),
                 "/agent/chat" => chat(db, &manager, body),
                 "/agent/usage" => usage(db),
                 "/agent/create" => create(db, body),
                 _ => Err("invalid".into()),
             }
         })?;
-        if path == "/agent/create" {
-            let _ = app.emit("agent-hub-conversations-changed", ());
+        if matches!(path, "/agent/create" | "/agent/action") {
+            let _ = app.emit(
+                "agent-hub-conversations-changed",
+                if path == "/agent/create" {
+                    &result["id"]
+                } else {
+                    &body["id"]
+                },
+            );
         }
         return Ok(result);
     }
@@ -300,8 +241,22 @@ pub(super) fn dispatch<R: tauri::Runtime>(
         if !s.identity.agent_allowed(token) {
             return Err(DENIED.into());
         }
-        turn(db, body)
+        let mut input = turn(db, body)?;
+        if let Some(file) = body.get("file") {
+            if manager
+                .active_run_id_for_conversation(&input.conversation_id)
+                .is_some()
+            {
+                return Err("conflict".into());
+            }
+            ensure_new_request(db, &input.client_request_id)?;
+            input
+                .attachments
+                .push(files::attachment(db, &input.conversation_id, file)?);
+        }
+        Ok(input)
     })?;
+    let target = input.connection_id.clone();
     let request = input.client_request_id.clone();
     let id = input.conversation_id.clone();
     let run = agent_hub::start_turn(app.clone(), input, |db| {
@@ -322,20 +277,10 @@ pub(super) fn dispatch<R: tauri::Runtime>(
         {
             return Err("conflict".into());
         }
-        let seen: bool = db
-            .conn
-            .lock()
-            .map_err(|_| UNAVAILABLE)?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_hub_runs WHERE dispatch_key=?1)",
-                [&request],
-                |r| r.get(0),
-            )
-            .map_err(|_| UNAVAILABLE)?;
-        if seen {
-            return Err("conflict".into());
+        if actions::available(&store::list_connections(db)?, &target).is_none() {
+            return Err("no-agent".into());
         }
-        Ok(())
+        ensure_new_request(db, &request)
     })?;
     Ok(json!({"runId":run}))
 }
@@ -390,6 +335,9 @@ fn mobile_usage_matches_status_bar() {
         .map(|r| r["connectionId"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["quota", "cli", "cli"]);
+    assert_eq!(result[0]["kind"], "usage_only");
+    assert_eq!(result[1]["kind"], "executor");
+    assert!(result[1].get("resolvedPath").is_none());
     db.conn
         .lock()
         .unwrap()

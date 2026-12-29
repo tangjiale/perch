@@ -32,7 +32,7 @@ class _PC extends Desktop {
         'pinned': false,
       },
   ];
-  RowData? next;
+  RowData? next, actionReply;
   Completer<RowData>? pending, reply;
   @override
   Future<dynamic> post(String path, RowData body) async {
@@ -49,6 +49,19 @@ class _PC extends Desktop {
           ],
           'conversations': items,
         };
+      case '/agent/models':
+        return <RowData>[
+          {
+            'agentType': 'codex',
+            'connection': 'codex',
+            'model': 'm',
+            'label': '测试模型',
+            'efforts': ['low', 'high'],
+            'supportsFast': true,
+          },
+        ];
+      case '/agent/action':
+        return actionReply ?? <String, dynamic>{'ok': true};
       case '/agent/create':
         final title = body['title'];
         items.insert(0, {
@@ -351,4 +364,316 @@ void main() {
     expect(feed.messages.map((v) => v['seq']), [0, 1, 2, 3]);
     expect(feed.canSend, isTrue);
   });
+
+  test('带同轮标识的提问不遮挡流式内容，成功后只提交一次排队消息', () async {
+    final pc = _PC()
+      ..next = {
+        'mobileActions': true,
+        'runId': 'first',
+        'liveText': '增量',
+        'liveProgress': <String, dynamic>{'activity': '检查中'},
+        'messages': <RowData>[
+          {'id': 'u', 'seq': 1, 'role': 'user', 'runId': 'first'},
+        ],
+      };
+    final feed = AgentFeed(pc, AgentMemory(), () {});
+    addTearDown(feed.dispose);
+    await feed.refresh();
+    expect(feed.live, '增量');
+    pc.next = {'mobileActions': true, 'runId': 'first', 'liveProgress': null};
+    await feed.refresh();
+    expect(feed.liveProgress?['activity'], '检查中');
+    await feed.send('继续');
+    await feed.send('第二条');
+    feed.editQueue(1, up: true);
+    expect(feed.queue.first['content'], '第二条');
+    feed.editQueue(1, edit: true);
+    expect(feed.memory.drafts[feed.selected], '继续');
+    pc.next = {
+      'mobileActions': true,
+      'lastRunId': 'first',
+      'runStatus': 'succeeded',
+      'messages': <RowData>[
+        {
+          'id': 'a',
+          'runId': 'first',
+          'role': 'assistant',
+          'seq': 2,
+          'usage': {'input': 82},
+        },
+      ],
+    };
+    await feed.refresh();
+    await Future<void>.delayed(Duration.zero);
+    await feed.refresh();
+    expect(feed.queue, isEmpty);
+    expect(feed.messages.first['usage']['input'], 82);
+    final sent = pc.calls.singleWhere((c) => c.$1 == '/agent/send').$2;
+    expect(sent['content'], '第二条');
+    expect(sent['after'], 'first');
+  });
+
+  for (final scenario in ['cancel', 'other', 'unknown', 'approval']) {
+    test('排队遇到 $scenario 后保留待核对消息，不随下一轮重发', () async {
+      final pc = _PC()..next = {'mobileActions': true, 'runId': 'first'};
+      final feed = AgentFeed(pc, AgentMemory(), () {});
+      addTearDown(feed.dispose);
+      await feed.refresh();
+      await feed.send('待核对消息');
+      if (scenario == 'cancel') {
+        await feed.action('cancel', feed.detail!);
+        expect(
+          pc.calls.singleWhere((c) => c.$1 == '/agent/action').$2['runId'],
+          'first',
+        );
+      }
+      pc.fail = scenario == 'unknown';
+      pc.next = {
+        'mobileActions': true,
+        'lastRunId': scenario == 'other' ? 'other' : 'first',
+        'runStatus': 'succeeded',
+        if (scenario == 'approval') 'status': 'awaiting_plan_approval',
+      };
+      await feed.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(feed.queue.single['after'], isNull);
+      pc.fail = false;
+      pc.next = {
+        'mobileActions': true,
+        'lastRunId': 'r',
+        'runStatus': 'succeeded',
+      };
+      await feed.send('手动新消息');
+      await feed.refresh();
+      expect(feed.queue.single['content'], '待核对消息');
+      expect(
+        pc.calls.where(
+          (c) => c.$1 == '/agent/send' && c.$2['content'] == '待核对消息',
+        ),
+        hasLength(scenario == 'unknown' ? 1 : 0),
+      );
+    });
+  }
+
+  testWidgets('深色窄屏显示执行步骤，切换规划模型和快速模式只发送允许字段', (t) async {
+    await t.binding.setSurfaceSize(const Size(320, 680));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final pc = _PC()
+      ..next = {
+        'mobileActions': true,
+        'mode': 'direct',
+        'permissionMode': 'default',
+        'messages': <RowData>[
+          {
+            'id': 'a',
+            'seq': 2,
+            'createdAt': 100,
+            'role': 'assistant',
+            'agentType': 'codex',
+            'content': '完成',
+            'startedAt': 1,
+            'endedAt': 2010,
+            'thinking': '过程摘要',
+            'usage': <String, dynamic>{
+              'total': 345,
+              'input': 300,
+              'cached': 150,
+              'output': 45,
+            },
+            'progress': <String, dynamic>{
+              'steps': <RowData>[
+                {'name': '检查文件', 'phase': 'completed'},
+              ],
+            },
+          },
+        ],
+      };
+    await t.pumpWidget(
+      CupertinoApp(
+        theme: const CupertinoThemeData(brightness: Brightness.dark),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.3),
+            disableAnimations: true,
+          ),
+          child: child!,
+        ),
+        home: CupertinoPageScaffold(
+          child: AgentHubPage(
+            pc: pc,
+            memory: AgentMemory(),
+            onDisconnect: () {},
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.tap(find.textContaining('1 步'));
+    await t.pumpAndSettle();
+    expect(find.text('检查文件'), findsOneWidget);
+    expect(find.text('过程摘要'), findsOneWidget);
+    await t.tap(find.byIcon(CupertinoIcons.slider_horizontal_3));
+    await t.pumpAndSettle();
+    await t.tap(find.text('先规划'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('测试模型'));
+    await t.pumpAndSettle();
+    await t.tap(find.byType(CupertinoSwitch));
+    await t.pumpAndSettle();
+    await t.tap(find.text('完成'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(CupertinoTextField), '分析一下');
+    await t.pump();
+    await t.tap(find.byIcon(CupertinoIcons.arrow_up_circle_fill));
+    await t.pumpAndSettle();
+    final body = pc.calls.singleWhere((c) => c.$1 == '/agent/send').$2;
+    expect(body['mode'], 'plan_only');
+    expect(body.containsKey('permissionMode'), isFalse);
+    expect(body['selection'], {
+      'model': 'm',
+      'connection': 'codex',
+      'effort': 'high',
+      'fast': true,
+    });
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('BUG 只创建会话并提取可见正文，不发起执行', (t) async {
+    final pc = _PC();
+    String? created, prompt;
+    final item = {
+      ...blank(2),
+      'title': '登录失败',
+      'revision': 1,
+      'steps':
+          '<p>第一步</p><script>private-script</script><p>第二步</p><img src="https://example.invalid/private-url" />',
+    };
+    await t.pumpWidget(
+      CupertinoApp(
+        home: Builder(
+          builder: (ctx) => CupertinoButton(
+            onPressed: () => Navigator.push(
+              ctx,
+              CupertinoPageRoute<bool>(
+                builder: (_) => Editor(
+                  pc: pc,
+                  k: 2,
+                  item: item,
+                  onAgentDraft: (id, text) {
+                    created = id;
+                    prompt = text;
+                  },
+                ),
+              ),
+            ),
+            child: const Text('详情'),
+          ),
+        ),
+      ),
+    );
+    await t.tap(find.text('详情'));
+    await t.pumpAndSettle();
+    await t.ensureVisible(find.text('交给 Agent Hub'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('交给 Agent Hub'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('测试项目'));
+    await t.pumpAndSettle();
+    expect(created, 'BUG · 登录失败');
+    expect(prompt, contains('第一步\n第二步'));
+    expect(prompt, isNot(contains('private-')));
+    expect(pc.calls.where((e) => e.$1 == '/agent/send'), isEmpty);
+    expect(pc.calls.singleWhere((e) => e.$1 == '/agent/create').$2, {
+      'projectId': 'p',
+      'title': 'BUG · 登录失败',
+    });
+  });
+
+  testWidgets('结构化多选回答不附加输入框的草稿或文件', (t) async {
+    final pc = _PC()
+      ..next = {
+        'mobileActions': true,
+        'messages': <RowData>[
+          {
+            'id': 'a',
+            'seq': 2,
+            'createdAt': 100,
+            'role': 'assistant',
+            'agentType': 'codex',
+            'content': '选择要检查的端',
+            'progress': <String, dynamic>{
+              'questions': <RowData>[
+                {
+                  'title': '要覆盖哪些平台？',
+                  'multi': true,
+                  'options': <RowData>[
+                    {'label': '安卓', 'description': '适配安卓'},
+                    {'label': '苹果', 'recommended': true},
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      };
+    final memory = AgentMemory()
+      ..drafts['手机上问答'] = '未完成的草稿'
+      ..files['手机上问答'] = {'name': '未提交.txt', 'bytes': 'YWJj'};
+    await t.pumpWidget(
+      CupertinoApp(
+        home: CupertinoPageScaffold(
+          child: AgentHubPage(pc: pc, memory: memory, onDisconnect: () {}),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.text('推荐'), findsOneWidget);
+    expect(find.text('适配安卓'), findsOneWidget);
+    for (final label in ['安卓', '苹果', '提交回答']) {
+      await t.ensureVisible(find.text(label));
+      await t.tap(find.text(label));
+      await t.pumpAndSettle();
+    }
+    final body = pc.calls.singleWhere((c) => c.$1 == '/agent/send').$2;
+    expect(body['content'], contains('安卓'));
+    expect(body['content'], contains('苹果'));
+    expect(body.containsKey('file'), isFalse);
+    expect(memory.files['手机上问答'], isNotNull);
+    expect(memory.drafts['手机上问答'], '未完成的草稿');
+    await t.pumpWidget(const SizedBox());
+  });
+
+  for (final changed in [true, false]) {
+    test('批准后${changed ? '会话变更就停止' : '按电脑确认的方案版本交接'}', () async {
+      final pc = _PC()
+        ..next = {
+          'mobileActions': true,
+          'mode': 'plan_and_implement',
+          'messages': <RowData>[
+            {'id': 'plan', 'role': 'assistant', 'kind': 'plan', 'seq': 8},
+          ],
+        };
+      final feed = AgentFeed(pc, AgentMemory(), () {});
+      addTearDown(feed.dispose);
+      await feed.refresh();
+      pc.actionReply = {'ok': true, 'revision': 9, 'planVersion': 2};
+      pc.next = {
+        'mobileActions': true,
+        'revision': changed ? 10 : 9,
+        'planVersion': 2,
+      };
+      await feed.approve(feed.messages.last, execute: true, approved: false);
+      final approve = pc.calls.singleWhere((c) => c.$1 == '/agent/action').$2;
+      expect(approve['messageId'], 'plan');
+      expect(approve['revision'], 8);
+      final sent = pc.calls.where((c) => c.$1 == '/agent/send');
+      if (changed) {
+        expect(sent, isEmpty);
+      } else {
+        expect(sent.single.$2['planVersion'], 2);
+        expect(sent.single.$2['executePlan'], true);
+        expect(sent.single.$2['revision'], 9);
+      }
+    });
+  }
 }

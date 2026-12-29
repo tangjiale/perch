@@ -3,6 +3,7 @@ import AVFAudio
 import AudioToolbox
 import Flutter
 import UIKit
+import UniformTypeIdentifiers
 
 // 每场录音单独持有收尾凭证，过期回调不能释放下一场的后台时间。
 @MainActor
@@ -48,8 +49,9 @@ private enum PerchIosUpdater {
   }()
 
   static func detectInstaller() -> String {
-    if inLiveContainer {
-      let selector = NSSelectorFromString("lcAppUrlScheme")
+    // 宿主可能在进程启动后才设置环境变量，ProcessInfo 的快照会漏掉它。
+    let selector = NSSelectorFromString("lcAppUrlScheme")
+    if getenv("LC_HOME_PATH") != nil || UserDefaults.responds(to: selector) {
       if UserDefaults.responds(to: selector),
          let scheme = UserDefaults.perform(selector)?.takeUnretainedValue() as? String,
          !scheme.isEmpty,
@@ -88,18 +90,20 @@ private enum PerchIosUpdater {
     return true
   }
 
-  static func buildTargetURL(mode: String, ipaUrl: String, manifestUrl: String?) -> URL? {
+  static func buildTargetURL(mode: String, ipaUrl: String) -> URL? {
     guard isValidReleaseAsset(ipaUrl, suffix: ".ipa") else { return nil }
     switch mode {
     case "livecontainer":
-      guard let manifestUrl,
-            isValidReleaseAsset(manifestUrl, suffix: ".plist"),
-            let encodedManifest = encodeQueryValue(manifestUrl) else {
-        return nil
-      }
+      // 主容器运行来宾时会拦截 install。通过内联清单让宿主重启后读取已校验的本地包。
+      guard detectInstaller() == "livecontainer",
+            let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+      let file = cache.appendingPathComponent("updates/Perch.ipa")
+      guard FileManager.default.isReadableFile(atPath: file.path) else { return nil }
+      let plist = ["items": [["assets": [["kind": "software-package", "url": file.absoluteString]]]]]
+      guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0),
+            let encodedManifest = encodeQueryValue("data:application/octet-stream;base64," + data.base64EncodedString()) else { return nil }
       let itms = "itms-services://?action=download-manifest&url=\(encodedManifest)"
-      let base64 = Data(itms.utf8).base64EncodedString()
-      guard let encodedBase64 = encodeQueryValue(base64) else { return nil }
+      guard let encodedBase64 = encodeQueryValue(Data(itms.utf8).base64EncodedString()) else { return nil }
       return URL(string: "livecontainer://open-web-page?url=\(encodedBase64)")
     case "livecontainer_secondary", "livecontainer_external":
       guard let encodedIpa = encodeQueryValue(ipaUrl) else { return nil }
@@ -220,8 +224,49 @@ private final class PCMInput {
   }
 }
 
+private final class AgentDocumentPicker: NSObject, UIDocumentPickerDelegate {
+  private var pending: FlutterResult?
+
+  func pick(_ result: @escaping FlutterResult) {
+    guard pending == nil, let scene = UIApplication.shared.connectedScenes
+      .compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
+      let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController,
+      root.presentedViewController == nil else {
+        result(FlutterError(code: "busy", message: "暂时无法选择文件", details: nil))
+        return
+    }
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+    pending = result
+    picker.delegate = self
+    root.present(picker, animated: true)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    pending?(nil)
+    pending = nil
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard let result = pending else { return }
+    pending = nil
+    guard let url = urls.first else { result(nil); return }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let limit = 20 * 1024 * 1024
+      guard let file = try? FileHandle(forReadingFrom: url),
+            let bytes = try? file.read(upToCount: limit + 1), !bytes.isEmpty, bytes.count <= limit else {
+        DispatchQueue.main.async { result(FlutterError(code: "file", message: "请选择 20 MB 以内的非空文件", details: nil)) }
+        return
+      }
+      DispatchQueue.main.async {
+        result(["name": url.lastPathComponent, "bytes": FlutterStandardTypedData(bytes: bytes)])
+      }
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let agentPicker = AgentDocumentPicker()
   private var recorder: FlutterMethodChannel?
   private var recording: RecordingRun?
   private var pcm: PCMInput?
@@ -229,6 +274,11 @@ private final class PCMInput {
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
+    FlutterMethodChannel(name: "perch/agent-files", binaryMessenger: messenger)
+      .setMethodCallHandler { [agentPicker] call, result in
+        guard call.method == "pick" else { result(FlutterMethodNotImplemented); return }
+        agentPicker.pick(result)
+      }
     let updates = FlutterMethodChannel(name: "perch/update", binaryMessenger: messenger)
     updates.setMethodCallHandler { call, result in
       switch call.method {
@@ -236,6 +286,7 @@ private final class PCMInput {
         let info = Bundle.main.infoDictionary
         result(["version": info?["CFBundleShortVersionString"] as? String ?? "",
                 "build": info?["CFBundleVersion"] as? String ?? "",
+                "altStoreAvailable": UIApplication.shared.canOpenURL(URL(string: "altstore://")!) ? "true" : "false",
                 "iosInstaller": PerchIosUpdater.detectInstaller()])
       case "open_updater":
         guard let args = call.arguments as? [String: Any],
@@ -243,8 +294,7 @@ private final class PCMInput {
               let ipaUrl = args["ipaUrl"] as? String,
               let target = PerchIosUpdater.buildTargetURL(
                 mode: mode,
-                ipaUrl: ipaUrl,
-                manifestUrl: args["manifestUrl"] as? String
+                ipaUrl: ipaUrl
               ) else {
           result(FlutterError(code: "open_updater", message: "更新地址无效，请改用复制订阅源或手动分享 IPA", details: nil))
           return

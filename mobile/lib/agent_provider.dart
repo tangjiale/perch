@@ -3,7 +3,7 @@ import 'package:flutter/cupertino.dart';
 import 'perch_ui.dart';
 
 // 与 PC 的 agent-hub/ProviderIcons.tsx 共用品牌映射。PNG 从同目录 SVG 导出，保留蒙版和滤镜。
-const Map<String, (String, String?)> _providers = {
+const _providers = {
   'codex': ('Codex', 'codex'),
   'claude': ('Claude Code', 'claude'),
   'antigravity': ('Antigravity', 'antigravity'),
@@ -12,11 +12,11 @@ const Map<String, (String, String?)> _providers = {
   'opencode_go': ('OpenCode Go', 'opencode'),
   'dsh': ('DSH Harness', 'deepseek'),
   'deepseek_api': ('DeepSeek API', 'deepseek'),
-  'kimi': ('Kimi Code', null),
-  'pi': ('Pi', null),
+  'kimi': ('Kimi Code', 'kimi'),
+  'pi': ('Pi', 'pi'),
   'glm_coding_plan': ('GLM Coding Plan', 'glm'),
-  'minimax': ('MiniMax', null),
-  'zcode': ('ZCode', 'glm'),
+  'minimax': ('MiniMax', 'minimax'),
+  'zcode': ('zcode', 'glm'),
 };
 
 String agentName(String? type) {
@@ -32,10 +32,13 @@ class AgentIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final icon = _providers[type?.trim().toLowerCase()]?.$2;
     if (icon == null) {
-      return const ColorGlyph(
-        CupertinoIcons.sparkles,
-        PerchInk.accent,
-        size: 34,
+      return SizedBox.square(
+        dimension: 34,
+        child: Icon(
+          CupertinoIcons.circle,
+          color: PerchInk.ink.resolveFrom(context),
+          size: 16,
+        ),
       );
     }
     return Container(

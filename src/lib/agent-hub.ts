@@ -1636,9 +1636,9 @@ export function detectMessageHandoff(params: {
   const isModelChanged = Boolean(
     fromModel && toModel && fromModel.toLowerCase() !== toModel.toLowerCase(),
   );
-  const isExplicitHandoff = currentRun?.handoff?.mode === "handoff";
 
-  if (!isPlanToExec && !isConnChanged && !isModelChanged && !isExplicitHandoff) {
+  // 未实际切换 Agent 或模型时不显示交接提示，避免出现「从 A 交接至 A」
+  if (!isConnChanged && !isModelChanged) {
     return null;
   }
 
@@ -1655,18 +1655,24 @@ export function detectMessageHandoff(params: {
     modelDisplayMap,
   );
 
+  if (
+    fromAgentType === toAgentType &&
+    fromLabel.toLowerCase() === toLabel.toLowerCase()
+  ) {
+    return null;
+  }
+
   const hasPlan = Boolean(currentRun?.handoff?.hasAcceptedPlan);
   const planVer =
     typeof currentRun?.handoff?.acceptedPlanVersion === "number"
       ? currentRun.handoff.acceptedPlanVersion
       : 0;
 
-  let reason = "跨模型接力 · 已同步上下文";
-  if (isPlanToExec) {
-    reason = hasPlan && planVer > 0 ? `协作实现 · 已附带批准方案 v${planVer}` : "协作实现";
-  } else if (!isConnChanged && !isModelChanged && isExplicitHandoff) {
-    reason = "重新同步上下文接力";
-  }
+  const reason = isPlanToExec
+    ? hasPlan && planVer > 0
+      ? `协作实现 · 已附带批准方案 v${planVer}`
+      : "协作实现"
+    : "跨模型接力 · 已同步上下文";
 
   return {
     fromAgentType,

@@ -684,6 +684,73 @@ describe("agent-hub helpers", () => {
       modelDisplayMap: displayMap,
     });
     expect(sameModelNotice).toBeNull();
+
+    // 同模型「规划 -> 协作实现」与显式 handoff 模式也不应显示「从 A 交接至 A」
+    const sameModelPlanToExec = detectMessageHandoff({
+      currentRun: {
+        ...nextRun,
+        id: "r4",
+        connectionId: "codex",
+        agentType: "codex",
+        stage: "implementing",
+        requestedModel: "gpt-6.3-astra",
+        handoff: { mode: "handoff", hasAcceptedPlan: true, acceptedPlanVersion: 3 },
+      },
+      prevRun: {
+        ...prevRun,
+        connectionId: "codex",
+        agentType: "codex",
+        stage: "planning",
+        requestedModel: "gpt-6.3-astra",
+      },
+      currentMsg: {
+        connectionId: "codex",
+        agentType: "codex",
+        messageKind: "text",
+        metadata: { stage: "implementing", model: "gpt-6.3-astra" },
+      },
+      prevAssistantMsg: {
+        connectionId: "codex",
+        agentType: "codex",
+        messageKind: "plan",
+        metadata: { stage: "planning", model: "gpt-6.3-astra" },
+      },
+      modelDisplayMap: displayMap,
+    });
+    expect(sameModelPlanToExec).toBeNull();
+
+    const sameModelExplicitHandoff = detectMessageHandoff({
+      currentRun: {
+        ...nextRun,
+        id: "r5",
+        connectionId: "codex",
+        agentType: "codex",
+        stage: "implementing",
+        requestedModel: "gpt-6.3-astra",
+        handoff: { mode: "handoff" },
+      },
+      prevRun: {
+        ...prevRun,
+        connectionId: "codex",
+        agentType: "codex",
+        stage: "implementing",
+        requestedModel: "gpt-6.3-astra",
+      },
+      currentMsg: {
+        connectionId: "codex",
+        agentType: "codex",
+        messageKind: "text",
+        metadata: { model: "gpt-6.3-astra" },
+      },
+      prevAssistantMsg: {
+        connectionId: "codex",
+        agentType: "codex",
+        messageKind: "text",
+        metadata: { model: "gpt-6.3-astra" },
+      },
+      modelDisplayMap: displayMap,
+    });
+    expect(sameModelExplicitHandoff).toBeNull();
   });
 
   it("aggregateRunToolSteps 按 toolId 合并开始/更新/完成并保留最佳名称与耗时", () => {

@@ -39,6 +39,25 @@ void main() {
         'title': '联调对话',
       });
       expect(created['id'], isNotEmpty);
+      final blank = await pc.post('/agent/chat', {'id': created['id']});
+      final pin = {
+        'id': created['id'],
+        'revision': blank['revision'],
+        'action': 'pin',
+        'pinned': true,
+      };
+      await pc.post('/agent/action', pin);
+      await expectLater(
+        pc.post('/agent/action', pin),
+        throwsA(isA<AgentRequestError>()),
+      );
+      expect(
+        (await pc.post('/agent/chat', {'id': created['id']}))['pinned'],
+        true,
+      );
+      final choices = await pc.post('/agent/models', {});
+      expect(choices.single['label'], '测试模型');
+      expect(choices.single['binaryPath'], isNull);
       final id = index['conversations'].single['id'];
       final detail = await pc.post('/agent/chat', {'id': id});
       expect(detail['messages'].first['content'], '电脑提问');
@@ -48,8 +67,24 @@ void main() {
         'id': id,
         'revision': detail['revision'],
         'content': '联调问题',
+        'selection': {
+          'connection': 'claude',
+          'model': 'test-requested',
+          'effort': 'high',
+        },
+        'file': {
+          'name': '测试.png',
+          'bytes': base64Encode([137, 80, 78, 71, 13, 10, 26, 10]),
+        },
         'requestId': newId(),
       };
+      await expectLater(
+        pc.post('/agent/send', {
+          ...request,
+          'selection': {'connection': 'claude', 'model': 'unknown'},
+        }),
+        throwsA(isA<AgentRequestError>()),
+      );
       final reply = await pc.post('/agent/send', request);
       expect(reply['runId'], isNotEmpty);
       var sawStream = false;
@@ -72,6 +107,31 @@ void main() {
         '联调问题',
         '模拟回复',
       ]);
+      expect(result['messages'].last['usage']['total'], 68);
+      final overview = await pc.post('/agent/overview', {'id': id});
+      expect(overview['stats']['byAgent'], isNotEmpty);
+      expect(overview['files'], isList);
+      expect(overview['workspacePath'], isNull);
+      await expectLater(
+        pc.post('/agent/send', {
+          ...request,
+          'revision': result['revision'],
+          'requestId': newId(),
+          'after': 'previous-run',
+        }),
+        throwsA(
+          isA<AgentRequestError>().having((e) => e.status, 'status', 409),
+        ),
+      );
+      final user = result['messages'][2];
+      final file = user['attachments'].single;
+      expect(file['path'], isNull);
+      final image = await pc.post('/agent/image', {
+        'id': id,
+        'messageId': user['id'],
+        'attachment': file['id'],
+      });
+      expect(image['bytes'], request['file']['bytes']);
       final incremental = await pc.post('/agent/chat', {
         'id': id,
         'after': result['messages'][2]['seq'],

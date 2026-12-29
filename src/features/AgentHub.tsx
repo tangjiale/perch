@@ -979,6 +979,16 @@ export default function AgentHub({ notify }: Props) {
     el.style.height = `${Math.min(180, Math.max(42, el.scrollHeight))}px`;
   }, [input, detail?.conversation.id]);
 
+  const onMobileChange = useEffectEvent(async (id: string) => {
+    const list = await refreshConversations();
+    if (id !== selectedIdRef.current) return;
+    if (list.some((c) => c.id === id)) {
+      await loadDetail(id);
+    } else {
+      setSelectedId(list.find((c) => !c.archived)?.id || "");
+    }
+  });
+
   const onConversationsChanged = useEffectEvent(() => {
     void refreshConversations().catch((e) => notify(String(e)));
   });
@@ -1243,9 +1253,9 @@ export default function AgentHub({ notify }: Props) {
       "agent-hub-event",
       ({ payload }) => onStreamEvent(payload),
     );
-    const unsubList = subscribeNative<void>(
+    const unsubList = subscribeNative<string>(
       "agent-hub-conversations-changed",
-      () => onConversationsChanged(),
+      ({ payload }) => void onMobileChange(payload).catch((e) => notify(String(e))),
     );
     return () => {
       unsubStream();

@@ -704,11 +704,16 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     }
     editing = true;
     bool startMeeting = false;
+    String? agentConversation, agentDraft;
     final editor = CupertinoPageRoute<bool>(
       builder: (_) => Editor(
         pc: pc,
         k: k,
         item: item,
+        onAgentDraft: (id, draft) {
+          agentConversation = id;
+          agentDraft = draft;
+        },
         recording: rec.active,
         onStartMeeting: k == 1 && !rec.active
             ? () => startMeeting = true
@@ -719,6 +724,12 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     if (startMeeting) await editor.completed;
     editing = false;
     if (!mounted) return;
+    if (agentConversation != null && owner == pc.owner && pc.connected) {
+      agentMemory.selected = agentConversation;
+      agentMemory.drafts[agentConversation!] = agentDraft!;
+      selectPage(agent);
+      return;
+    }
     if (startMeeting && owner == pc.owner && item != null) {
       await record(item);
       return;
