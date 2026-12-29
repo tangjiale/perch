@@ -11,7 +11,9 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  Film,
   FolderOpen,
+  Globe,
   KeyRound,
   Network,
   Plus,
@@ -28,6 +30,8 @@ import {
 import EnvironmentTool from "./EnvironmentTool";
 import ExchangeRateTool from "./ExchangeRateTool";
 import PromptOptimizer from "./PromptOptimizer";
+import VideoDownloaderTool from "./VideoDownloaderTool";
+import HttpClientTool from "./http-client/HttpClientTool";
 import Modal from "../components/Modal";
 import GlassSelect from "../components/GlassSelect";
 import { api, native } from "../lib/api";
@@ -73,7 +77,7 @@ export default function Tools({
   const pathname = useLocation().pathname;
   const kind = pathname.split("/")[2];
   return (
-    <section className="tools-page">
+    <section className={kind === "http-client" ? "tools-page is-http-client" : "tools-page"}>
       {kind && (
         <header className={kind === "natapp" ? "tools-heading natapp-tool-heading" : "tools-heading"}>
           <button
@@ -84,6 +88,8 @@ export default function Tools({
             <ArrowLeft size={18} />
           </button>
           {kind === "environment" && <h1>环境变量</h1>}
+          {kind === "video-downloader" && <h1>视频链接下载</h1>}
+          {kind === "http-client" && <h1>HTTP API 调试</h1>}
           {kind === "natapp" && (
             <>
               <a
@@ -119,6 +125,10 @@ export default function Tools({
         <ExchangeRateTool key={`${info.workspaceId}:${info.dataRoot}`} info={info} notify={notify} />
       ) : kind === "prompts" ? (
         <PromptOptimizer key={`${info.workspaceId}:${info.dataRoot}`} notify={notify} />
+      ) : kind === "video-downloader" ? (
+        <VideoDownloaderTool key={`${info.workspaceId}:${info.dataRoot}`} info={info} notify={notify} />
+      ) : kind === "http-client" ? (
+        <HttpClientTool key={`${info.workspaceId}:${info.dataRoot}`} notify={notify} />
       ) : (
         <div className="tool-grid">
           <button className="tool-card" onClick={() => navigate("/tools/environment")}>
@@ -156,6 +166,18 @@ export default function Tools({
             <span className="tool-icon"><ArrowLeftRight size={25} /></span>
             <h2>汇率转换</h2>
             <p>查询最新参考汇率，一个金额同时换算多种货币。</p>
+            <span className="tool-card-link">打开工具 →</span>
+          </button>
+          <button className="tool-card" onClick={() => navigate("/tools/video-downloader")}>
+            <span className="tool-icon"><Film size={25} /></span>
+            <h2>视频链接下载</h2>
+            <p>粘贴分享文案或链接，解析并下载抖音、B站、小红书、YouTube 等视频或音频。</p>
+            <span className="tool-card-link">打开工具 →</span>
+          </button>
+          <button className="tool-card" onClick={() => navigate("/tools/http-client")}>
+            <span className="tool-icon"><Globe size={25} /></span>
+            <h2>HTTP API 调试</h2>
+            <p>原生发送 HTTP 请求（无 CORS 限制），管理集合、环境、历史、断言与代码生成。</p>
             <span className="tool-card-link">打开工具 →</span>
           </button>
         </div>

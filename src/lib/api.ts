@@ -34,6 +34,25 @@ import type {
   AgentHubUsagePreferences,
   AgentHubUsageSnapshot,
 } from "./agent-hub";
+import type {
+  VideoDownloadRequest,
+  VideoDownloaderEnv,
+  VideoParseResult,
+  VideoPreviewFrameRequest,
+  VideoPreviewFrameResult,
+} from "./video-downloader";
+import type {
+  HttpCollection,
+  HttpCollectionInput,
+  HttpEnvironment,
+  HttpEnvironmentInput,
+  HttpImportPayload,
+  HttpSavedRequest,
+  HttpSavedRequestInput,
+  HttpSendInput,
+  HttpSendResult,
+  HttpWorkspaceState,
+} from "./http-client";
 export const native = isTauri();
 export const appVersion = version;
 export const emptySnapshot: Snapshot = {
@@ -518,4 +537,45 @@ export const api = {
       title,
       contextMd,
     }),
+  videoDownloaderEnv: () =>
+    command<VideoDownloaderEnv>("video_downloader_env"),
+  videoDownloaderInstallEngine: () =>
+    command<VideoDownloaderEnv>("video_downloader_install_engine"),
+  videoDownloaderParse: (url: string, cookiesBrowser?: string) =>
+    command<VideoParseResult>("video_downloader_parse", { url, cookiesBrowser }),
+  videoDownloaderStart: (request: VideoDownloadRequest) =>
+    command<void>("video_downloader_start", { request }),
+  videoDownloaderCancel: (taskId: string) =>
+    command<boolean>("video_downloader_cancel", { taskId }),
+  videoDownloaderOpenPath: (path: string, reveal: boolean) =>
+    command<void>("video_downloader_open_path", { path, reveal }),
+  videoDownloaderPreviewFrame: (request: VideoPreviewFrameRequest) =>
+    command<VideoPreviewFrameResult>("video_downloader_preview_frame", { request }),
+  httpClientLoad: () => command<HttpWorkspaceState>("http_client_load"),
+  httpClientSend: (input: HttpSendInput) =>
+    command<HttpSendResult>("http_client_send", { input }),
+  httpClientCancel: (requestId: string) =>
+    command<boolean>("http_client_cancel", { requestId }),
+  httpClientSaveCollection: (input: HttpCollectionInput) =>
+    command<HttpCollection>("http_client_save_collection", { input }),
+  httpClientDeleteCollection: (id: string, revision: number) =>
+    command<void>("http_client_delete_collection", { id, revision }),
+  httpClientSaveRequest: (input: HttpSavedRequestInput) =>
+    command<HttpSavedRequest>("http_client_save_request", { input }),
+  httpClientDeleteRequest: (id: string, revision: number) =>
+    command<void>("http_client_delete_request", { id, revision }),
+  httpClientSaveEnvironment: (input: HttpEnvironmentInput) =>
+    command<HttpEnvironment>("http_client_save_environment", { input }),
+  httpClientDeleteEnvironment: (id: string, revision: number) =>
+    command<void>("http_client_delete_environment", { id, revision }),
+  httpClientToggleHistoryStar: (id: string) =>
+    command<boolean>("http_client_toggle_history_star", { id }),
+  httpClientDeleteHistory: (id: string) =>
+    command<void>("http_client_delete_history", { id }),
+  httpClientClearHistory: (includeStarred: boolean) =>
+    command<void>("http_client_clear_history", { includeStarred }),
+  httpClientImportCollections: (payload: HttpImportPayload) =>
+    command<HttpWorkspaceState>("http_client_import_collections", { payload }),
+  httpClientSaveResponseFile: (path: string, content: string) =>
+    command<void>("http_client_save_response_file", { path, content }),
 };

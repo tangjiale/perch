@@ -14,6 +14,7 @@ mod data;
 mod dingtalk_calendar;
 mod environment;
 mod exchange_rates;
+mod http_client;
 mod image_actions;
 mod integrations;
 mod knowledge;
@@ -43,6 +44,7 @@ pub mod storage;
 mod streaming;
 mod task_reminders;
 mod tray;
+mod video_downloader;
 mod updater;
 mod website_icon;
 mod zentao;
@@ -219,6 +221,8 @@ pub fn run() {
         .manage(app_credentials::EmbeddedManager::default())
         .manage(mcp_server::McpServerManager::default())
         .manage(agent_hub::AgentHubManager::default())
+        .manage(video_downloader::VideoDownloaderManager::default())
+        .manage(http_client::HttpClientManager::default())
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("desktop-interaction")
                 // 在文档加载前覆盖所有 frame，不放宽邮件 iframe 的沙箱限制。
@@ -277,6 +281,27 @@ pub fn run() {
             assignment_notifications::assignment_notification_read,
             assignment_notifications::assignment_notification_read_entity,
             exchange_rates::get_exchange_rates,
+            video_downloader::video_downloader_env,
+            video_downloader::video_downloader_install_engine,
+            video_downloader::video_downloader_parse,
+            video_downloader::video_downloader_start,
+            video_downloader::video_downloader_cancel,
+            video_downloader::video_downloader_open_path,
+            video_downloader::video_downloader_preview_frame,
+            http_client::http_client_load,
+            http_client::http_client_send,
+            http_client::http_client_cancel,
+            http_client::http_client_save_collection,
+            http_client::http_client_delete_collection,
+            http_client::http_client_save_request,
+            http_client::http_client_delete_request,
+            http_client::http_client_save_environment,
+            http_client::http_client_delete_environment,
+            http_client::http_client_toggle_history_star,
+            http_client::http_client_delete_history,
+            http_client::http_client_clear_history,
+            http_client::http_client_import_collections,
+            http_client::http_client_save_response_file,
             mobile::mobile_control,
             workspace_snapshot,
             task_page,
@@ -549,6 +574,8 @@ pub fn run() {
                 app.state::<natapp::NatappManager>().shutdown();
                 app.state::<mcp_server::McpServerManager>().shutdown();
                 app.state::<agent_hub::AgentHubManager>().shutdown_all();
+                app.state::<video_downloader::VideoDownloaderManager>().shutdown();
+                app.state::<http_client::HttpClientManager>().shutdown();
             }
             tray::on_run_event(app, event);
         });
