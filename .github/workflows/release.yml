@@ -59,7 +59,7 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon
-            runner: '["self-hosted", "macOS", "ARM64", "perch-release"]'
+            runner: '["macos-26"]'
             target: aarch64-apple-darwin
             bundles: app,dmg
           - label: Windows x64
