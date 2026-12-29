@@ -1014,13 +1014,6 @@ export default function Bugs({
                         historyEntries={historyEntries}
                         fetchHistory={fetchHistory}
                       />
-                      <BugCopyButton
-                        key={edit.id}
-                        bug={edit}
-                        baseUrl={baseUrl}
-                        historyEntries={historyEntries}
-                        fetchHistory={fetchHistory}
-                      />
                     </>
                   );
                 })()}

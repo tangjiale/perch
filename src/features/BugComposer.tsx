@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Trash2 } from "lucide-react";
-import BugCopyButton from "./BugCopyButton";
 import GlassSelect from "../components/GlassSelect";
 import Modal from "../components/Modal";
 import TaskRichTextEditor from "../components/TaskRichTextEditor";
@@ -288,7 +287,6 @@ export default function BugComposer({ workspaceId, projects, bug, onClose, onSav
           />
         </section>
         <footer className="bugs-detail-footer">
-          {bug && <BugCopyButton bug={{ ...bug, title: draft.title, steps: draft.steps }} />}
           {bug && bug.revision !== undefined && (
             <button type="button" className="danger" disabled={locked} onClick={() => setDeleteConfirmOpen(true)}>
               <Trash2 size={15} />
