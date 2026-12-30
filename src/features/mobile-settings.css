@@ -76,12 +76,37 @@
   box-shadow: none;
 }
 .mobile-options small { margin-top: 1px; font-weight: 400; }
-.mobile-device { overflow-wrap: anywhere; min-width: 0; }
+.mobile-devices .mobile-line { flex-wrap: wrap; }
+.mobile-devices .mobile-actions { margin-left: auto; }
+.mobile-device { flex: 1 1 270px; overflow-wrap: anywhere; min-width: 0; }
 .mobile-device svg { color: var(--muted); flex-shrink: 0; }
+.mobile-device-details, .mobile-device-heading bdi { min-width: 0; }
+.mobile-device-heading, .mobile-device-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+.mobile-activity {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mobile-activity.active { color: var(--command); font-weight: 600; }
 .mobile-device p { margin-top: 1px; font-variant-numeric: tabular-nums; }
+.mobile-device p.mobile-device-meta { display: flex; }
 .mobile-approval { padding: 14px; }
-.mobile-approval strong { display: flex; align-items: center; overflow-wrap: anywhere; }
+.mobile-approval > strong { display: flex; align-items: center; overflow-wrap: anywhere; }
 .mobile-approval svg { margin-right: 6px; flex-shrink: 0; }
+.mobile-pairing-dialog p { overflow-wrap: anywhere; line-height: 1.55; }
+.mobile-pairing-dialog p + p, .mobile-approval p.mobile-replacement { margin-top: 8px; }
+.mobile-pairing-dialog .mobile-replacement, .mobile-approval .mobile-replacement {
+  padding: 8px 10px;
+  border-radius: var(--lg-radius-control);
+  border: 1px solid var(--lg-border);
+  background: var(--lg-card-bg);
+  color: inherit;
+}
 .mobile-approval .mobile-actions, .mobile-generate { margin-top: 14px; flex-wrap: wrap; }
 .mobile-qr { margin-top: 14px; }
 .mobile-qr canvas:not([hidden]) {

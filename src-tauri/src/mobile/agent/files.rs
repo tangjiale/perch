@@ -1,32 +1,10 @@
 use super::*;
 use crate::data::text;
+use agent_hub::attachments::{attachment_dir, message_file};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 const MAX_FILE: usize = 20 * 1024 * 1024;
-
-// 受管目录的每一级都必须在实际数据目录下，不能通过符号链接切换到其他会话。
-fn attachment_dir(db: &Store, conversation: &str, create: bool) -> Result<PathBuf, String> {
-    let mut dir = db.root.canonicalize().map_err(|_| UNAVAILABLE)?;
-    let folder = agent_hub::sanitize_attachment_filename(conversation);
-    if folder == "." || folder == ".." || folder.is_empty() {
-        return Err("invalid".into());
-    }
-    for part in ["attachments", "agent-hub", folder.as_str()] {
-        dir.push(part);
-        if create {
-            match std::fs::create_dir(&dir) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(_) => return Err(UNAVAILABLE.into()),
-            }
-        }
-        if dir.canonicalize().map_err(|_| "missing")? != dir || !dir.is_dir() {
-            return Err("invalid".into());
-        }
-    }
-    Ok(dir)
-}
 
 pub(super) fn attachment(
     db: &Store,
@@ -59,20 +37,22 @@ pub(super) fn attachment(
 
 pub(super) fn image(db: &Store, body: &Value) -> Result<Value, String> {
     let c = conversation(db, body)?;
-    let (content,raw)=db.conn.lock().map_err(|_|UNAVAILABLE)?.query_row(
-        "SELECT content,metadata_json FROM agent_hub_messages WHERE conversation_id=?1 AND id=?2",
-        params![c.id,text(body,"messageId")],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))
-    ).map_err(|_|"missing")?;
-    // 手机不能指定电脑文件路径。只解析该条消息里已有的图片和本会话的受管附件。
+    if body.get("attachment").is_some() {
+        let file = message_file(db, &c.id, text(body, "messageId"), text(body, "attachment"))?;
+        return image_bytes(file);
+    }
+    let content: String = db
+        .conn
+        .lock()
+        .map_err(|_| UNAVAILABLE)?
+        .query_row(
+            "SELECT content FROM agent_hub_messages WHERE conversation_id=?1 AND id=?2",
+            params![c.id, text(body, "messageId")],
+            |r| r.get(0),
+        )
+        .map_err(|_| "missing")?;
     let mut roots: Vec<_> = attachment_dir(db, &c.id, false).ok().into_iter().collect();
-    let path = if let Some(id) = body["attachment"].as_str() {
-        let meta = serde_json::from_str::<Value>(&raw).map_err(|_| "invalid")?;
-        let att = meta["attachments"]
-            .as_array()
-            .and_then(|list| list.iter().find(|a| a["id"] == id && a["isImage"] == true))
-            .ok_or("missing")?;
-        PathBuf::from(text(att, "path"))
-    } else {
+    let path = {
         let src = text(body, "source");
         if src.is_empty()
             || src.len() > 4096
@@ -105,6 +85,10 @@ pub(super) fn image(db: &Store, body: &Value) -> Result<Value, String> {
             (file.starts_with(root) && file.is_file()).then_some(file)
         })
         .ok_or("missing")?;
+    image_bytes(allowed)
+}
+
+fn image_bytes(allowed: PathBuf) -> Result<Value, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(allowed)
         .map_err(|_| "missing")?
@@ -115,4 +99,95 @@ pub(super) fn image(db: &Store, body: &Value) -> Result<Value, String> {
         return Err("invalid".into());
     }
     Ok(json!({"bytes":STANDARD.encode(bytes)}))
+}
+
+// 分段传输，避免大附件的编码与 JSON 解析长期占用服务锁。每段都重新经过设备授权。
+pub(super) fn read_chunk(db: &Store, body: &Value) -> Result<Value, String> {
+    let c = conversation(db, body)?;
+    let path = message_file(db, &c.id, text(body, "messageId"), text(body, "attachment"))?;
+    let offset = body["offset"].as_u64().ok_or("invalid")?;
+    let mut file = std::fs::File::open(path).map_err(|_| "missing")?;
+    let size = file.metadata().map_err(|_| "missing")?.len();
+    if size > MAX_FILE as u64 || offset > size {
+        return Err("invalid".into());
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(|_| "invalid")?;
+    let mut bytes = vec![0; (size - offset).min(1024 * 1024) as usize];
+    file.read_exact(&mut bytes).map_err(|_| "missing")?;
+    Ok(json!({"bytes":STANDARD.encode(bytes), "size":size, "offset":offset}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_attachment_is_scoped_to_message_and_read_in_chunks() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::open_at(temp.path().join("state")).unwrap();
+        let project =
+            store::upsert_project(&db, temp.path().to_str().unwrap(), Some("文件"), None).unwrap();
+        let create_chat = || {
+            super::super::create(&db, &json!({"projectId":project.id,"title":"附件测试"})).unwrap()
+                ["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let id = create_chat();
+        let data = vec![23; 1024 * 1024 + 5];
+        let file = attachment(
+            &db,
+            &id,
+            &json!({"name":"说明.pdf","bytes":STANDARD.encode(&data)}),
+        )
+        .unwrap();
+        let add = |role| {
+            store::append_message(
+                &db,
+                &id,
+                role,
+                None,
+                None,
+                None,
+                "附件",
+                "text",
+                json!({"attachments":[file]}),
+            )
+            .unwrap()
+        };
+        let msg = add("user");
+        let request = |conv: &str, message: &str, file_id: &str, offset: u64| {
+            read_chunk(
+                &db,
+                &json!({"id":conv,"messageId":message,"attachment":file_id,"offset":offset}),
+            )
+        };
+        let chunk = |offset| request(&id, &msg.id, &file.id, offset);
+        let first = chunk(0).unwrap();
+        assert_eq!(first["size"], data.len());
+        assert_eq!(first["bytes"], STANDARD.encode(&data[..1024 * 1024]));
+        assert!(!first.to_string().contains(&file.path));
+        assert_eq!(
+            chunk(1024 * 1024).unwrap()["bytes"],
+            STANDARD.encode([23; 5])
+        );
+        assert!(chunk(data.len() as u64 + 1).is_err());
+        assert!(request(&create_chat(), &msg.id, &file.id, 0).is_err());
+        assert!(request(&id, &add("assistant").id, &file.id, 0).is_err());
+        assert!(request(&id, &msg.id, "../other", 0).is_err());
+        assert!(image(
+            &db,
+            &json!({"id":id,"messageId":msg.id,"attachment":file.id})
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            let other = temp.path().join("other");
+            std::fs::rename(&file.path, &other).unwrap();
+            assert!(chunk(0).is_err());
+            std::os::unix::fs::symlink(other, &file.path).unwrap();
+            assert!(chunk(0).is_err());
+        }
+    }
 }

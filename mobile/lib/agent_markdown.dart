@@ -8,6 +8,13 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'perch_ui.dart';
 
+const _mono = TextStyle(
+  fontFamily: 'monospace',
+  fontFamilyFallback: ['Menlo', 'Courier', 'Roboto Mono'],
+  fontSize: 14,
+  height: 1.55,
+);
+
 class AgentMarkdown extends StatelessWidget {
   const AgentMarkdown(this.text, {super.key, this.imageBuilder});
 
@@ -59,10 +66,10 @@ class AgentMarkdown extends StatelessWidget {
           listBullet: body,
           strong: const TextStyle(fontWeight: FontWeight.w700),
           a: TextStyle(color: accent, decoration: TextDecoration.underline),
-          code: TextStyle(
+          // 保留原生行内文本流，长路径可以换行，链接中的代码仍能点击。
+          code: _mono.copyWith(
             color: ink,
-            fontFamily: 'monospace',
-            fontSize: 14,
+            fontWeight: FontWeight.w500,
             backgroundColor: ink.withValues(
               alpha: PerchInk.dark(context) ? .1 : .065,
             ),
@@ -226,7 +233,7 @@ class _ImageElementBuilder extends MarkdownElementBuilder {
 }
 
 class _PreBuilder extends MarkdownElementBuilder {
-  static final _language = RegExp(r'language-([a-zA-Z0-9_+-]+)');
+  static final _language = RegExp(r'language-([a-zA-Z0-9_+#.-]+)');
 
   @override
   Widget visitElementAfterWithContext(
@@ -253,38 +260,11 @@ class _CodeBlock extends StatefulWidget {
 }
 
 class _CodeBlockState extends State<_CodeBlock> {
-  Timer? reset;
-  String label = '复制';
-
-  @override
-  void didUpdateWidget(_CodeBlock oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.code != widget.code) {
-      reset?.cancel();
-      label = '复制';
-    }
-  }
-
-  Future<void> copy() async {
-    final code = widget.code;
-    String result;
-    try {
-      await Clipboard.setData(ClipboardData(text: code));
-      result = '已复制';
-    } catch (_) {
-      result = '复制失败';
-    }
-    if (!mounted || code != widget.code) return;
-    reset?.cancel();
-    setState(() => label = result);
-    reset = Timer(const Duration(milliseconds: 1400), () {
-      setState(() => label = '复制');
-    });
-  }
+  final scroll = ScrollController();
 
   @override
   void dispose() {
-    reset?.cancel();
+    scroll.dispose();
     super.dispose();
   }
 
@@ -292,8 +272,6 @@ class _CodeBlockState extends State<_CodeBlock> {
   Widget build(BuildContext context) {
     final ink = PerchInk.ink.resolveFrom(context);
     final muted = PerchInk.muted.resolveFrom(context);
-    final accent = PerchInk.accent.resolveFrom(context);
-    final copied = label == '已复制';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -323,51 +301,127 @@ class _CodeBlockState extends State<_CodeBlock> {
                 ),
               ),
               Flexible(
-                child: PressFeedback(
-                  child: CupertinoButton(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    onPressed: copy,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          copied
-                              ? CupertinoIcons.check_mark
-                              : CupertinoIcons.doc_on_doc,
-                          size: 15,
-                          color: accent,
-                        ),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            label,
-                            semanticsLabel: label == '复制' ? '复制代码' : label,
-                            style: TextStyle(color: accent, fontSize: 13),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                child: AgentCopyButton(widget.code, '复制代码', showLabel: true),
               ),
             ],
           ),
         ),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Text(
-            widget.code,
-            softWrap: false,
-            style: TextStyle(
-              color: ink,
-              fontFamily: 'monospace',
-              fontSize: 14,
-              height: 1.55,
+        CupertinoScrollbar(
+          controller: scroll,
+          child: SingleChildScrollView(
+            controller: scroll,
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Text(
+              widget.code,
+              softWrap: false,
+              style: _mono.copyWith(color: ink),
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+class AgentCopyButton extends StatefulWidget {
+  const AgentCopyButton(
+    this.text,
+    this.description, {
+    this.showLabel = false,
+    this.share = false,
+    super.key,
+  });
+  final String text, description;
+  final bool showLabel, share;
+
+  @override
+  State<AgentCopyButton> createState() => _AgentCopyButtonState();
+}
+
+class _AgentCopyButtonState extends State<AgentCopyButton> {
+  Timer? reset;
+  String label = '复制';
+
+  @override
+  void didUpdateWidget(AgentCopyButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      reset?.cancel();
+      label = '复制';
+    }
+  }
+
+  Future<void> copy() async {
+    final code = widget.text;
+    String result;
+    try {
+      await Clipboard.setData(ClipboardData(text: code));
+      result = widget.share ? '已复制 Markdown' : '已复制';
+    } catch (_) {
+      result = '复制失败';
+    }
+    if (!mounted || code != widget.text) return;
+    reset?.cancel();
+    setState(() => label = result);
+    reset = Timer(const Duration(milliseconds: 1400), () {
+      setState(() => label = '复制');
+    });
+  }
+
+  @override
+  void dispose() {
+    reset?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final idle = label == '复制';
+    final failed = label == '复制失败';
+    final color =
+        (failed
+                ? PerchInk.coral
+                : idle && !widget.showLabel
+                ? PerchInk.muted
+                : PerchInk.accent)
+            .resolveFrom(context);
+    return PressFeedback(
+      child: CupertinoButton(
+        minimumSize: const Size(36, 36),
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        onPressed: copy,
+        child: Semantics(
+          label: idle ? widget.description : label,
+          liveRegion: !idle,
+          excludeSemantics: true,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                failed
+                    ? CupertinoIcons.exclamationmark_circle
+                    : !idle
+                    ? CupertinoIcons.check_mark
+                    : widget.share
+                    ? CupertinoIcons.share
+                    : CupertinoIcons.doc_on_doc,
+                size: 16,
+                color: color,
+              ),
+              if (widget.showLabel || !idle) ...[
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    style: TextStyle(color: color, fontSize: 13),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

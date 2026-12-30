@@ -1,3 +1,4 @@
+pub(crate) mod attachments;
 pub mod context;
 pub mod engines;
 pub mod path_probe;
@@ -105,15 +106,35 @@ pub fn agent_hub_project_upsert(
 #[tauri::command]
 pub fn agent_hub_conversations_list(
     state: State<AppState>,
+    manager: State<AgentHubManager>,
     project_id: Option<String>,
     include_archived: Option<bool>,
-) -> Result<Vec<AgentHubConversation>, String> {
+    known_seqs: Option<std::collections::HashMap<String, i64>>,
+) -> Result<Vec<ConversationListItem>, String> {
     let guard = state.store.lock().map_err(|e| e.to_string())?;
-    store::list_conversations(
+    let conversations = store::list_conversations(
         &guard,
         project_id.as_deref(),
         include_archived.unwrap_or(false),
-    )
+    )?;
+    let mut permissions = manager.pending_permissions();
+    let known = known_seqs.unwrap_or_default();
+    conversations
+        .into_iter()
+        .map(|conversation| {
+            let pending_permission = permissions.remove(&conversation.id);
+            let prompt_source = if known.get(&conversation.id) == Some(&conversation.next_seq) {
+                None
+            } else {
+                store::latest_prompt_source(&guard, &conversation.id)?
+            };
+            Ok(ConversationListItem {
+                conversation,
+                pending_permission,
+                prompt_source,
+            })
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,6 +197,29 @@ pub fn agent_hub_conversation_collab_save(
         exec_fast_mode,
         auto_handoff,
     )
+}
+
+#[tauri::command]
+pub fn agent_hub_conversation_selection_save(
+    state: State<AppState>,
+    id: String,
+    connection_id: Option<String>,
+    model_id: Option<String>,
+    effort: Option<String>,
+    fast_mode: Option<bool>,
+) -> Result<AgentHubConversation, String> {
+    let guard = state.store.lock().map_err(|e| e.to_string())?;
+    store::update_conversation_selection(
+        &guard,
+        &id,
+        None,
+        None,
+        connection_id.as_deref(),
+        model_id.as_deref(),
+        effort.as_deref(),
+        fast_mode,
+    )?;
+    store::get_conversation(&guard, &id)
 }
 
 #[tauri::command]
@@ -2208,20 +2252,14 @@ pub fn agent_hub_save_attachment(
     source_path: Option<String>,
 ) -> Result<AgentHubAttachment, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let safe_conv = sanitize_attachment_filename(&conversation_id);
     let safe_name = sanitize_attachment_filename(&file_name);
     let (mime, is_image) = infer_mime_and_is_image(&safe_name, mime_type.as_deref());
     let id = Uuid::now_v7().to_string();
 
     let dir = {
         let guard = state.store.lock().map_err(|e| e.to_string())?;
-        guard
-            .root
-            .join("attachments")
-            .join("agent-hub")
-            .join(&safe_conv)
+        attachments::attachment_dir(&guard, &conversation_id, true)?
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建附件目录：{e}"))?;
     let target = dir.join(format!("{id}-{safe_name}"));
 
     let size = if let Some(src_str) = source_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3390,8 +3428,16 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
                     _ => "tool.completed",
                 };
                 let tool_id = engines::extract_tool_call_id(detail);
+                let text_offset = self
+                    .app
+                    .state::<AgentHubManager>()
+                    .live_text_utf16_len(&self.run_id);
                 let clean_name = mask_secrets(name);
-                let mut payload = json!({ "name": clean_name, "detail": detail });
+                let mut payload = json!({
+                    "name": clean_name,
+                    "detail": detail,
+                    "textOffset": text_offset,
+                });
                 if let Some(ref tid) = tool_id {
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("toolId".into(), json!(tid));
@@ -3460,19 +3506,26 @@ pub(crate) fn start_turn<R: tauri::Runtime>(
                         );
                     }
                 }
-                emit_stream(
-                    &self.app,
-                    AgentHubStreamEvent {
-                        conversation_id: self.conversation_id.clone(),
-                        run_id: Some(self.run_id.clone()),
-                        seq: 0,
-                        event_type: "permission.requested".into(),
-                        payload: json!({ "requestId": full_id, "title": title, "detail": detail }),
-                        timestamp: Utc::now().timestamp_millis(),
-                    },
-                );
                 let manager = self.app.state::<AgentHubManager>();
-                let decision = manager.wait_permission(&full_id, Duration::from_secs(300));
+                let request = PendingPermission {
+                    run_id: self.run_id.clone(),
+                    request_id: full_id.clone(),
+                    title: title.to_string(),
+                    detail: detail.clone(),
+                };
+                let decision = manager.wait_permission(request, Duration::from_secs(300), || {
+                    emit_stream(
+                        &self.app,
+                        AgentHubStreamEvent {
+                            conversation_id: self.conversation_id.clone(),
+                            run_id: Some(self.run_id.clone()),
+                            seq: 0,
+                            event_type: "permission.requested".into(),
+                            payload: json!({ "requestId": full_id, "title": title, "detail": detail }),
+                            timestamp: Utc::now().timestamp_millis(),
+                        },
+                    );
+                });
                 {
                     let locked = state.store.lock();
                     if let Ok(guard) = locked {

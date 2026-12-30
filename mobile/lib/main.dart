@@ -36,6 +36,8 @@ const status = {
   'active': '待解决',
   'resolved': '已解决',
   'closed': '已关闭',
+  'pending': '待转换',
+  'converted': '已转换',
 };
 String clock(int n) => [
   n ~/ 3600,
@@ -177,6 +179,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       statusFilter = switch (page) {
         2 => 'active',
         3 => 'doing',
+        4 => 'pending',
         _ => 'all',
       };
     });
@@ -311,7 +314,12 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       refreshPending |= refresh;
       return;
     }
-    if (pc.owner == null || pc.revoked || reconnecting) return;
+    if (pc.owner == null || reconnecting) return;
+    if (!pc.connected && !pc.canAutoConnect) {
+      // 启动恢复、详情页返回等路径也要呈现已停用的绑定，不再发请求。
+      setState(data.clear);
+      return;
+    }
     final epoch = bindingEpoch;
     polling = true;
     try {
@@ -392,11 +400,8 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
         title: Text(
           pc.owner == null
               ? '连接栖点桌面端'
-              : pc.connected
-              ? '电脑已连接'
-              : pc.revoked
-              ? '电脑已撤销授权'
-              : '电脑离线',
+              : pc.authorizationIssue?.message ??
+                    (pc.connected ? '电脑已连接' : '电脑离线'),
         ),
         message: Text(
           pc.owner == null ? '电脑端打开「设置 → 移动端连接」生成二维码' : pc.deviceLabel,
@@ -407,7 +412,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
               onPressed: () => Navigator.pop(ctx, 'scan'),
               child: const Text('扫码绑定电脑'),
             ),
-          if (pc.owner != null)
+          if (pc.owner != null && !pc.revoked && !reconnecting)
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(ctx, 'retry'),
               child: const Text('重新连接'),
@@ -533,7 +538,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       }
       return;
     }
-    if (reconnecting || pc.owner == null) return;
+    if (reconnecting || pc.owner == null || pc.revoked) return;
     final epoch = bindingEpoch;
     setState(() {
       reconnecting = true;
@@ -549,7 +554,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
           reconnecting = false;
           if (!pc.connected) {
             data.clear();
-            syncNotice = '连接失败，请检查局域网或 Tailscale。电脑已删除此设备时，请重新扫码绑定。';
+            syncNotice = '连接失败，请检查局域网或 Tailscale。';
           }
         });
         if (pc.connected) unawaited(poll(refresh: true));
@@ -737,16 +742,11 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     if (changed == true || !pc.connected) await poll(refresh: true);
   }
 
-  bool converted(RowData row) =>
-      row['convertedAt'] != null ||
-      (row['taskId'] as String?)?.isNotEmpty == true;
-
   Widget tile(int k, RowData row) => _WorkItem(
     kind: k,
     row: row,
     onTap: () => edit(k, row),
-    converted: k == 4 && converted(row),
-    showStatus: tab != 2 || statusFilter == 'all',
+    showStatus: (tab != 2 && tab != 4) || statusFilter == 'all',
   );
 
   Widget group(List<Widget> rows, {double inset = 50}) => PerchPanel(
@@ -804,27 +804,28 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       const SizedBox(height: 12),
       group([
         _DeviceInfo(pc),
-        CupertinoListTile(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
-          leadingSize: 32,
-          leading: ColorGlyph(
-            pc.owner == null
-                ? CupertinoIcons.qrcode_viewfinder
-                : CupertinoIcons.refresh,
-            PerchInk.accent,
-          ),
-          title: Text(
-            pc.owner == null ? '扫码绑定电脑' : '重新连接',
-            style: TextStyle(
-              fontSize: 16,
-              color: PerchInk.ink.resolveFrom(context),
+        if (!pc.revoked)
+          CupertinoListTile(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
+            leadingSize: 32,
+            leading: ColorGlyph(
+              pc.owner == null
+                  ? CupertinoIcons.qrcode_viewfinder
+                  : CupertinoIcons.refresh,
+              PerchInk.accent,
             ),
+            title: Text(
+              pc.owner == null ? '扫码绑定电脑' : '重新连接',
+              style: TextStyle(
+                fontSize: 16,
+                color: PerchInk.ink.resolveFrom(context),
+              ),
+            ),
+            trailing: const CupertinoListTileChevron(),
+            onTap: running || reconnecting
+                ? null
+                : () => deviceAction(pc.owner == null ? 'scan' : 'retry'),
           ),
-          trailing: const CupertinoListTileChevron(),
-          onTap: running
-              ? null
-              : () => deviceAction(pc.owner == null ? 'scan' : 'retry'),
-        ),
         if (pc.owner != null && !rec.active)
           CupertinoListTile(
             padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
@@ -973,7 +974,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                     ),
                     const SizedBox(width: 5),
                     Text(
-                      pc.connected ? '已连接' : '离线',
+                      pc.statusLabel,
                       style: TextStyle(
                         color: (pc.connected ? PerchInk.teal : PerchInk.accent)
                             .resolveFrom(context),
@@ -1106,7 +1107,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       for (final k in [3, 2, 4])
         for (final row in data[k] ?? <RowData>[])
           if (!['done', 'resolved', 'closed'].contains(row['status']) &&
-              (k != 4 || !converted(row)))
+              (k != 4 || !_requirementConverted(row)))
             (k, row),
     ];
     return [
@@ -1155,6 +1156,11 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
 
   Widget statusTabs() {
     final solid = PerchInk.solid(context);
+    final options = switch (tab) {
+      2 => const ['all', 'active', 'resolved', 'closed'],
+      4 => const ['all', 'pending', 'converted'],
+      _ => const ['all', 'todo', 'doing', 'suspended', 'done'],
+    };
     // 仅在吸顶栏范围做一次模糊，长列表各行保持不透明。
     return ClipRect(
       child: BackdropFilter(
@@ -1171,10 +1177,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
             thumbColor: PerchInk.surface.resolveFrom(context),
             padding: const EdgeInsets.all(3),
             children: {
-              for (final k
-                  in tab == 2
-                      ? const ['all', 'active', 'resolved', 'closed']
-                      : const ['all', 'todo', 'doing', 'suspended', 'done'])
+              for (final k in options)
                 k: FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
@@ -1242,8 +1245,12 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
       ),
     if (running || reconnecting) const CupertinoActivityIndicator(),
     if (notice.isNotEmpty) _message(notice),
-    if (pc.revoked)
-      _message('电脑已撤销授权，请重新扫码绑定。')
+    if (pc.authorizationIssue case final issue?)
+      _message(
+        issue == AuthorizationIssue.invalid
+            ? '授权失效，请尝试重新连接或重新扫码绑定。'
+            : '${issue.message}，请重新扫码绑定。',
+      )
     else if (syncNotice.isNotEmpty)
       _message(syncNotice),
     if (uploadNotice.isNotEmpty && rec.pending > 0) _message(uploadNotice),
@@ -1273,7 +1280,12 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     final keyword = search.text.trim().toLowerCase();
     const fields = ['title', 'notes', 'steps', 'description', 'summary'];
     return (data[tab] ?? <RowData>[]).where((row) {
-      if (statusFilter != 'all' && row['status'] != statusFilter) return false;
+      if (statusFilter != 'all') {
+        final state = tab == 4
+            ? (_requirementConverted(row) ? 'converted' : 'pending')
+            : row['status'];
+        if (state != statusFilter) return false;
+      }
       if (keyword.isEmpty) return true;
       if (tab == 2 && _bugContext(row).toLowerCase().contains(keyword)) {
         return true;
@@ -1288,6 +1300,7 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
     if (search.text.trim().isNotEmpty) return '没有匹配的记录';
     if (statusFilter == 'all') return '暂无记录';
     if (tab == 2) return '暂无${status[statusFilter]}的 BUG';
+    if (tab == 4) return '暂无${status[statusFilter]}的需求';
     return '没有匹配的记录';
   }
 
@@ -1421,13 +1434,12 @@ class _WorkbenchState extends State<Workbench> with WidgetsBindingObserver {
                   ),
                 ),
                 if (listPage) ...[
-                  if (tab == 2 || tab == 3)
-                    PinnedHeaderSliver(child: statusTabs()),
+                  if (tab >= 2) PinnedHeaderSliver(child: statusTabs()),
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: EdgeInsets.fromLTRB(
                         gutter,
-                        tab == 2 || tab == 3 ? 2 : 12,
+                        tab >= 2 ? 2 : 12,
                         gutter,
                         14,
                       ),

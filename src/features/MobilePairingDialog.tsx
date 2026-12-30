@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Modal from "../components/Modal";
 import { command, native } from "../lib/api";
 import { subscribeNative } from "../lib/native-listener";
+import { ReplacementNotice, type Pending } from "./mobile-device";
+import "./mobile-settings.css";
 
-type Pending = { id: string; name: string };
 type PairingStatus = { pending: Pending | null };
 const checkPairing = "perch-check-pairing";
 
@@ -15,7 +16,7 @@ export function checkMobilePairing() {
 export default function MobilePairingDialog() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [failedId, setFailedId] = useState<string>();
   const version = useRef(0);
   const refresh = useCallback(async () => {
     const current = ++version.current;
@@ -40,7 +41,6 @@ export default function MobilePairingDialog() {
   }, [refresh]);
 
   useEffect(() => {
-    setError("");
     if (!pending) return;
     // 手机中途断开时 HTTP 处理可能被取消，没有结束通知。
     const timer = window.setInterval(refresh, 2000);
@@ -51,19 +51,22 @@ export default function MobilePairingDialog() {
   async function decide(action: "approve" | "reject") {
     if (!pending || busy) return;
     setBusy(true);
+    setFailedId(undefined);
     try {
       await command("mobile_control", { action, id: pending.id });
     } catch {
-      setError("未能确认授权，请检查手机连接。");
+      // 旧请求的结果可能晚于下一台手机的配对请求。
+      setFailedId(pending.id);
     } finally {
       setBusy(false);
       void refresh();
     }
   }
-  return <Modal key={pending.id} title="手机请求配对" busy={busy} onClose={() => void decide("reject")}>
+  return <Modal key={pending.id} className="mobile-pairing-dialog" title="手机请求配对" busy={busy} onClose={() => void decide("reject")}>
     <p>允许「<bdi>{pending.name}</bdi>」连接这台电脑？</p>
+    <ReplacementNotice code={pending.replaceCode} />
     <p>仅允许刚刚扫码的手机。授权后可读写会议、BUG、任务和需求，包括修改和删除有权限的禅道数据。</p>
-    {error && <p className="error" role="alert">{error}</p>}
+    {failedId === pending.id && <p className="error" role="alert">未能确认授权，请检查手机连接。</p>}
     <div className="modal-actions">
       <button disabled={busy} onClick={() => void decide("reject")}>拒绝</button>
       <button className="primary" disabled={busy} onClick={() => void decide("approve")}>允许连接</button>

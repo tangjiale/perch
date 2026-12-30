@@ -124,6 +124,18 @@ impl HtmlSteps {
         html
     }
 
+    pub(crate) fn render_image_labels(
+        &self,
+        mut label: impl FnMut(usize, &StepImage) -> String,
+    ) -> String {
+        let mut html = self.chunks[0].clone();
+        for (index, image) in self.images.iter().enumerate() {
+            escape(&mut html, &label(index, image));
+            html.push_str(&self.chunks[index + 1]);
+        }
+        html
+    }
+
     pub(crate) fn local_html(&self) -> String {
         self.render(|_, image| {
             format!(

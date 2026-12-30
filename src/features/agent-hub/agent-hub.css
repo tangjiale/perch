@@ -712,8 +712,25 @@ button.ah-conv-main:hover:not(:disabled) {
   background: #10b981;
 }
 
-.ah-conv-status-dot.status-awaiting_plan_approval {
-  background: #f59e0b;
+.ah-attention {
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ah-attention.is-approval {
+  color: var(--lg-warning);
+}
+
+.ah-attention.is-confirmation {
+  color: var(--lg-progress);
 }
 
 .ah-conv-status-dot.status-paused {
@@ -1211,6 +1228,191 @@ button.ah-progress-row:hover:not(:disabled) {
 
 :root[data-theme="dark"] .ah-thinking-box {
   background: rgba(255, 255, 255, 0.035);
+}
+
+/* Codex-style interleaved subagent & tool summary rows */
+.ah-inline-activity-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 8px 0;
+}
+
+.ah-inline-activity-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+button.ah-inline-activity-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  color: var(--ink-muted, var(--muted));
+  font-size: 12.5px;
+  font-weight: 450;
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast, 150ms) var(--ease-snappy, ease),
+    color var(--dur-fast, 150ms) var(--ease-snappy, ease);
+}
+
+button.ah-inline-activity-row:hover:not(:disabled) {
+  background: var(--lg-card-hover-bg) !important;
+  color: var(--ink, inherit);
+}
+
+.ah-inline-act-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.ah-subagent-avatars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.ah-subagent-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  line-height: 1;
+}
+
+.ah-inline-activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-inline-activity-chevron {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0;
+  transition: opacity var(--dur-fast, 150ms) var(--ease-snappy, ease);
+  flex-shrink: 0;
+}
+
+button.ah-inline-activity-row:hover .ah-inline-activity-chevron,
+button.ah-inline-activity-row[aria-expanded="true"] .ah-inline-activity-chevron,
+button.ah-inline-activity-row:focus-visible .ah-inline-activity-chevron {
+  opacity: 0.78;
+}
+
+.ah-inline-activity-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 4px 2px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--lg-border);
+  background: rgba(15, 23, 42, 0.025);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+:root[data-theme="dark"] .ah-inline-activity-drawer {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.ah-subagent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.02);
+}
+
+:root[data-theme="dark"] .ah-subagent-card {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.ah-subagent-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.ah-subagent-card-name {
+  font-weight: 600;
+  color: var(--ink, inherit);
+}
+
+.ah-subagent-card-meta {
+  font-size: 11px;
+  color: var(--ink-muted, var(--muted));
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-subagent-card-status {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.ah-subagent-card-status.status-completed {
+  color: #16a34a;
+}
+
+:root[data-theme="dark"] .ah-subagent-card-status.status-completed {
+  color: #4ade80;
+}
+
+.ah-subagent-card-status.status-failed {
+  color: #dc2626;
+}
+
+:root[data-theme="dark"] .ah-subagent-card-status.status-failed {
+  color: #f87171;
+}
+
+.ah-subagent-card-status.status-started,
+.ah-subagent-card-status.status-interacted {
+  color: var(--command, #286d84);
+}
+
+.ah-subagent-card-body {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted, var(--muted));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 84px;
+  overflow-y: auto;
+  padding-left: 19px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.ah-inline-activity-row,
+  .ah-inline-activity-chevron {
+    transition: none;
+  }
 }
 
 .ah-queue-tray {
@@ -1806,6 +2008,15 @@ button.ah-msg-att-chip.is-clickable {
   font-size: 12px;
 }
 
+button.ah-msg-att-chip.is-file {
+  cursor: pointer;
+}
+
+button.ah-msg-att-chip.is-clickable:focus-visible {
+  outline: 2px solid var(--command);
+  outline-offset: 2px;
+}
+
 button.ah-msg-att-chip.is-clickable:hover {
   background: var(--lg-pill-active-bg);
   border-color: var(--lg-border-strong);
@@ -2215,8 +2426,9 @@ button.ah-footer-icon-btn:hover:not(:disabled) {
 .ah-msg-att-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 240px;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(280px, 100%);
   padding: 4px 8px;
   border-radius: 9px;
   border: 1px solid var(--lg-border);
@@ -2225,8 +2437,23 @@ button.ah-footer-icon-btn:hover:not(:disabled) {
 }
 
 .ah-attach-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ah-attach-file > svg,
+.ah-msg-att-chip > svg,
+.ah-attach-file-remove,
+.ah-attach-size {
+  flex: none;
+}
+
+.ah-attach-size {
+  color: var(--ink-muted, var(--muted));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 

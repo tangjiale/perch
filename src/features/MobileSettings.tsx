@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { QrCode, RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import QRCode from "qrcode";
 import GlassSelect from "../components/GlassSelect";
-import Modal from "../components/Modal";
 import { command, native } from "../lib/api";
 import MobileDownloads from "./MobileDownloads";
 import { checkMobilePairing } from "./MobilePairingDialog";
+import {
+  DeviceDetails, ReplacementNotice, RevokeDialog, hasPairing, mobilePollDelay, pairingCode,
+  type Device, type Pending,
+} from "./mobile-device";
 import "./mobile-settings.css";
 
-type Device = { id: string; name: string; since: number; agent: boolean };
 type Address = { url: string; ip: string; interface: string; tailnet: boolean };
 type Status = {
   running: boolean;
@@ -17,7 +19,7 @@ type Status = {
   addresses: Address[];
   qrAddress: string | null;
   qr: { urls: string[]; pin: string; code: string; owner: string } | null;
-  pending: Pick<Device, "id" | "name"> | null;
+  pending: Pending | null;
   devices: Device[];
 };
 type Action = "status" | "start" | "stop" | "name" | "issue" | "cancel" | "approve" | "reject" | "revoke" | "agent-enable" | "agent-disable";
@@ -43,6 +45,7 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
   const [status, setStatus] = useState<Status>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [pollFailed, setPollFailed] = useState(false);
   const [draft, setDraft] = useState<string>();
   const [address, setAddress] = useState("");
   const [revoke, setRevoke] = useState<Device>();
@@ -58,7 +61,7 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
   const unavailable = !status || busy;
   const missing = !!address && !addresses.some(a => a.url === address);
 
-  const run = useCallback(async (action: Action, args: Params = {}, poll = false) => {
+  const run = useCallback(async (action: Action, args: Params & { target?: Device } = {}, poll = false) => {
     if (locked.current) return;
     const seq = ++request.current;
     if (!poll) {
@@ -68,23 +71,40 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
     }
     const send = (op: Action, options: Params = {}) =>
       command<Status>("mobile_control", { action: op, ...options });
-    try {
-      if (action === "issue" && !latest.current?.running) {
-        const started = await send("start");
-        if (seq !== request.current) return;
-        latest.current = started;
-        setStatus(started);
-      }
-      const next = await send(action, args);
-      if (seq !== request.current) return;
+    const { target, ...params } = args;
+    function applyStatus(next: Status) {
       if (next.qr) setAddress(next.qrAddress ?? "");
       latest.current = next;
       setStatus(next);
+      setPollFailed(false);
+    }
+    try {
+      // 弹框打开或列表刷新间隔内，手机可能已被移除或重新配对。
+      if (target) {
+        const current = await send("status");
+        if (seq !== request.current) return;
+        applyStatus(current);
+        if (!hasPairing(current.devices, target)) {
+          if (action !== "revoke") setError("原授权已失效，请核对设备列表后重新操作。");
+          return;
+        }
+        params.id = target.id;
+      }
+      if (action === "issue" && !latest.current?.running) {
+        const started = await send("start");
+        if (seq !== request.current) return;
+        applyStatus(started);
+      }
+      const next = await send(action, params);
+      if (seq !== request.current) return;
+      applyStatus(next);
       if (action === "name") setDraft(undefined);
       if (action === "revoke") setRevoke(undefined);
       if (!poll) setError("");
     } catch (e) {
-      if (seq === request.current) setError(e instanceof Error ? e.message : "移动服务不可用");
+      if (seq !== request.current) return;
+      if (poll) setPollFailed(true);
+      else setError(e instanceof Error ? e.message : "移动服务不可用");
     } finally {
       if (seq === request.current && !poll) {
         locked.current = false;
@@ -98,20 +118,20 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
     return () => { ++request.current; locked.current = false; };
   }, [run]);
 
-  const pairing = !!(qr || pending);
+  const pollDelay = mobilePollDelay(!!(qr || pending), !!status?.running, status?.devices.length ?? 0);
   useEffect(() => {
     if (pending) checkMobilePairing();
   }, [pending?.id]);
   useEffect(() => {
-    if (busy || !pairing) return;
+    if (busy || pollDelay === null) return;
     let stopped = false;
-    async function poll() {
+    const poll = async () => {
       await run("status", {}, true);
-      if (!stopped) timer = window.setTimeout(poll, 1500);
-    }
-    let timer = window.setTimeout(poll, 1500);
+      if (!stopped) timer = window.setTimeout(poll, pollDelay);
+    };
+    let timer = window.setTimeout(poll, pollDelay);
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [busy, pairing, run]);
+  }, [busy, pollDelay, run]);
 
   useEffect(() => {
     if (!qr || !canvas.current) return;
@@ -140,8 +160,8 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
       </div>
 
       {!native && <p>请在栖点桌面客户端配置手机连接。</p>}
-      {error && !revoke && <div className="mobile-line error" role="alert">
-        <span>{error}</span>
+      {(error || pollFailed) && !revoke && <div className="mobile-line error" role="alert">
+        <span>{error || "刷新失败，当前显示的是上次获取的状态。"}</span>
         <button disabled={busy} onClick={() => void run("status")}>刷新状态</button>
       </div>}
 
@@ -164,7 +184,8 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
           <h3>配对手机</h3>
           <p>在栖点 App 中点「扫码绑定电脑」，扫码后在这台电脑上确认。</p>
           {pending ? <div className="mobile-approval" role="status">
-            <strong><ShieldCheck size={16} /> 允许「<bdi>{pending.name}</bdi>」连接这台电脑？</strong>
+            <strong><ShieldCheck size={16} /><span>允许「<bdi>{pending.name}</bdi>」连接这台电脑？</span></strong>
+            <ReplacementNotice code={pending.replaceCode} />
             <p>仅允许你刚刚扫码的手机。授权后可读写会议、BUG、任务和需求，包括有权限的禅道修改和删除。</p>
             <div className="mobile-actions">
               <button disabled={busy} onClick={() => void run("reject", { id: pending.id })}>拒绝</button>
@@ -219,20 +240,21 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
 
         <div>
           <h3>已配对的手机</h3>
+          {!!status?.devices.length && <p>{status.running
+            ? "最近在线表示手机在过去 90 秒内发起过已认证的请求。活动记录仅供参考，无法判断实时连接状态。"
+            : "服务已关闭，保留已配对的手机和最后连接记录。"}</p>}
           {status?.devices.length ? <div className="mobile-devices">
             {status.devices.map(device => (
               <div className="mobile-line" key={device.id}>
                 <div className="mobile-device">
                   <Smartphone size={18} />
-                  <div><bdi>{device.name}</bdi>
-                    <p>配对于 {new Date(device.since).toLocaleDateString("zh-CN")} · {device.id.slice(0, 8).toUpperCase()}</p>
-                  </div>
+                  <DeviceDetails device={device} running={status.running} />
                 </div>
                 <div className="mobile-actions">
                   <span>Agent</span>
-                  <Switch label={`允许 ${device.name} 使用 Agent Hub`} checked={!!device.agent} disabled={busy}
-                    onClick={() => void run(device.agent ? "agent-disable" : "agent-enable", { id: device.id })} />
-                  <button className="icon-button danger" title="移除手机" aria-label={`移除 ${device.name}`} disabled={busy}
+                  <Switch label={`允许 ${device.name}（${pairingCode(device.id)}）使用 Agent Hub`} checked={!!device.agent} disabled={busy}
+                    onClick={() => void run(device.agent ? "agent-disable" : "agent-enable", { target: device })} />
+                  <button className="icon-button danger" title="移除手机" aria-label={`移除 ${device.name}（${pairingCode(device.id)}）`} disabled={busy}
                   onClick={() => { setError(""); setRevoke(device); }}><Trash2 size={15} /></button>
                 </div>
               </div>
@@ -243,14 +265,9 @@ export default function MobileSettings({ shortcut }: { shortcut?: Shortcut }) {
         </div>
       </div>
 
-      {revoke && <Modal title="移除已配对的手机？" busy={busy} onClose={() => setRevoke(undefined)}>
-        <p>「<bdi>{revoke.name}</bdi>」将失去访问权限，手机上未上传的录音会保留。</p>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="modal-actions">
-          <button disabled={busy} onClick={() => setRevoke(undefined)}>取消</button>
-          <button className="danger" disabled={busy} onClick={() => void run("revoke", { id: revoke.id })}>确认移除</button>
-        </div>
-      </Modal>}
+      {revoke && status && <RevokeDialog device={revoke} stale={!hasPairing(status.devices, revoke)}
+        busy={busy} error={error} onClose={() => setRevoke(undefined)}
+        onConfirm={() => void run("revoke", { target: revoke })} />}
     </section>
   );
 }

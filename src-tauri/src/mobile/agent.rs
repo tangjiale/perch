@@ -217,6 +217,7 @@ pub(super) fn dispatch<R: tauri::Runtime>(
             match path {
                 "/agent/index" => index(db),
                 "/agent/image" => files::image(db, body),
+                "/agent/attachment" => files::read_chunk(db, body),
                 "/agent/models" => actions::models(db),
                 "/agent/action" => actions::action(db, &manager, body),
                 "/agent/chat" => chat(db, &manager, body),

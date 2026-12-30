@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -35,11 +35,56 @@ struct DeviceSettings {
     close_behavior: CloseBehavior,
 }
 
+#[derive(Clone, Debug)]
+struct RecordingTrayStatus {
+    active: bool,
+    base_elapsed_sec: u64,
+    synced_at: Instant,
+    realtime_mode: bool,
+}
+
+impl Default for RecordingTrayStatus {
+    fn default() -> Self {
+        Self {
+            active: false,
+            base_elapsed_sec: 0,
+            synced_at: Instant::now(),
+            realtime_mode: false,
+        }
+    }
+}
+
 pub struct TrayState {
     path: PathBuf,
     settings: Mutex<DeviceSettings>,
     available: AtomicBool,
     warning: Option<String>,
+    recording_active: AtomicBool,
+    recording_ticker_running: AtomicBool,
+    recording: Mutex<RecordingTrayStatus>,
+}
+
+pub fn format_recording_elapsed(total_sec: u64) -> String {
+    let hours = total_sec / 3600;
+    let mins = (total_sec % 3600) / 60;
+    let secs = total_sec % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+pub fn format_tray_recording_tooltip(elapsed_sec: u64, realtime_mode: bool) -> String {
+    let label = if realtime_mode {
+        "实时转录中"
+    } else {
+        "会议录音中"
+    };
+    format!(
+        "栖点 · {label} {}（点击回到会议）",
+        format_recording_elapsed(elapsed_sec)
+    )
 }
 
 #[derive(Serialize)]
@@ -201,6 +246,12 @@ fn summary_at(snapshot: &Value, now: DateTime<chrono::Utc>) -> String {
 }
 
 fn refresh_summary(app: &AppHandle) {
+    if app
+        .try_state::<TrayState>()
+        .is_some_and(|s| s.recording_active.load(Ordering::Relaxed))
+    {
+        return;
+    }
     let queried = app
         .state::<AppState>()
         .store
@@ -215,11 +266,83 @@ fn refresh_summary(app: &AppHandle) {
     }
 }
 
+fn apply_recording_tray_ui(app: &AppHandle, elapsed_sec: u64, realtime_mode: bool) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    let tooltip = format_tray_recording_tooltip(elapsed_sec, realtime_mode);
+    let _ = tray.set_tooltip(Some(tooltip));
+    #[cfg(target_os = "macos")]
+    {
+        let clock = format_recording_elapsed(elapsed_sec);
+        let _ = tray.set_title(Some(format!("● {clock}")));
+    }
+}
+
+pub fn sync_recording_indicator(
+    app: &AppHandle,
+    active: bool,
+    elapsed_sec: u64,
+    realtime_mode: bool,
+) {
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    let prev_active = state.recording_active.swap(active, Ordering::SeqCst);
+    if let Ok(mut guard) = state.recording.lock() {
+        *guard = RecordingTrayStatus {
+            active,
+            base_elapsed_sec: elapsed_sec,
+            synced_at: Instant::now(),
+            realtime_mode,
+        };
+    }
+
+    if !active {
+        if prev_active {
+            #[cfg(target_os = "macos")]
+            if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                let _ = tray.set_title(None::<&str>);
+            }
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || refresh_summary(&handle));
+        }
+        return;
+    }
+
+    apply_recording_tray_ui(app, elapsed_sec, realtime_mode);
+    if !state.recording_ticker_running.swap(true, Ordering::SeqCst) {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(st) = handle.try_state::<TrayState>() else {
+                    break;
+                };
+                if !st.recording_active.load(Ordering::Relaxed) {
+                    st.recording_ticker_running.store(false, Ordering::SeqCst);
+                    break;
+                }
+                let snapshot = st.recording.lock().ok().map(|g| g.clone());
+                let Some(rec) = snapshot.filter(|r| r.active) else {
+                    st.recording_ticker_running.store(false, Ordering::SeqCst);
+                    break;
+                };
+                let cur_elapsed = rec
+                    .base_elapsed_sec
+                    .saturating_add(rec.synced_at.elapsed().as_secs());
+                apply_recording_tray_ui(&handle, cur_elapsed, rec.realtime_mode);
+            }
+        });
+    }
+}
+
 pub fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        crate::mac_notch::sync_main_window(app);
     }
 }
 
@@ -263,7 +386,16 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } => show_main(tray.app_handle()),
+            } => {
+                let app = tray.app_handle();
+                show_main(app);
+                if app
+                    .try_state::<TrayState>()
+                    .is_some_and(|s| s.recording_active.load(Ordering::Relaxed))
+                {
+                    let _ = app.emit("tray-navigate", "/meetings");
+                }
+            }
             TrayIconEvent::Enter { .. } => {
                 let app = tray.app_handle().clone();
                 tauri::async_runtime::spawn_blocking(move || refresh_summary(&app));
@@ -293,6 +425,9 @@ pub fn init(app: &mut App) -> Result<(), String> {
         settings: Mutex::new(settings),
         available: AtomicBool::new(available),
         warning,
+        recording_active: AtomicBool::new(false),
+        recording_ticker_running: AtomicBool::new(false),
+        recording: Mutex::new(RecordingTrayStatus::default()),
     });
     if available {
         let app = app.handle().clone();
@@ -312,22 +447,29 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != "main" {
         return;
     }
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        let state = window.app_handle().state::<TrayState>();
-        let hide = state.available.load(Ordering::Relaxed)
-            && state
-                .settings
-                .lock()
-                .map(|settings| settings.close_behavior == CloseBehavior::Hide)
-                .unwrap_or(false);
-        if hide {
-            // 隐藏失败时不拦截关闭，避免留下无法恢复的后台进程。
-            if window.hide().is_ok() {
-                api.prevent_close();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let state = window.app_handle().state::<TrayState>();
+            let hide = state.available.load(Ordering::Relaxed)
+                && state
+                    .settings
+                    .lock()
+                    .map(|settings| settings.close_behavior == CloseBehavior::Hide)
+                    .unwrap_or(false);
+            if hide {
+                // 隐藏失败时不拦截关闭，避免留下无法恢复的后台进程。
+                if window.hide().is_ok() {
+                    api.prevent_close();
+                    crate::mac_notch::sync_main_window(window.app_handle());
+                }
+            } else {
+                window.app_handle().exit(0);
             }
-        } else {
-            window.app_handle().exit(0);
         }
+        WindowEvent::Focused(_) | WindowEvent::Resized(_) => {
+            crate::mac_notch::sync_main_window(window.app_handle());
+        }
+        _ => {}
     }
 }
 
@@ -398,5 +540,20 @@ mod tests {
         assert!(result.chars().count() < 100);
         assert!(summary(&value, date("2026-09-09").unwrap()).contains("今日待办 0"));
         assert!(summary(&json!({}), date("2026-09-08").unwrap()).contains("暂无任务"));
+    }
+
+    #[test]
+    fn formats_recording_tray_clock_and_tooltip() {
+        assert_eq!(format_recording_elapsed(0), "00:00");
+        assert_eq!(format_recording_elapsed(201), "03:21");
+        assert_eq!(format_recording_elapsed(3665), "1:01:05");
+        assert_eq!(
+            format_tray_recording_tooltip(201, true),
+            "栖点 · 实时转录中 03:21（点击回到会议）"
+        );
+        assert_eq!(
+            format_tray_recording_tooltip(45, false),
+            "栖点 · 会议录音中 00:45（点击回到会议）"
+        );
     }
 }

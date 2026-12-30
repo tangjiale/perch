@@ -61,6 +61,17 @@ void main() {
       final id = index['conversations'].single['id'];
       final detail = await pc.post('/agent/chat', {'id': id});
       expect(detail['messages'].first['content'], '电脑提问');
+      final desktopMessage = detail['messages'].first;
+      final document = desktopMessage['attachments'].single;
+      expect(document['name'], '说明.txt');
+      expect(document['path'], isNull);
+      final part = await pc.post('/agent/attachment', {
+        'id': id,
+        'messageId': desktopMessage['id'],
+        'attachment': document['id'],
+        'offset': 0,
+      });
+      expect(part, {'bytes': 'YWJj', 'offset': 0, 'size': 3});
       expect(detail['messages'].last['agentType'], 'claude');
       expect(detail['messages'].last['model'], 'test-actual');
       final request = <String, dynamic>{

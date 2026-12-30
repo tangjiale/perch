@@ -69,6 +69,32 @@ pub struct AgentHubConversation {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPermission {
+    pub run_id: String,
+    pub request_id: String,
+    pub title: String,
+    pub detail: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSource {
+    pub id: String,
+    pub content: String,
+    pub tool_payloads: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationListItem {
+    #[serde(flatten)]
+    pub conversation: AgentHubConversation,
+    pub pending_permission: Option<PendingPermission>,
+    pub prompt_source: Option<PromptSource>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentHubConstraint {

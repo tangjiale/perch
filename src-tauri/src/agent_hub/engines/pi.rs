@@ -528,6 +528,7 @@ pub fn run_pi_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineT
 
     let mut collected = String::new();
     let mut collected_thinking = String::new();
+    let mut saw_tool_since_last_text = false;
     let mut tool_titles: HashMap<String, String> = HashMap::new();
     let mut awaiting_stats_deadline: Option<Instant> = None;
 
@@ -651,6 +652,14 @@ pub fn run_pi_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineT
                     "text_delta" => {
                         if let Some(delta) = sub.get("delta").and_then(Value::as_str) {
                             if !delta.is_empty() {
+                                if saw_tool_since_last_text
+                                    && !collected.is_empty()
+                                    && !collected.ends_with('\n')
+                                {
+                                    collected.push_str("\n\n");
+                                    cb.on_delta("\n\n");
+                                }
+                                saw_tool_since_last_text = false;
                                 collected.push_str(delta);
                                 cb.on_delta(delta);
                                 cb.on_activity("正在输出回复…");
@@ -702,6 +711,7 @@ pub fn run_pi_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> EngineT
                 }
                 let dedup = (!tool_id.is_empty()).then(|| format!("pi:start:{tool_id}"));
                 let detail = json!({ "toolCallId": tool_id, "name": raw_name, "args": args });
+                saw_tool_since_last_text = true;
                 cb.on_tool("started", &label, &detail, dedup.as_deref());
                 cb.on_activity(&label);
             }

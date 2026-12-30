@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
+import 'agent_attachment.dart';
 import 'agent_controls.dart';
 import 'agent_feed.dart';
 import 'agent_markdown.dart';
@@ -26,12 +27,19 @@ String _duration(int ms) {
   return s % 60 == 0 ? '${s ~/ 60} 分钟' : '${s ~/ 60} 分 ${s % 60} 秒';
 }
 
-String _timestamp(int ms) {
+String _timestamp(int? ms) {
+  if (ms == null || ms <= 0) return '';
   final d = DateTime.fromMillisecondsSinceEpoch(ms);
   String pad(int n) => n.toString().padLeft(2, '0');
   final year = d.year == DateTime.now().year ? '' : '${d.year}年';
   return '$year${d.month}月${d.day}日 ${pad(d.hour)}:${pad(d.minute)}';
 }
+
+String? _model(RowData message) => [message['modelLabel'], message['model']]
+    .whereType<String>()
+    .map((s) => s.trim())
+    .where((s) => s.isNotEmpty)
+    .firstOrNull;
 
 class AgentMessage extends StatelessWidget {
   const AgentMessage(
@@ -65,16 +73,16 @@ class AgentMessage extends StatelessWidget {
         data[field] != null &&
         from[field] != data[field];
     if (!changed('connection') && !changed('model')) return null;
-    String label(RowData m) =>
-        m['modelLabel'] ?? m['model'] ?? agentName(m['agentType']);
+    String label(RowData m) => _model(m) ?? agentName(m['agentType']);
     if (from['agentType'] == data['agentType'] &&
         label(from).toLowerCase() == label(data).toLowerCase()) {
       return null;
     }
+    final version = data['handoffPlanVersion'] as int?;
     final reason =
         (from['kind'] == 'plan' || from['stage'] == 'planning') &&
             data['stage'] == 'implementing'
-        ? '协作实现'
+        ? (version != null && version > 0 ? '协作实现 · 已附带批准方案 v$version' : '协作实现')
         : '跨模型接力 · 已同步上下文';
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -104,20 +112,16 @@ class AgentMessage extends StatelessWidget {
     final muted = PerchInk.muted.resolveFrom(context);
     final time = _timestamp(data['createdAt']);
     final usage = data['usage'] as RowData?;
-    final input = usage?['input'] ?? 0,
-        cached = usage?['cached'],
-        total = usage?['total'] ?? 0;
-    final count = user && input > 0
-        ? '输入 ${_tokens(input)} · 缓存 ${cached == null ? '未知' : '${_tokens(cached)} (${(cached * 100 / input).round()}%)'}'
-        : !user && total > 0
-        ? '${_tokens(total)} tokens'
-        : '';
+    final header = [
+      agentName(data['agentType']),
+      if (time.isNotEmpty) time,
+    ].join(' · ');
     final pinned = List<RowData>.from(
       feed.detail?['constraints'] ?? [],
     ).where((p) => p['sourceMsgId'] == data['id']).firstOrNull;
-    Widget button(IconData icon, String label, VoidCallback action) =>
+    Widget button(IconData icon, String label, VoidCallback? action) =>
         CupertinoButton(
-          minimumSize: const Size(34, 34),
+          minimumSize: const Size(36, 36),
           padding: EdgeInsets.zero,
           onPressed: action,
           child: Icon(icon, color: muted, size: 16, semanticLabel: label),
@@ -126,75 +130,62 @@ class AgentMessage extends StatelessWidget {
       alignment: user ? WrapAlignment.end : WrapAlignment.start,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        button(
-          CupertinoIcons.doc_on_doc,
-          user ? '复制消息' : '复制回复',
-          () => Clipboard.setData(ClipboardData(text: content)),
-        ),
-        if (user && feed.enhanced && feed.canSend)
+        AgentCopyButton(content, user ? '复制消息' : '复制回复'),
+        if (user && feed.enhanced)
           button(
             pinned == null ? CupertinoIcons.pin : CupertinoIcons.pin_fill,
             pinned == null ? '钉选为硬约束' : '取消钉选',
-            () async {
-              final c = feed.detail!;
-              if (pinned != null) {
-                await feed.action('unpinConstraint', c, {
-                  'constraintId': pinned['id'],
-                });
-              } else if (await agentMenu(context, '跨工具接力时会带上这条消息', {
-                        'pin': '钉选为硬约束',
-                      }) !=
-                      null &&
-                  context.mounted) {
-                await feed.action('pinConstraint', c, {
-                  'messageId': data['id'],
-                });
-              }
-            },
+            !feed.canSend
+                ? null
+                : () async {
+                    final c = feed.detail!;
+                    if (pinned != null) {
+                      await feed.action('unpinConstraint', c, {
+                        'constraintId': pinned['id'],
+                      });
+                    } else if (await agentMenu(context, '跨工具接力时会带上这条消息', {
+                              'pin': '钉选为硬约束',
+                            }) !=
+                            null &&
+                        context.mounted) {
+                      await feed.action('pinConstraint', c, {
+                        'messageId': data['id'],
+                      });
+                    }
+                  },
           ),
         if (!user) ...[
-          button(CupertinoIcons.reply, '引用回复', () {
-            final lines = content
-                .trim()
-                .split('\n')
-                .take(3)
-                .map((s) => '> ${String.fromCharCodes(s.runes.take(120))}')
-                .join('\n');
-            final draft = feed.memory.drafts[feed.selected] ?? '';
-            feed.insertDraft('${draft.isEmpty ? '' : '$draft\n\n'}$lines\n\n');
-          }),
           button(
-            CupertinoIcons.share,
-            '复制 Markdown 分享',
-            () => Clipboard.setData(
-              ClipboardData(
-                text: '### ${agentName(data['agentType'])} · $time\n\n$content',
-              ),
-            ),
+            CupertinoIcons.reply,
+            '引用回复',
+            feed.writing
+                ? null
+                : () {
+                    final lines = content
+                        .trim()
+                        .split('\n')
+                        .take(3)
+                        .map(
+                          (s) => '> ${String.fromCharCodes(s.runes.take(120))}',
+                        )
+                        .join('\n');
+                    final draft = feed.memory.drafts[feed.selected] ?? '';
+                    feed.insertDraft(
+                      '${draft.trim().isEmpty ? '' : '$draft\n\n'}$lines\n\n',
+                    );
+                  },
           ),
+          AgentCopyButton('### $header\n\n$content', '分享回复', share: true),
         ],
-        Text(time, style: TextStyle(color: muted, fontSize: 12)),
-        if (count.isNotEmpty)
-          CupertinoButton(
-            minimumSize: const Size(0, 30),
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            onPressed: () => agentMenu(context, '本轮用量', {
-              'usage': [
-                for (final item in {
-                  'input': '输入',
-                  'cached': '缓存读取',
-                  'cacheWrite': '缓存写入',
-                  'output': '输出',
-                  'thought': '思考',
-                  'total': '合计',
-                }.entries)
-                  if ((usage?[item.key] ?? 0) > 0)
-                    '${item.value} ${usage![item.key]}',
-                if (usage?['cost'] != null)
-                  '费用 \$${(usage!['cost'] as num).toStringAsFixed(4)}',
-              ].join(' · '),
-            }),
-            child: Text(count, style: TextStyle(color: muted, fontSize: 12)),
+        if (time.isNotEmpty)
+          Text(time, style: TextStyle(color: muted, fontSize: 12)),
+        if (usage != null)
+          _UsageButton(usage, user: user)
+        else if (!user && data['estimatedTokens'] != null)
+          _UsageButton(
+            {'total': data['estimatedTokens']},
+            user: false,
+            estimated: true,
           ),
       ],
     );
@@ -205,21 +196,23 @@ class AgentMessage extends StatelessWidget {
     final approved =
         d['approvedPlan'] ==
         sha256.convert(utf8.encode(content.trim())).toString();
-    final executed = feed.messages.any(
-      (m) => m['seq'] > data['seq'] && m['stage'] == 'implementing',
-    );
+    final implementingAt = d['latestImplementingAt'] as int?;
+    final executed = d.containsKey('latestImplementingAt')
+        ? implementingAt != null && implementingAt >= data['createdAt']
+        : (d['stage'] == 'implementing' &&
+                  (d['startedAt'] ?? 0) >= data['createdAt']) ||
+              feed.messages.any(
+                (m) => m['seq'] > data['seq'] && m['stage'] == 'implementing',
+              );
     final target =
         feed.selection?['label'] ?? d['execModel'] ?? d['model'] ?? '执行模型';
     if (executed || !latest || !feed.canSend || !feed.enhanced) {
-      return Text(
-        executed
-            ? '已批准并交接执行'
-            : approved
-            ? '已批准方案'
-            : '规划方案',
-        style: TextStyle(
-          fontSize: 13,
-          color: PerchInk.teal.resolveFrom(context),
+      if (!executed && !approved) return const SizedBox.shrink();
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: _Badge(executed ? '已批准并交接执行' : '已批准方案', done: true),
         ),
       );
     }
@@ -248,7 +241,7 @@ class AgentMessage extends StatelessWidget {
             child: const Text('仅批准方案'),
           )
         else
-          const Text('已批准方案', style: TextStyle(fontSize: 13)),
+          const _Badge('已批准方案', done: true),
       ],
     );
   }
@@ -288,7 +281,7 @@ class AgentMessage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final a in data['attachments'] ?? [])
+                for (final a in List<RowData>.from(data['attachments'] ?? []))
                   if (a['isImage'] == true)
                     _AgentImage(
                       feed,
@@ -296,13 +289,11 @@ class AgentMessage extends StatelessWidget {
                       '',
                       a['name'],
                       attachment: a['id'],
+                      fallback: AgentFileButton(feed, data, a),
                       key: ValueKey(a['id']),
                     )
                   else
-                    Text(
-                      '📎 ${a['name']} · ${((a['size'] ?? 0) / 1024).ceil()} KB',
-                      style: TextStyle(fontSize: 13, color: muted),
-                    ),
+                    AgentFileButton(feed, data, a, key: ValueKey(a['id'])),
                 Text(
                   content,
                   style: TextStyle(color: ink, fontSize: 16, height: 1.48),
@@ -314,19 +305,24 @@ class AgentMessage extends StatelessWidget {
         ],
       );
     }
-    final model = data['modelLabel'] ?? data['model'];
-    final elapsed = data['startedAt'] == null
+    final model = _model(data);
+    final start = data['startedAt'] as int?;
+    final end = data['endedAt'] as int?;
+    final elapsed = start == null || start <= 0
         ? ''
         : _duration(
-            (data['endedAt'] ??
-                    (live
-                        ? DateTime.now().millisecondsSinceEpoch
-                        : data['startedAt'])) -
-                data['startedAt'],
+            live
+                ? (feed.detail?['elapsedMs'] ??
+                      DateTime.now().millisecondsSinceEpoch - start)
+                : (end ?? start) - start,
           );
+    final planning =
+        data['kind'] == 'plan' || (live && data['stage'] == 'planning');
+    final implementing =
+        data['stage'] == 'implementing' && feed.detail?['mode'] != 'direct';
     final progress = data['progress'] as RowData?;
     final steps = List<RowData>.from(progress?['steps'] ?? []);
-    final thinking = data['thinking'] as String? ?? '';
+    final thinking = (data['thinking'] as String? ?? '').trim();
     final qs = latest && !live && feed.canSend
         ? _questions(progress, content)
         : const <RowData>[];
@@ -341,80 +337,49 @@ class AgentMessage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    AgentIcon(data['agentType']),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 7,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                agentName(data['agentType']),
-                                style: TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600,
-                                  color: ink,
-                                ),
-                              ),
-                              if (data['kind'] == 'plan' ||
-                                  (data['stage'] == 'implementing' &&
-                                      feed.detail?['mode'] != 'direct'))
-                                Text(
-                                  data['kind'] == 'plan' ? '规划方案' : '协作实现',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: PerchInk.teal.resolveFrom(context),
-                                  ),
-                                ),
-                              if (progress?['compacted'] == true)
-                                Text(
-                                  '已自动压缩',
-                                  style: TextStyle(fontSize: 12, color: muted),
-                                ),
-                            ],
-                          ),
-                          Text(
-                            model ?? (live ? '正在确认模型' : '模型未记录'),
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: muted,
-                              height: 1.35,
-                            ),
-                          ),
-                        ],
+                _Disclosure(
+                  [
+                    elapsed.isEmpty
+                        ? agentName(data['agentType'])
+                        : '工作了 $elapsed',
+                    if (steps.isNotEmpty)
+                      '${steps.length} 步'
+                    else if (thinking.isNotEmpty)
+                      '思考过程',
+                  ].join(' · '),
+                  [
+                    if (thinking.isNotEmpty)
+                      Text(
+                        thinking,
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 14,
+                          height: 1.45,
+                        ),
                       ),
+                    for (final step in steps) _Step(step, live: live),
+                  ],
+                  leading: Semantics(
+                    label: agentName(data['agentType']),
+                    child: SizedBox.square(
+                      dimension: 26,
+                      child: FittedBox(child: AgentIcon(data['agentType'])),
                     ),
+                  ),
+                  trailing: [
+                    if (model != null || live)
+                      Text(
+                        model ?? '正在确认模型',
+                        style: TextStyle(fontSize: 13, color: muted),
+                      ),
+                    if (planning)
+                      const _Badge('规划方案', planning: true)
+                    else if (implementing)
+                      const _Badge('协作实现'),
+                    if (progress?['compacted'] == true)
+                      const _Badge('已自动压缩', done: true),
                   ],
                 ),
-                if (steps.isNotEmpty || thinking.isNotEmpty)
-                  _Disclosure(
-                    [
-                      if (elapsed.isNotEmpty) '工作了 $elapsed',
-                      steps.isEmpty ? '思考过程' : '${steps.length} 步',
-                    ].join(' · '),
-                    [
-                      if (thinking.isNotEmpty)
-                        Text(
-                          thinking,
-                          style: TextStyle(
-                            color: muted,
-                            fontSize: 14,
-                            height: 1.45,
-                          ),
-                        ),
-                      for (final step in steps) _Step(step),
-                    ],
-                  )
-                else if (elapsed.isNotEmpty)
-                  Text(
-                    '工作了 $elapsed',
-                    style: TextStyle(color: muted, fontSize: 12),
-                  ),
                 if (content.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   _markdown(),
@@ -432,8 +397,121 @@ class AgentMessage extends StatelessWidget {
   }
 }
 
+class _UsageButton extends StatelessWidget {
+  const _UsageButton(this.usage, {required this.user, this.estimated = false});
+  final RowData usage;
+  final bool user, estimated;
+
+  @override
+  Widget build(BuildContext context) {
+    final input = usage['input'] as num? ?? 0;
+    final total = usage['total'] as num? ?? 0;
+    final cached = usage['cached'] as num?;
+    if ((user ? input : total) <= 0) return const SizedBox.shrink();
+    final hit = cached == null || input <= 0
+        ? null
+        : (cached * 100 / input).round().clamp(0, 100);
+    final summary = user
+        ? '输入 ${_tokens(input)} · 缓存 ${hit == null ? '未知' : '${_tokens(cached!)} ($hit%)'}'
+        : '${estimated ? '约 ' : ''}${_tokens(total)} tokens';
+    final cost = usage['cost'] as num?;
+    return CupertinoButton(
+      minimumSize: const Size(0, 34),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      onPressed: () => showCupertinoDialog<void>(
+        context: context,
+        builder: (ctx) => CupertinoAlertDialog(
+          title: const Text('本轮用量'),
+          content: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (input > 0) Text('输入 $input tokens'),
+              if (cached != null)
+                Text('缓存读取 $cached tokens${hit == null ? '' : '（命中 $hit%）'}')
+              else if (input > 0)
+                const Text('未上报缓存明细'),
+              for (final item in const {
+                'cacheWrite': '缓存写入',
+                'output': '输出',
+                'thought': '思考',
+              }.entries)
+                if ((usage[item.key] ?? 0) > 0)
+                  Text('${item.value} ${usage[item.key]} tokens'),
+              if (estimated)
+                Text('未收到 Agent 用量统计，按回复与思考内容估算约 $total tokens。')
+              else if (total > 0)
+                Text('合计 $total tokens'),
+              if (cost != null) Text('费用 \$${cost.toStringAsFixed(4)}'),
+              if (user) const Text('输入包含历史上下文、系统提示和工具调用。'),
+            ],
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('完成'),
+            ),
+          ],
+        ),
+      ),
+      child: Text(
+        summary,
+        semanticsLabel: '$summary，查看本轮用量',
+        style: TextStyle(
+          color: PerchInk.muted.resolveFrom(context),
+          fontSize: 12,
+        ),
+      ),
+    );
+  }
+}
+
+class _Badge extends StatelessWidget {
+  const _Badge(this.text, {this.planning = false, this.done = false});
+  final String text;
+  final bool planning, done;
+
+  @override
+  Widget build(BuildContext context) {
+    final tone =
+        (done
+                ? PerchInk.accent
+                : planning
+                ? PerchInk.blue
+                : PerchInk.teal)
+            .resolveFrom(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        color: tone.withValues(alpha: .09),
+        border: Border.all(color: tone.withValues(alpha: .2)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (done) ...[
+            Icon(CupertinoIcons.checkmark_circle, size: 14, color: tone),
+            const SizedBox(width: 4),
+          ],
+          Flexible(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 12,
+                color: tone,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _Step extends StatelessWidget {
-  const _Step(this.step);
+  const _Step(this.step, {required this.live});
+  final bool live;
   final RowData step;
   @override
   Widget build(BuildContext context) {
@@ -447,7 +525,7 @@ class _Step extends StatelessWidget {
                 : PerchInk.accent)
             .resolveFrom(context);
     final summary = step['summary'];
-    final duration = step['endedAt'] == null
+    final duration = step['endedAt'] == null || step['startedAt'] == null
         ? ''
         : _duration(step['endedAt'] - step['startedAt']);
     return Row(
@@ -478,14 +556,34 @@ class _Step extends StatelessWidget {
                   ),
                 ]),
         ),
-        Text(duration, style: TextStyle(color: color, fontSize: 12)),
+        const SizedBox(width: 5),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 94),
+          child: Text(
+            failed
+                ? '失败'
+                : done
+                ? (duration.isEmpty ? '完成' : duration)
+                : live
+                ? '进行中'
+                : '未记录结果',
+            style: TextStyle(color: color, fontSize: 12),
+          ),
+        ),
       ],
     );
   }
 }
 
 class _Disclosure extends StatefulWidget {
-  const _Disclosure(this.title, this.children);
+  const _Disclosure(
+    this.title,
+    this.children, {
+    this.leading,
+    this.trailing = const [],
+  });
+  final Widget? leading;
+  final List<Widget> trailing;
   final String title;
   final List<Widget> children;
   @override
@@ -498,31 +596,54 @@ class _DisclosureState extends State<_Disclosure> {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      CupertinoButton(
-        alignment: Alignment.centerLeft,
-        padding: EdgeInsets.zero,
-        sizeStyle: CupertinoButtonSize.small,
-        onPressed: () => setState(() => open = !open),
-        child: Row(
-          children: [
-            Flexible(
-              child: Text(
-                widget.title,
-                style: TextStyle(
-                  color: PerchInk.muted.resolveFrom(context),
-                  fontSize: 13,
+      Wrap(
+        spacing: 7,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          ?widget.leading,
+          if (widget.children.isEmpty)
+            Text(
+              widget.title,
+              style: TextStyle(
+                color: PerchInk.muted.resolveFrom(context),
+                fontSize: 13,
+              ),
+            )
+          else
+            Semantics(
+              expanded: open,
+              child: CupertinoButton(
+                padding: EdgeInsets.zero,
+                minimumSize: const Size(0, 36),
+                onPressed: () => setState(() => open = !open),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        widget.title,
+                        style: TextStyle(
+                          color: PerchInk.muted.resolveFrom(context),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Icon(
+                      open
+                          ? CupertinoIcons.chevron_down
+                          : CupertinoIcons.chevron_right,
+                      size: 12,
+                    ),
+                  ],
                 ),
               ),
             ),
-            const SizedBox(width: 5),
-            Icon(
-              open ? CupertinoIcons.chevron_down : CupertinoIcons.chevron_right,
-              size: 12,
-            ),
-          ],
-        ),
+          ...widget.trailing,
+        ],
       ),
-      if (open)
+      if (open && widget.children.isNotEmpty)
         Container(
           decoration: BoxDecoration(
             color: PerchInk.canvas.resolveFrom(context),
@@ -716,12 +837,14 @@ class _AgentImage extends StatefulWidget {
     this.source,
     this.alt, {
     this.attachment,
+    this.fallback,
     super.key,
   });
   final AgentFeed feed;
   final RowData message;
   final String source;
   final String? alt, attachment;
+  final Widget? fallback;
   @override
   State<_AgentImage> createState() => _AgentImageState();
 }
@@ -748,9 +871,9 @@ class _AgentImageState extends State<_AgentImage> {
   @override
   Widget build(BuildContext context) {
     final alt = widget.alt;
-    final placeholder = Text(
-      alt == null || alt.isEmpty ? '[图片]' : '[图片 · $alt]',
-    );
+    final placeholder =
+        widget.fallback ??
+        Text(alt == null || alt.isEmpty ? '[图片]' : '[图片 · $alt]');
     if (!widget.feed.enhanced ||
         widget.message['id'] == null ||
         widget.source.startsWith('//') ||

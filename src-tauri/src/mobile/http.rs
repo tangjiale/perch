@@ -202,9 +202,14 @@ async fn handle<R: tauri::Runtime>(
         .to_owned();
     let pair = path == "/pair";
     if !pair {
-        match with_service(&app, &stop, |s, _| Ok(s.identity.authorized(&token))) {
-            Ok(true) => {}
-            Ok(false) => return error(S::UNAUTHORIZED, "请重新配对"),
+        match with_service(&app, &stop, |s, _| Ok(s.identity.failure(&token))) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return reply(
+                    S::UNAUTHORIZED,
+                    json!({"error":"请重新配对","reason":reason}),
+                );
+            }
             Err(_) => return error(S::SERVICE_UNAVAILABLE, UNAVAILABLE),
         }
     }
@@ -248,13 +253,12 @@ async fn handle<R: tauri::Runtime>(
     // 读完请求体后再次核验授权，并在持有工作空间锁期间登记，阻止还原竞态。
     let probe = path == "/list" && body["probe"] == true;
     let Ok((active, generation, workspace, probe_reply)) = with_service(&app, &stop, |s, store| {
-        if !s.identity.authorized(&token) {
-            return Err(UNAVAILABLE.into());
-        }
+        let index = s.identity.device_index(&token).ok_or(UNAVAILABLE)?;
         if ACTIVE.fetch_add(1, Ordering::SeqCst) >= 4 {
             drop(Active);
             return Err("busy".into());
         }
+        s.mark_seen(index);
         Ok((
             Active,
             s.generation.clone(),
@@ -458,14 +462,140 @@ mod tests {
         assert!(service.identity.authorized(token));
         let renewed = pair(&mut service, &install, true).unwrap();
         let mut saved = Service::load(&store).unwrap();
+        let old_id = first["deviceId"].as_str().unwrap();
+        let new_id = renewed["deviceId"].as_str().unwrap();
+        assert_eq!(&old_id[..8], &new_id[..8]);
+        assert_ne!(old_id, new_id);
+        assert!(saved.set_agent(old_id, true).is_err());
+        assert!(saved.revoke(old_id).is_err());
         assert_eq!(saved.identity.devices.len(), 2);
         assert!(!saved.identity.authorized(token));
+        assert_eq!(saved.identity.failure(token), Some(AuthFailure::Replaced));
         assert!(saved.identity.authorized(second["token"].as_str().unwrap()));
         let next = renewed["token"].as_str().unwrap();
         assert!(saved.identity.authorized(next));
         assert!(!saved.identity.agent_allowed(next));
         assert!(!saved.status(&[]).to_string().contains(&install));
         assert!(saved.probe("invalid", &install).is_err());
+        saved.revoke(new_id).unwrap();
+        let saved = Service::load(&store).unwrap();
+        assert_eq!(saved.identity.failure(next), Some(AuthFailure::Removed));
+        assert_eq!(saved.identity.failure(token), Some(AuthFailure::Replaced));
+        assert_eq!(
+            saved.identity.failure("unknown"),
+            Some(AuthFailure::Invalid)
+        );
+        assert!(saved.identity.authorized(second["token"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn stable_code_survives_service_restart_and_reapproval() {
+        let (_dir, app) = fixture();
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let install = random().unwrap();
+        let request = |s: &mut Service| {
+            s.issue(None, &[]).unwrap();
+            let code = s.code.as_ref().unwrap().value.clone();
+            let rx = s.request(&code, "iPhone", &install).unwrap();
+            (s.pending.as_ref().unwrap().id.clone(), rx)
+        };
+        let mut s = Service::load(&store).unwrap();
+        s.identity.enabled = true;
+        s.listener = Some(CancellationToken::new());
+        let (id, mut rx) = request(&mut s);
+        assert!(s.status(&[])["pending"]["replaceCode"].is_null());
+        s.decide(&id, true).unwrap();
+        let first = rx.try_recv().unwrap();
+        let token = first["token"].as_str().unwrap();
+        s.set_agent(&id, true).unwrap();
+        drop(s);
+
+        let mut s = Service::load(&store).unwrap();
+        s.listener = Some(CancellationToken::new());
+        assert!(s.identity.agent_allowed(token));
+        assert_eq!(s.probe(token, &install).unwrap()["deviceId"], id);
+        let (renewal, _rx) = request(&mut s);
+        assert_eq!(
+            s.status(&[])["pending"]["replaceCode"],
+            id[..8].to_uppercase()
+        );
+        assert_eq!(renewal[..8], id[..8]);
+        s.revoke(&id).unwrap();
+        // 确认弹框打开时撤销旧设备，晚到的批准不能恢复授权。
+        assert!(s.decide(&renewal, true).is_err());
+        assert!(s.identity.devices.is_empty());
+        let (next, mut rx) = request(&mut s);
+        s.decide(&next, true).unwrap();
+        assert_eq!(next[..8], id[..8]);
+        assert_ne!(next, id);
+        let replacement = rx.try_recv().unwrap();
+        assert!(s
+            .identity
+            .authorized(replacement["token"].as_str().unwrap()));
+        assert!(!s.identity.authorized(token));
+        assert_eq!(s.identity.devices.len(), 1);
+        assert!(!s.identity.devices[0].agent);
+
+        // 另一台同名手机即使候选短编号冲突，也应分配独立编号。
+        let another = random().unwrap();
+        let key = Service::installation(&another).unwrap();
+        let candidate = digest(format!("{}:{key}", s.identity.owner));
+        s.identity.devices[0].id.replace_range(..8, &candidate[..8]);
+        s.issue(None, &[]).unwrap();
+        let code = s.code.as_ref().unwrap().value.clone();
+        let _other = s.request(&code, "iPhone", &another).unwrap();
+        let other_id = s.pending.as_ref().unwrap().id.clone();
+        assert_ne!(other_id[..8], candidate[..8]);
+        s.decide(&other_id, true).unwrap();
+        assert_eq!(s.identity.devices.len(), 2);
+    }
+
+    #[test]
+    fn recent_activity_is_throttled_and_independent_of_authorization() {
+        let (_dir, app) = fixture();
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let mut s = Service::load(&store).unwrap();
+        s.listener = Some(CancellationToken::new());
+        s.identity.enabled = true;
+        s.issue(None, &[]).unwrap();
+        let code = s.code.as_ref().unwrap().value.clone();
+        let mut rx = s.request(&code, "iPhone", "").unwrap();
+        let id = s.pending.as_ref().unwrap().id.clone();
+        s.decide(&id, true).unwrap();
+        let grant = rx.try_recv().unwrap();
+        let token = grant["token"].as_str().unwrap();
+        // 无时间信息的旧版授权仍能正常加载。
+        let mut legacy = serde_json::to_value(&s.identity).unwrap();
+        legacy.as_object_mut().unwrap().remove("retired");
+        legacy["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_seen_at");
+        s.entry.set_password(&legacy.to_string()).unwrap();
+        let mut s = Service::load(&store).unwrap();
+        s.listener = Some(CancellationToken::new());
+        assert!(s.status(&[])["devices"][0]["lastSeenAt"].is_null());
+        s.mark_seen(s.identity.device_index(token).unwrap());
+        let status = s.status(&[]);
+        assert_eq!(status["devices"][0]["recentlyOnline"], true);
+        assert!(!status.to_string().contains(&digest(token)));
+        let flush = s.seen_flush;
+        s.mark_seen(0);
+        assert_eq!(s.seen_flush, flush);
+        s.identity.devices[0].last_seen_at = Some(1);
+        assert_eq!(s.status(&[])["devices"][0]["recentlyOnline"], false);
+        let mut reopened = Service::load(&store).unwrap();
+        assert_eq!(
+            reopened.status(&[])["devices"][0]["lastSeenAt"],
+            status["devices"][0]["lastSeenAt"]
+        );
+        assert_eq!(reopened.status(&[])["devices"][0]["recentlyOnline"], false);
+        reopened.revoke(&id).unwrap();
+        s.seen_flush = None;
+        s.mark_seen(0);
+        assert!(!Service::load(&store).unwrap().identity.authorized(token));
     }
 
     #[test]
@@ -581,11 +711,22 @@ echo '{"type":"result","result":"模拟回复","usage":{"input_tokens":61,"outpu
                     [binary.to_str().unwrap()],
                 )
                 .unwrap();
-            store::save_models_cache(&guard, &[crate::agent_hub::types::AgentHubModel {
-                id: "test-requested".into(), display_name: "测试模型".into(), description: None,
-                connection_id: "claude".into(), agent_type: "claude".into(), provider_label: "测试".into(),
-                effort_levels: vec!["high".into()], supports_fast: false, is_default: true, source: "test".into(),
-            }]).unwrap();
+            store::save_models_cache(
+                &guard,
+                &[crate::agent_hub::types::AgentHubModel {
+                    id: "test-requested".into(),
+                    display_name: "测试模型".into(),
+                    description: None,
+                    connection_id: "claude".into(),
+                    agent_type: "claude".into(),
+                    provider_label: "测试".into(),
+                    effort_levels: vec!["high".into()],
+                    supports_fast: false,
+                    is_default: true,
+                    source: "test".into(),
+                }],
+            )
+            .unwrap();
             let mut prefs = store::read_usage_preferences(&guard);
             prefs.default_connection_id = Some("claude".into());
             store::save_usage_preferences(&guard, prefs).unwrap();
@@ -619,8 +760,18 @@ echo '{"type":"result","result":"模拟回复","usage":{"input_tokens":61,"outpu
         let stream = {
             use crate::agent_hub::{self, AgentHubManager};
             use tauri::Listener;
+            let file = agent_hub::agent_hub_save_attachment(
+                app.state(),
+                desktop_chat.clone(),
+                "说明.txt".into(),
+                None,
+                Some("YWJj".into()),
+                None,
+            )
+            .unwrap();
             let input = serde_json::from_value(json!({
                 "conversationId":desktop_chat,"clientRequestId":"fixture-pc",
+                "attachments":[file],
                 "content":"电脑提问","connectionId":"claude","modelId":"test-requested"
             }))
             .unwrap();
@@ -770,6 +921,7 @@ echo '{"type":"result","result":"模拟回复","usage":{"input_tokens":61,"outpu
             ),
             digest(&cert)
         );
+        assert_eq!(res.json::<Value>().await.unwrap()["reason"], "invalid");
         let pair = || {
             client
                 .post(format!("{url}/pair"))
@@ -903,10 +1055,9 @@ echo '{"type":"result","result":"模拟回复","usage":{"input_tokens":61,"outpu
                 401
             );
         }
-        assert_eq!(
-            list().bearer_auth(token).send().await.unwrap().status(),
-            401
-        );
+        let removed = list().bearer_auth(token).send().await.unwrap();
+        assert_eq!(removed.status(), 401);
+        assert_eq!(removed.json::<Value>().await.unwrap()["reason"], "removed");
         assert!(!Service::load(&state.store.lock().unwrap())
             .unwrap()
             .identity

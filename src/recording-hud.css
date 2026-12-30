@@ -1,0 +1,233 @@
+html,
+body.hud-body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+}
+
+.hud-pill {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  background: #050608;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+  cursor: grab;
+}
+
+.hud-pill:active {
+  cursor: grabbing;
+}
+
+.hud-pill.is-compact {
+  border-radius: 999px;
+  padding: 0 13px;
+}
+
+.hud-pill.is-expanded {
+  border-radius: 20px;
+  padding: 10px 14px 12px;
+  justify-content: space-between;
+}
+
+.hud-compact-row,
+.hud-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.hud-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hud-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff3b30;
+  flex-shrink: 0;
+  animation: hud-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes hud-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.hud-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+}
+
+.hud-bars.is-wide {
+  gap: 3px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.hud-bar {
+  width: 2.5px;
+  border-radius: 2px;
+  background: rgba(255, 69, 58, 0.94);
+  transition: height 90ms linear;
+}
+
+.hud-bars.is-wide .hud-bar {
+  width: 3px;
+  background: rgba(255, 92, 66, 0.92);
+}
+
+.hud-mode {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.hud-timer {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.hud-size-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: rgba(255, 255, 255, 0.84);
+  background: rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.hud-size-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.hud-size-btn.is-locked {
+  background: rgba(245, 166, 35, 0.32);
+  color: #ffd66b;
+}
+
+.hud-size-btn.is-locked:hover {
+  background: rgba(245, 166, 35, 0.48);
+  color: #ffe291;
+}
+
+.hud-mark-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #ffc747;
+}
+
+.hud-mark-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #ffc747;
+}
+
+.hud-mid {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.hud-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-subtitle {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.72);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.hud-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.hud-btn {
+  height: 27px;
+  border: none;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.14);
+  transition: background-color 140ms ease;
+}
+
+.hud-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.hud-btn.is-mark {
+  background: rgba(245, 166, 35, 0.24);
+  color: #ffd66b;
+}
+
+.hud-btn.is-mark:hover {
+  background: rgba(245, 166, 35, 0.4);
+}
+
+.hud-btn.is-stop {
+  background: rgba(255, 59, 48, 0.28);
+  color: #ffada8;
+}
+
+.hud-btn.is-stop:hover {
+  background: rgba(255, 59, 48, 0.46);
+}

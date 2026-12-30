@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:perch_mobile/agent_feed.dart';
 import 'package:perch_mobile/agent_hub.dart' show AgentHubPage;
@@ -113,6 +114,228 @@ class _PC extends Desktop {
 }
 
 void main() {
+  Future<void> showThread(WidgetTester t, _PC pc) async {
+    await t.binding.setSurfaceSize(const Size(340, 940));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await t.pumpWidget(
+      CupertinoApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: true),
+          child: child!,
+        ),
+        home: CupertinoPageScaffold(
+          child: AgentHubPage(
+            pc: pc,
+            memory: AgentMemory(),
+            onDisconnect: () {},
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+  }
+
+  testWidgets('先规划模式在执行增量到达时显示交接、执行模型和步骤，约值仅供回复展示', (t) async {
+    final pc = _PC()
+      ..next = {
+        'mobileActions': true,
+        'mode': 'plan_only',
+        'runId': 'exec',
+        'startedAt': 201,
+        'elapsedMs': 61000,
+        'latestImplementingAt': 201,
+        'stage': 'implementing',
+        'runModel': 'm2',
+        'runLabel': '实际执行模型',
+        'runAgentType': 'claude',
+        'liveText': '开工',
+        'liveProgress': <String, dynamic>{
+          'handoffPlanVersion': 2,
+          'progress': <String, dynamic>{
+            'steps': <RowData>[
+              {'name': '读取文件', 'phase': 'running'},
+            ],
+          },
+        },
+        'messages': <RowData>[
+          {
+            'id': 'u',
+            'seq': 1,
+            'role': 'user',
+            'content': '规划',
+            'createdAt': 1,
+          },
+          {
+            'id': 'p',
+            'seq': 2,
+            'role': 'assistant',
+            'kind': 'plan',
+            'content': '方案',
+            'createdAt': 200,
+            'agentType': 'codex',
+            'model': 'm1',
+            'estimatedTokens': 1234,
+          },
+        ],
+      };
+    await showThread(t, pc);
+    pc.next!.remove('messages');
+    expect(find.text('规划方案'), findsOneWidget);
+    expect(find.text('协作实现'), findsOneWidget);
+    expect(find.text('已批准并交接执行'), findsOneWidget);
+    expect(find.textContaining('已附带批准方案 v2'), findsOneWidget);
+    expect(find.text('实际执行模型'), findsOneWidget);
+    expect(find.textContaining('输入 '), findsNothing);
+    await t.tap(find.text('工作了 1 分 1 秒 · 1 步'));
+    await t.pumpAndSettle();
+    expect(find.text('进行中'), findsOneWidget);
+    await t.tap(find.text('约 1.2k tokens'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('估算约 1234 tokens'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('底栏显示时间和同轮用量，复制分享、引用与钉选均触发实际操作', (t) async {
+    final copies = <String>[];
+    final messenger = t.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copies.add(call.arguments['text']);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final time = DateTime(
+      DateTime.now().year,
+      3,
+      4,
+      8,
+      9,
+    ).millisecondsSinceEpoch;
+    final pc = _PC()
+      ..next = {
+        'mobileActions': true,
+        'mode': 'direct',
+        'messages': <RowData>[
+          {
+            'id': 'u',
+            'role': 'user',
+            'seq': 1,
+            'createdAt': time,
+            'content': '问题',
+            'runId': 'r',
+          },
+          {
+            'id': 'a',
+            'role': 'assistant',
+            'seq': 2,
+            'createdAt': time,
+            'content': '回答',
+            'runId': 'r',
+            'agentType': 'codex',
+            'stage': 'implementing',
+            'usage': <String, dynamic>{
+              'input': 1200,
+              'cached': 900,
+              'cacheWrite': 100,
+              'output': 200,
+              'thought': 100,
+              'total': 1500,
+              'cost': 0.12,
+            },
+          },
+        ],
+      };
+    await showThread(t, pc);
+    pc.next = {'mobileActions': true, 'mode': 'direct'};
+    expect(find.text('协作实现'), findsNothing);
+    expect(find.text('3月4日 08:09'), findsNWidgets(2));
+    for (final title in ['输入 1.2k · 缓存 900 (75%)', '1.5k tokens']) {
+      await t.tap(find.text(title));
+      await t.pumpAndSettle();
+      expect(find.text('缓存读取 900 tokens（命中 75%）'), findsOneWidget);
+      expect(find.text('合计 1500 tokens'), findsOneWidget);
+      expect(find.text('费用 \$0.1200'), findsOneWidget);
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+    }
+    await t.tap(find.byIcon(CupertinoIcons.doc_on_doc).last);
+    await t.pumpAndSettle();
+    expect(find.text('已复制'), findsOneWidget);
+    await t.tap(find.byIcon(CupertinoIcons.doc_on_doc));
+    await t.pumpAndSettle();
+    expect(copies, unorderedEquals(['问题', '回答']));
+    await t.tap(find.byIcon(CupertinoIcons.share));
+    await t.pumpAndSettle();
+    expect(copies.last, '### Codex · 3月4日 08:09\n\n回答');
+    expect(find.text('已复制 Markdown'), findsOneWidget);
+    await t.enterText(find.byType(CupertinoTextField), '已有草稿');
+    await t.tap(find.byIcon(CupertinoIcons.reply));
+    await t.pumpAndSettle();
+    expect(
+      t
+          .widget<CupertinoTextField>(find.byType(CupertinoTextField))
+          .controller!
+          .text,
+      '已有草稿\n\n> 回答\n\n',
+    );
+    await t.tap(find.byIcon(CupertinoIcons.pin));
+    await t.pumpAndSettle();
+    pc.next = {
+      'mobileActions': true,
+      'constraints': <RowData>[
+        {'sourceMsgId': 'u', 'id': 'pin-1', 'text': '问题'},
+      ],
+    };
+    await t.tap(find.text('钉选为硬约束'));
+    await t.pumpAndSettle();
+    await t.tap(find.byIcon(CupertinoIcons.pin_fill));
+    await t.pumpAndSettle();
+    final actions = pc.calls
+        .where((c) => c.$1 == '/agent/action')
+        .map((c) => c.$2)
+        .toList();
+    expect(actions.map((c) => c['action']), [
+      'pinConstraint',
+      'unpinConstraint',
+    ]);
+    expect(actions.first['messageId'], 'u');
+    expect(actions.last['constraintId'], 'pin-1');
+    expect(pc.calls.where((c) => c.$1 == '/agent/send'), isEmpty);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  test('跨页旧提问只关联本轮真实用量，不跨过下一条提问', () async {
+    final pc = _PC()
+      ..next = {
+        'more': true,
+        'messages': <RowData>[
+          {
+            'role': 'assistant',
+            'seq': 5,
+            'runId': 'r',
+            'usage': <String, dynamic>{'input': 200},
+          },
+        ],
+      };
+    final feed = AgentFeed(pc, AgentMemory(), () {});
+    addTearDown(feed.dispose);
+    await feed.refresh();
+    pc.next = {
+      'messages': <RowData>[
+        {'role': 'user', 'seq': 1},
+        {'role': 'assistant', 'seq': 2, 'estimatedTokens': 42},
+        {'role': 'user', 'seq': 3},
+        {'role': 'system', 'seq': 4},
+      ],
+    };
+    await feed.refresh(older: true);
+    expect(feed.messages.first['usage'], isNull);
+    expect(feed.messages[2]['usage']['input'], 200);
+  });
+
   testWidgets('深色窄屏减少动态效果时，实时回复、折叠和搜索仍可用', (t) async {
     await t.binding.setSurfaceSize(const Size(320, 660));
     addTearDown(() => t.binding.setSurfaceSize(null));

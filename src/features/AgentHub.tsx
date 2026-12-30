@@ -54,9 +54,11 @@ import { subscribeNative } from "../lib/native-listener";
 import {
   DEFAULT_USAGE_PREFERENCES,
   aggregateRunToolSteps,
+  buildInterleavedRunBlocks,
   classifyMarkdownImageSrc,
   computeConversationContextUsage,
   computeFallbackConversationTokenStats,
+  conversationAttention,
   detectMessageHandoff,
   enqueueQueuedMessage,
   extractFolderName,
@@ -77,6 +79,7 @@ import {
   resolveDefaultExecModelSelection,
   resolveDefaultModelSelection,
   shiftQueuedMessage,
+  sidebarConversation,
   sortPinnedItems,
   type AgentHubAttachment,
   type AgentHubCompactingState,
@@ -93,11 +96,13 @@ import {
   type AgentHubStreamEvent,
   type AgentHubUsagePreferences,
   type AgentHubUsageSnapshot,
+  type SidebarConversation,
 } from "../lib/agent-hub";
 import Modal from "../components/Modal";
 import ImageViewer from "../components/ImageViewer";
 import ModelAgentPicker from "./agent-hub/ModelAgentPicker";
 import InteractiveChoiceCard from "./agent-hub/InteractiveChoiceCard";
+import RunActivityTimeline from "./agent-hub/RunActivityTimeline";
 import UsageBar from "./agent-hub/UsageBar";
 import { AGENT_DISPLAY_NAMES, ProviderIcon } from "./agent-hub/ProviderIcons";
 import {
@@ -350,10 +355,13 @@ function OrcaMarkdown({
   );
 }
 
-interface PendingPermission {
-  requestId: string;
-  title: string;
-  detail: Record<string, unknown>;
+function AttachmentLabel({ file }: { file: AgentHubAttachment }) {
+  return (
+    <>
+      <span className="ah-attach-name" title={file.name}>{file.name}</span>
+      <span className="ah-attach-size">{formatFileSize(file.size)}</span>
+    </>
+  );
 }
 
 type SidebarContextMenu =
@@ -427,7 +435,7 @@ export function restoreLiveText(
 export default function AgentHub({ notify }: Props) {
   const [params, setParams] = useSearchParams();
   const [projects, setProjects] = useState<AgentHubProject[]>([]);
-  const [conversations, setConversations] = useState<AgentHubConversation[]>([]);
+  const [conversations, setConversations] = useState<SidebarConversation[]>([]);
   const [connections, setConnections] = useState<AgentHubConnection[]>([]);
   const [models, setModels] = useState<AgentHubModel[]>([]);
   const [usage, setUsage] = useState<AgentHubUsageSnapshot[]>([]);
@@ -488,7 +496,10 @@ export default function AgentHub({ notify }: Props) {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRunStartedAt, setActiveRunStartedAt] = useState<number | null>(null);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
-  const [pendingPerm, setPendingPerm] = useState<PendingPermission | null>(null);
+  const selectedConversation = conversations.find((c) => c.id === selectedId);
+  const pendingPerm = selectedConversation?.pendingPermission?.runId === activeRunId
+    ? selectedConversation?.pendingPermission
+    : null;
   const [queuedByConv, setQueuedByConv] = useState<
     Record<string, AgentHubQueuedMessage[]>
   >({});
@@ -499,6 +510,7 @@ export default function AgentHub({ notify }: Props) {
   const [dismissedPromptMsgIds, setDismissedPromptMsgIds] = useState<
     Record<string, boolean>
   >({});
+  const [submittingPromptId, setSubmittingPromptId] = useState<string | null>(null);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [refreshingUsageId, setRefreshingUsageId] = useState<string | null>(null);
@@ -674,7 +686,10 @@ export default function AgentHub({ notify }: Props) {
 
   async function refreshConversations(includeArchived = showArchivedRef.current) {
     const request = ++listRequestRef.current;
-    const list = await api.agentHubConversationsList(undefined, includeArchived);
+    const previous = new Map(conversations.map((c) => [c.id, c]));
+    const knownSeqs = Object.fromEntries(conversations.map((c) => [c.id, c.nextSeq]));
+    const rows = await api.agentHubConversationsList(undefined, includeArchived, knownSeqs);
+    const list = rows.map((row) => sidebarConversation(row, previous.get(row.id)));
     if (request === listRequestRef.current) setConversations(list);
     return list;
   }
@@ -960,7 +975,6 @@ export default function AgentHub({ notify }: Props) {
     setLiveActivity(null);
     setLiveCompacting(null);
     setLiveProgressExpanded(false);
-    setPendingPerm(null);
     setAttachments((prev) => {
       revokeAttachmentPreviews(prev);
       return [];
@@ -1019,7 +1033,11 @@ export default function AgentHub({ notify }: Props) {
       eventType === "run.completed" ||
       eventType === "run.failed" ||
       eventType === "run.cancelled";
-    if (eventType === "run.started" || finished) onConversationsChanged();
+    // 在筛选当前会话之前同步所有项目，审批以原生等待通道为准。
+    if (
+      eventType === "run.started" || finished ||
+      eventType === "permission.requested" || eventType === "permission.resolved"
+    ) onConversationsChanged();
 
     const completedStage = finished ? String(payload.payload.stage || "") : "";
     const completedPlan =
@@ -1086,7 +1104,6 @@ export default function AgentHub({ notify }: Props) {
           : null,
       );
       setLiveProgressExpanded(false);
-      setPendingPerm(null);
       isNearBottomRef.current = true;
       scrollTimelineToBottom(true);
       // 先显示已入库的发言，避免等待详情中的 Git 快照。
@@ -1206,14 +1223,6 @@ export default function AgentHub({ notify }: Props) {
           setLiveActivity(toolName);
         }
       }
-    } else if (eventType === "permission.requested") {
-      setPendingPerm({
-        requestId: String(payload.payload.requestId || ""),
-        title: String(payload.payload.title || "请求权限"),
-        detail: (payload.payload.detail as Record<string, unknown>) || {},
-      });
-    } else if (eventType === "permission.resolved") {
-      setPendingPerm(null);
     } else if (finished) {
       runIdRef.current = null;
       lastSeq.current = 0;
@@ -1226,7 +1235,6 @@ export default function AgentHub({ notify }: Props) {
       setStreamingThinking("");
       setLiveActivity(null);
       setLiveCompacting(null);
-      setPendingPerm(null);
       if (runId) {
         setLiveToolEventsByRun((prev) => {
           if (!prev[runId]) return prev;
@@ -1518,6 +1526,89 @@ export default function AgentHub({ notify }: Props) {
     }
   }
 
+  async function persistSelection(patch: {
+    connectionId?: string;
+    modelId?: string;
+    effort?: string;
+    fastMode?: boolean;
+  }) {
+    if (patch.connectionId !== undefined) {
+      connectionIdRef.current = patch.connectionId;
+      setConnectionId(patch.connectionId);
+    }
+    if (patch.modelId !== undefined) {
+      modelIdRef.current = patch.modelId;
+      setModelId(patch.modelId);
+    }
+    if (patch.effort !== undefined) {
+      setEffort(patch.effort);
+    }
+    if (patch.fastMode !== undefined) {
+      setFastMode(patch.fastMode);
+    }
+    const targetId = detail?.conversation.id ?? selectedId;
+    if (!targetId) return;
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === targetId
+          ? {
+              ...c,
+              ...(patch.connectionId !== undefined
+                ? { activeConnectionId: patch.connectionId }
+                : {}),
+              ...(patch.modelId !== undefined
+                ? { activeModelId: patch.modelId }
+                : {}),
+              ...(patch.effort !== undefined ? { activeEffort: patch.effort } : {}),
+              ...(patch.fastMode !== undefined
+                ? { activeFastMode: patch.fastMode }
+                : {}),
+            }
+          : c,
+      ),
+    );
+    setDetail((prev) =>
+      prev && prev.conversation.id === targetId
+        ? {
+            ...prev,
+            conversation: {
+              ...prev.conversation,
+              ...(patch.connectionId !== undefined
+                ? { activeConnectionId: patch.connectionId }
+                : {}),
+              ...(patch.modelId !== undefined
+                ? { activeModelId: patch.modelId }
+                : {}),
+              ...(patch.effort !== undefined ? { activeEffort: patch.effort } : {}),
+              ...(patch.fastMode !== undefined
+                ? { activeFastMode: patch.fastMode }
+                : {}),
+            },
+          }
+        : prev,
+    );
+    if (!native || !detail) return;
+    try {
+      const updated = await api.agentHubConversationSelectionSave({
+        id: detail.conversation.id,
+        connectionId: patch.connectionId,
+        modelId: patch.modelId,
+        effort: patch.effort,
+        fastMode: patch.fastMode,
+      });
+      setDetail((prev) =>
+        prev && prev.conversation.id === updated.id
+          ? { ...prev, conversation: updated }
+          : prev,
+      );
+      setConversations((prev) =>
+        prev.map((c) => (c.id === updated.id ? { ...c, ...updated, nextSeq: c.nextSeq } : c)),
+      );
+    } catch (e) {
+      notify(String(e));
+    }
+  }
+
   async function approveAndRunExecutor(
     planText: string,
     opts?: { auto?: boolean; messageId?: string },
@@ -1535,6 +1626,7 @@ export default function AgentHub({ notify }: Props) {
     const targetFast = Boolean(execFastModeRef.current);
     try {
       await api.agentHubApprovePlan(selectedId, planText);
+      void refreshConversations().catch((e) => notify(String(e)));
       const execModelObj = modelsRef.current.find(
         (m) => m.connectionId === targetConnId && m.id === targetModelId,
       );
@@ -2156,7 +2248,7 @@ export default function AgentHub({ notify }: Props) {
   }
 
   const groupedConversations = useMemo(() => {
-    const map = new Map<string, AgentHubConversation[]>();
+    const map = new Map<string, SidebarConversation[]>();
     for (const c of conversations) {
       if (showArchived ? !c.archived : c.archived) {
         // 归档视图下允许在已归档项目里查看全部会话
@@ -2298,9 +2390,21 @@ export default function AgentHub({ notify }: Props) {
     if (!detail || detail.messages.length === 0) return null;
     const latest = detail.messages[detail.messages.length - 1];
     if (latest.role !== "assistant") return null;
+    if (selectedConversation?.prompt?.sourceMessageId === latest.id) {
+      return selectedConversation.prompt;
+    }
     const runEvents = latest.runId ? toolsByRunId.get(latest.runId) : undefined;
     return extractInteractiveQuestions({ latestMessage: latest, runEvents });
-  }, [detail, toolsByRunId]);
+  }, [detail, toolsByRunId, selectedConversation?.prompt]);
+
+  const attentionById = useMemo(() => {
+    const labels = new Map<string, "待审批" | "待确认">();
+    for (const c of conversations) {
+      const label = conversationAttention(c, dismissedPromptMsgIds, Boolean(queuedByConv[c.id]?.length));
+      if (label) labels.set(c.id, label);
+    }
+    return labels;
+  }, [conversations, dismissedPromptMsgIds, queuedByConv]);
 
   const showInteractiveCard = Boolean(
     !activeRunId &&
@@ -2484,6 +2588,7 @@ export default function AgentHub({ notify }: Props) {
                   contextMenu?.kind === "project" &&
                   contextMenu.project.id === p.id;
                 const isCollapsed = Boolean(collapsedProjects[p.id]);
+                const waitingCount = isCollapsed ? list.filter((c) => attentionById.has(c.id)).length : 0;
                 return (
                   <div key={p.id} className="ah-project-group">
                     <div
@@ -2510,7 +2615,9 @@ export default function AgentHub({ notify }: Props) {
                             {roots.length}
                           </span>
                         )}
-                        {isCollapsed && list.length > 0 && (
+                        {waitingCount > 0 ? (
+                          <span className="ah-attention">{waitingCount} 待处理</span>
+                        ) : isCollapsed && list.length > 0 && (
                           <span className="ah-project-conv-count">
                             {list.length} 条
                           </span>
@@ -2572,6 +2679,7 @@ export default function AgentHub({ notify }: Props) {
                     </div>
                     {!isCollapsed &&
                       list.map((c) => {
+                      const attention = attentionById.get(c.id);
                       const statusLabel =
                         c.status === "planning"
                           ? "规划中"
@@ -2594,7 +2702,7 @@ export default function AgentHub({ notify }: Props) {
                           <button
                             type="button"
                             className="ah-conv-main"
-                            title={`${c.title} · ${statusLabel}`}
+                            title={`${c.title} · ${attention && c.status !== "awaiting_plan_approval" ? attention : statusLabel}`}
                             onClick={() => {
                               setSelectedId(c.id);
                               setParams({ c: c.id });
@@ -2602,12 +2710,22 @@ export default function AgentHub({ notify }: Props) {
                           >
                             <span className="ah-conv-icon" aria-hidden="true">
                               <ProviderIcon
-                                agentType={c.activeConnectionId || "codex"}
+                                agentType={
+                                  connections.find(
+                                    (conn) => conn.id === c.activeConnectionId,
+                                  )?.agentType ||
+                                  c.activeConnectionId ||
+                                  "codex"
+                                }
                                 size={13}
                               />
                             </span>
                             <span className="ah-conv-title">{c.title}</span>
-                            {c.status !== "ready" && (
+                            {attention ? (
+                              <span className={`ah-attention ${attention === "待审批" ? "is-approval" : "is-confirmation"}`}>
+                                {attention}
+                              </span>
+                            ) : c.status !== "ready" && (
                               <span
                                 className={`ah-conv-status-dot status-${c.status}`}
                                 aria-label={statusLabel}
@@ -3001,19 +3119,27 @@ export default function AgentHub({ notify }: Props) {
                                             }}
                                           >
                                             <ImageIcon size={12} />
-                                            <span className="ah-attach-name">{att.name}</span>
-                                            <span className="muted">
-                                              {formatFileSize(att.size)}
-                                            </span>
+                                            <AttachmentLabel file={att} />
                                           </button>
                                         ) : (
-                                          <span key={att.id || idx} className="ah-msg-att-chip">
+                                          <button
+                                            key={att.id || idx}
+                                            type="button"
+                                            className="ah-msg-att-chip is-clickable is-file"
+                                            aria-label={`打开附件 ${att.name}`}
+                                            title={att.name}
+                                            onClick={() => {
+                                              if (!native) return notify("请在桌面应用中打开附件");
+                                              void api.agentHubOpenAttachment(detail.conversation.id, m.id, att.id)
+                                                .then((opened) => {
+                                                  if (!opened) notify("已在文件管理器中定位该附件");
+                                                })
+                                                .catch((e) => notify(`无法打开附件：${String(e)}`));
+                                            }}
+                                          >
                                             <FileText size={12} />
-                                            <span className="ah-attach-name">{att.name}</span>
-                                            <span className="muted">
-                                              {formatFileSize(att.size)}
-                                            </span>
-                                          </span>
+                                            <AttachmentLabel file={att} />
+                                          </button>
                                         ),
                                     )}
                                   </div>
@@ -3337,13 +3463,25 @@ export default function AgentHub({ notify }: Props) {
                           )}
 
                           <div className="ah-assistant-body">
-                            <OrcaMarkdown
-                              content={m.content}
-                              conversationId={detail.conversation.id}
-                              onPreviewImage={(src, alt) =>
-                                setPreviewImage({ src, alt })
-                              }
-                            />
+                            {buildInterleavedRunBlocks(m.content, runSteps).map((block, bIdx) =>
+                              block.kind === "text" ? (
+                                <OrcaMarkdown
+                                  key={`txt-${bIdx}`}
+                                  content={block.text}
+                                  conversationId={detail.conversation.id}
+                                  onPreviewImage={(src, alt) =>
+                                    setPreviewImage({ src, alt })
+                                  }
+                                />
+                              ) : (
+                                <RunActivityTimeline
+                                  key={block.key}
+                                  groupKey={block.key}
+                                  subagentSteps={block.subagentSteps}
+                                  toolSteps={block.toolSteps}
+                                />
+                              ),
+                            )}
                           </div>
 
                           {m.messageKind === "plan" && (() => {
@@ -3432,6 +3570,7 @@ export default function AgentHub({ notify }: Props) {
                                       )
                                       .then(() => {
                                         notify("已批准方案，可切换到任意 Agent 继续实现");
+                                        void refreshConversations().catch((e) => notify(String(e)));
                                         return loadDetail(detail.conversation.id);
                                       })
                                       .catch((e) => {
@@ -3833,15 +3972,29 @@ export default function AgentHub({ notify }: Props) {
                                 })}
                               </div>
                             )}
-                            {streamingText && (
+                            {(streamingText || activeSteps.length > 0) && (
                               <div className="ah-assistant-body">
-                                <OrcaMarkdown
-                                  content={streamingText}
-                                  conversationId={detail.conversation.id}
-                                  onPreviewImage={(src, alt) =>
-                                    setPreviewImage({ src, alt })
-                                  }
-                                />
+                                {buildInterleavedRunBlocks(streamingText, activeSteps).map(
+                                  (block, bIdx) =>
+                                    block.kind === "text" ? (
+                                      <OrcaMarkdown
+                                        key={`live-txt-${bIdx}`}
+                                        content={block.text}
+                                        conversationId={detail.conversation.id}
+                                        onPreviewImage={(src, alt) =>
+                                          setPreviewImage({ src, alt })
+                                        }
+                                      />
+                                    ) : (
+                                      <RunActivityTimeline
+                                        key={`live-${block.key}`}
+                                        groupKey={`live-${block.key}`}
+                                        subagentSteps={block.subagentSteps}
+                                        toolSteps={block.toolSteps}
+                                        nowTickMs={nowTickMs}
+                                      />
+                                    ),
+                                )}
                               </div>
                             )}
                           </article>
@@ -3856,19 +4009,22 @@ export default function AgentHub({ notify }: Props) {
                 {showInteractiveCard && activeInteractivePrompt && (
                   <InteractiveChoiceCard
                     prompt={activeInteractivePrompt}
-                    disabled={uploadingAttachment}
+                    disabled={uploadingAttachment || submittingPromptId === activeInteractivePrompt.sourceMessageId}
                     onDismiss={() =>
                       setDismissedPromptMsgIds((prev) => ({
                         ...prev,
                         [activeInteractivePrompt.sourceMessageId]: true,
                       }))
                     }
-                    onSubmit={(replyText) => {
-                      setDismissedPromptMsgIds((prev) => ({
-                        ...prev,
-                        [activeInteractivePrompt.sourceMessageId]: true,
-                      }));
-                      void sendMessage(undefined, replyText);
+                    onSubmit={async (replyText) => {
+                      // 只有新消息真正入库后才清除提醒，发送失败时仍可重选。
+                      const id = activeInteractivePrompt.sourceMessageId;
+                      setSubmittingPromptId(id);
+                      try {
+                        await sendMessage(undefined, replyText);
+                      } finally {
+                        setSubmittingPromptId((current) => current === id ? null : current);
+                      }
                     }}
                   />
                 )}
@@ -4067,10 +4223,7 @@ export default function AgentHub({ notify }: Props) {
                               ) : (
                                 <FileText size={13} />
                               )}
-                              <span className="ah-attach-name">{att.name}</span>
-                              <span className="muted" style={{ fontSize: 11 }}>
-                                {formatFileSize(att.size)}
-                              </span>
+                              <AttachmentLabel file={att} />
                               <button
                                 type="button"
                                 className="ah-attach-file-remove"
@@ -4254,13 +4407,19 @@ export default function AgentHub({ notify }: Props) {
                         disabled={Boolean(activeRunId)}
                         refreshing={refreshingModels}
                         onSelect={(next) => {
-                          setConnectionId(next.connectionId);
-                          setModelId(next.modelId);
-                          if (next.effort !== undefined) setEffort(next.effort);
-                          if (next.fastMode !== undefined) setFastMode(next.fastMode);
+                          void persistSelection({
+                            connectionId: next.connectionId,
+                            modelId: next.modelId,
+                            ...(next.effort !== undefined ? { effort: next.effort } : {}),
+                            ...(next.fastMode !== undefined ? { fastMode: next.fastMode } : {}),
+                          });
                         }}
-                        onEffortChange={setEffort}
-                        onFastChange={setFastMode}
+                        onEffortChange={(nextEffort) => {
+                          void persistSelection({ effort: nextEffort });
+                        }}
+                        onFastChange={(nextFast) => {
+                          void persistSelection({ fastMode: nextFast });
+                        }}
                         onRefresh={() => void loadModels(true)}
                       />
                       <Popover.Root

@@ -1714,6 +1714,7 @@ pub fn run_acp_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engine
     let mut tried_resume = false;
     let mut collected = String::new();
     let mut collected_thinking = String::new();
+    let mut saw_tool_since_last_text = false;
     let mut tool_titles: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut next_id = 2i64;
@@ -1761,6 +1762,17 @@ pub fn run_acp_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engine
                         .or_else(|| update.get("text"))
                         .and_then(Value::as_str)
                     {
+                        if saw_tool_since_last_text
+                            && !text.is_empty()
+                            && !collected.is_empty()
+                            && !collected.ends_with('\n')
+                        {
+                            collected.push_str("\n\n");
+                            cb.on_delta("\n\n");
+                        }
+                        if !text.is_empty() {
+                            saw_tool_since_last_text = false;
+                        }
                         collected.push_str(text);
                         cb.on_delta(text);
                         cb.on_activity("正在输出回复…");
@@ -1799,6 +1811,7 @@ pub fn run_acp_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engine
                         tool_titles.insert(tool_id.clone(), label.clone());
                     }
                     let dedup = (!tool_id.is_empty()).then(|| format!("acp:start:{tool_id}"));
+                    saw_tool_since_last_text = true;
                     cb.on_tool("started", &label, update, dedup.as_deref());
                     cb.on_activity(&label);
                 } else if u_type == "tool_call_update" {

@@ -114,6 +114,29 @@ class AgentFeed extends ChangeNotifier {
     }
   }
 
+  // 提问可能先于用量到达，翻页也可能拆开问答。旧提问缺少 runId 时只匹配
+  // 下一次提问前的首条回复，不能按时间猜测或跨轮借用缓存数据。
+  void _linkUsage() {
+    final byRun = <String, RowData>{};
+    RowData? nextUsage;
+    for (var i = messages.length - 1; i >= 0; i--) {
+      final row = messages[i];
+      final run = row['runId'] as String?;
+      if (row['role'] == 'assistant') {
+        nextUsage = row['usage'] as RowData?;
+        if (run != null && run.isNotEmpty && nextUsage != null) {
+          byRun[run] = nextUsage;
+        }
+      } else if (row['role'] == 'user') {
+        final usage = run == null || run.isEmpty ? nextUsage : byRun[run];
+        if (row['usage'] == null && usage != null) {
+          messages[i] = {...row, 'usage': usage};
+        }
+        nextUsage = null;
+      }
+    }
+  }
+
   // 只轮询当前会话的新消息。切换会话、提交和离开页面都会使迟到的响应失效。
   Future<void> refresh({bool index = false, bool older = false}) async {
     if (_disposed || _paused || writing) return;
@@ -168,23 +191,6 @@ class AgentFeed extends ChangeNotifier {
             more = data['more'] == true;
           }
           messages.addAll(batch);
-          // 实时提问先于用量入库，拿到最终回复后同步补全该轮的输入和缓存。
-          if (batch.isNotEmpty) {
-            final usage = {
-              for (final row in batch)
-                if (row['role'] == 'assistant' &&
-                    row['runId'] != null &&
-                    row['usage'] != null)
-                  row['runId']: row['usage'],
-            };
-            if (usage.isNotEmpty) {
-              for (final row in messages) {
-                if (row['role'] == 'user' && usage.containsKey(row['runId'])) {
-                  row['usage'] = usage[row['runId']];
-                }
-              }
-            }
-          }
           if (detail?['runId'] != data['runId']) {
             liveProgress = null;
             live = '';
@@ -202,6 +208,7 @@ class AgentFeed extends ChangeNotifier {
             liveProgress = null;
           }
         }
+        if (batch.isNotEmpty) _linkUsage();
       }
       error = '';
       if (!older && queue.isNotEmpty && !memory._sending.containsKey(id)) {

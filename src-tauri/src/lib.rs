@@ -20,6 +20,7 @@ mod integrations;
 mod knowledge;
 mod local_bugs;
 mod local_skills;
+mod mac_notch;
 mod mail;
 mod mail_history;
 mod mcp;
@@ -258,6 +259,7 @@ pub fn run() {
             app.manage(AppState {
                 store: Mutex::new(store),
             });
+            mac_notch::init(app.handle());
             tray::init(app).map_err(std::io::Error::other)?;
             mail::start_background(app.handle().clone());
             zentao::background::start(app.handle().clone());
@@ -288,6 +290,11 @@ pub fn run() {
             video_downloader::video_downloader_cancel,
             video_downloader::video_downloader_open_path,
             video_downloader::video_downloader_preview_frame,
+            mac_notch::meeting_notch_sync,
+            mac_notch::recording_hud_state,
+            mac_notch::recording_hud_action,
+            mac_notch::recording_hud_set_expanded,
+            mac_notch::recording_hud_drag,
             http_client::http_client_load,
             http_client::http_client_send,
             http_client::http_client_cancel,
@@ -522,6 +529,7 @@ pub fn run() {
             agent_hub::agent_hub_conversations_list,
             agent_hub::agent_hub_conversation_create,
             agent_hub::agent_hub_conversation_collab_save,
+            agent_hub::agent_hub_conversation_selection_save,
             agent_hub::agent_hub_conversation_get,
             agent_hub::agent_hub_git_file_diff,
             agent_hub::agent_hub_conversation_token_stats,
@@ -545,6 +553,7 @@ pub fn run() {
             agent_hub::agent_hub_cancel,
             agent_hub::agent_hub_permission_respond,
             agent_hub::agent_hub_save_attachment,
+            agent_hub::attachments::agent_hub_open_attachment,
             agent_hub::agent_hub_read_local_image,
             agent_hub::agent_hub_compact,
             agent_hub::agent_hub_send,
@@ -576,6 +585,7 @@ pub fn run() {
                 app.state::<agent_hub::AgentHubManager>().shutdown_all();
                 app.state::<video_downloader::VideoDownloaderManager>().shutdown();
                 app.state::<http_client::HttpClientManager>().shutdown();
+                mac_notch::shutdown(app);
             }
             tray::on_run_event(app, event);
         });

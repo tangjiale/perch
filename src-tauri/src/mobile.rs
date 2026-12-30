@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -22,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 const PORT: u16 = 19483;
 const PAIR_WAIT: Duration = Duration::from_secs(90);
+const RECENT_MS: i64 = 90_000;
+const SEEN_FLUSH: Duration = Duration::from_secs(60);
+const RETIRED_LIMIT: usize = 64;
 const UNAVAILABLE: &str = "移动服务已关闭或工作空间已切换";
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -60,6 +64,23 @@ struct Device {
     name: String,
     hash: String,
     since: i64,
+    #[serde(default)]
+    last_seen_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum AuthFailure {
+    Removed,
+    Replaced,
+    Invalid,
+}
+
+// 仅在加密凭据中保留最近失效的摘要，用于解释拒绝原因，绝不据此放行。
+#[derive(Clone, Serialize, Deserialize)]
+struct RetiredGrant {
+    hash: String,
+    reason: AuthFailure,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -71,6 +92,8 @@ struct Identity {
     cert: Vec<u8>,
     key: Vec<u8>,
     devices: Vec<Device>,
+    #[serde(default)]
+    retired: Vec<RetiredGrant>,
 }
 
 fn system_name() -> String {
@@ -100,21 +123,76 @@ impl Identity {
             cert: pair.cert.der().to_vec(),
             key: pair.signing_key.serialize_der(),
             devices: vec![],
+            retired: vec![],
         })
     }
-    fn authorized(&self, token: &str) -> bool {
+    fn device_index(&self, token: &str) -> Option<usize> {
         if token.len() != 64 || !self.enabled {
-            return false;
+            return None;
         }
         let hash = digest(token);
-        self.devices.iter().any(|d| d.hash == hash)
+        self.devices.iter().position(|d| d.hash == hash)
+    }
+    fn authorized(&self, token: &str) -> bool {
+        self.device_index(token).is_some()
+    }
+    fn failure(&self, token: &str) -> Option<AuthFailure> {
+        if self.authorized(token) {
+            return None;
+        }
+        let hash = digest(token);
+        Some(
+            self.retired
+                .iter()
+                .rev()
+                .find(|r| r.hash == hash)
+                .map_or(AuthFailure::Invalid, |r| r.reason),
+        )
+    }
+    fn retire(&mut self, id: &str, reason: AuthFailure) -> Result<(), String> {
+        let index = self
+            .devices
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or("此授权已变更，请刷新设备列表")?;
+        let device = self.devices.remove(index);
+        self.retired.push(RetiredGrant {
+            hash: device.hash,
+            reason,
+        });
+        self.retired
+            .drain(..self.retired.len().saturating_sub(RETIRED_LIMIT));
+        Ok(())
+    }
+    fn for_installation(&self, installation: Option<&str>) -> Option<&Device> {
+        let key = installation?;
+        self.devices
+            .iter()
+            .find(|d| d.installation.as_deref() == Some(key))
+    }
+    // 只有前八位用于核对。每次授权都换完整 ID，旧窗口的移除或提权操作不能命中新授权。
+    fn next_device_id(
+        &self,
+        installation: Option<&str>,
+        previous: Option<&Device>,
+    ) -> Result<String, String> {
+        let mut id = random()?;
+        if let Some(old) = previous {
+            id.replace_range(..8, old.id.get(..8).ok_or("原配对编号无效")?);
+        } else if let Some(key) = installation {
+            let code = digest(format!("{}:{key}", self.owner));
+            id.replace_range(..8, &code[..8]);
+        }
+        while self.devices.iter().any(|d| {
+            Some(d.id.as_str()) != previous.map(|p| p.id.as_str()) && d.id.starts_with(&id[..8])
+        }) {
+            id = random()?;
+        }
+        Ok(id)
     }
     fn agent_allowed(&self, token: &str) -> bool {
-        self.authorized(token)
-            && self
-                .devices
-                .iter()
-                .any(|d| d.agent && d.hash == digest(token))
+        self.device_index(token)
+            .is_some_and(|i| self.devices[i].agent)
     }
 }
 
@@ -127,6 +205,7 @@ struct PairCode {
 
 struct Pending {
     id: String,
+    replaces: Option<String>,
     installation: Option<String>,
     name: String,
     deadline: Instant,
@@ -137,6 +216,8 @@ struct Service {
     generation: PathBuf,
     entry: credential_vault::Entry,
     identity: Identity,
+    seen_entry: credential_vault::Entry,
+    seen_flush: Option<Instant>,
     listener: Option<CancellationToken>,
     code: Option<PairCode>,
     pending: Option<Pending>,
@@ -157,15 +238,30 @@ impl Service {
             .ok_or(UNAVAILABLE)?;
         let entry = credential_vault::entry(&store.workspace_id, "mobile-tls-devices", generation)
             .map_err(|e| e.to_string())?;
-        let identity = match entry.get_password() {
+        let mut identity: Identity = match entry.get_password() {
             Ok(raw) => serde_json::from_str(&raw).map_err(|_| "移动服务凭据损坏")?,
             Err(credential_vault::Error::NoEntry) => Identity::create()?,
             Err(e) => return Err(e.to_string()),
         };
+        let seen_entry =
+            credential_vault::entry(&store.workspace_id, "mobile-last-seen", generation)
+                .map_err(|e| e.to_string())?;
+        // 在线时间独立于授权快照。旧进程刷新时间时不能把已被移除的授权写回。
+        if let Some(seen) = seen_entry
+            .get_password()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, i64>>(&raw).ok())
+        {
+            for device in &mut identity.devices {
+                device.last_seen_at = device.last_seen_at.max(seen.get(&device.id).copied());
+            }
+        }
         Ok(Self {
             generation: store.generation.clone(),
             entry,
             identity,
+            seen_entry,
+            seen_flush: None,
             listener: None,
             code: None,
             pending: None,
@@ -177,6 +273,22 @@ impl Service {
         self.entry.set_password(&raw).map_err(|e| e.to_string())?;
         self.identity = next;
         Ok(())
+    }
+    fn mark_seen(&mut self, index: usize) {
+        // 生成中手机每秒可能轮询多次，内存实时更新，凭据库最多每分钟为此写一次。
+        self.identity.devices[index].last_seen_at = Some(chrono::Utc::now().timestamp_millis());
+        if self.seen_flush.is_none_or(|t| t.elapsed() >= SEEN_FLUSH) {
+            self.seen_flush = Some(Instant::now());
+            let seen: BTreeMap<_, _> = self
+                .identity
+                .devices
+                .iter()
+                .filter_map(|d| d.last_seen_at.map(|t| (&d.id, t)))
+                .collect();
+            if let Ok(raw) = serde_json::to_string(&seen) {
+                let _ = self.seen_entry.set_password(&raw);
+            }
+        }
     }
     fn rename(&mut self, input: &str) -> Result<(), String> {
         let name = input.trim();
@@ -255,13 +367,7 @@ impl Service {
         (value.len() == 64 && value.bytes().all(|v| v.is_ascii_hexdigit())).then(|| digest(value))
     }
     fn probe(&mut self, token: &str, installation: &str) -> Result<Value, String> {
-        let hash = digest(token);
-        let index = self
-            .identity
-            .devices
-            .iter()
-            .position(|d| d.hash == hash)
-            .ok_or(UNAVAILABLE)?;
+        let index = self.identity.device_index(token).ok_or(UNAVAILABLE)?;
         // 旧版已授权设备在首次有效重连时补登记。探测不得合并、替换其他设备。
         if let Some(key) = Self::installation(installation) {
             if self.identity.devices[index].installation.is_none()
@@ -289,12 +395,7 @@ impl Service {
         self.expire();
         let name = name.trim();
         let installation = Self::installation(installation);
-        let replaces = installation.is_some()
-            && self
-                .identity
-                .devices
-                .iter()
-                .any(|d| d.installation == installation);
+        let previous = self.identity.for_installation(installation.as_deref());
         if name.is_empty()
             || name.chars().count() > 64
             || name.chars().any(char::is_control)
@@ -302,14 +403,19 @@ impl Service {
                 .code
                 .as_ref()
                 .is_none_or(|current| current.value != code)
-            || (self.identity.devices.len() >= 32 && !replaces)
+            || (self.identity.devices.len() >= 32 && previous.is_none())
         {
             return Err("二维码无效、过期或设备数已达上限".into());
         }
+        let id = self
+            .identity
+            .next_device_id(installation.as_deref(), previous)?;
+        let replaces = previous.map(|d| d.id.clone());
         self.code = None;
         let (reply, rx) = oneshot::channel();
         self.pending = Some(Pending {
-            id: random()?,
+            id,
+            replaces,
             installation,
             name: name.into(),
             deadline: Instant::now() + PAIR_WAIT,
@@ -329,16 +435,26 @@ impl Service {
         let token = random()?;
         let previous = self.identity.clone();
         let mut next = self.identity.clone();
-        if p.installation.is_some() {
-            next.devices.retain(|d| d.installation != p.installation);
+        // 等待确认时旧设备可能被手动移除，或首次重连补齐了安装标识。
+        if next
+            .for_installation(p.installation.as_deref())
+            .map(|d| &d.id)
+            != p.replaces.as_ref()
+        {
+            return Err("配对记录已变更，请重新扫码确认".into());
         }
+        if let Some(old) = &p.replaces {
+            next.retire(old, AuthFailure::Replaced)?;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
         next.devices.push(Device {
             installation: p.installation,
             agent: false,
             id: p.id.clone(),
             name: p.name,
             hash: digest(&token),
-            since: chrono::Utc::now().timestamp_millis(),
+            since: now,
+            last_seen_at: Some(now),
         });
         self.persist(next)?;
         if p.reply
@@ -347,6 +463,9 @@ impl Service {
         {
             self.persist(previous)?;
             return Err("手机已断开，请重新扫码".into());
+        }
+        if p.replaces.is_some() {
+            self.live = None;
         }
         Ok(())
     }
@@ -362,16 +481,14 @@ impl Service {
     }
     fn revoke(&mut self, id: &str) -> Result<(), String> {
         let mut next = self.identity.clone();
-        next.devices.retain(|d| d.id != id);
-        if next.devices.len() == self.identity.devices.len() {
-            return Err("未找到此设备".into());
-        }
+        next.retire(id, AuthFailure::Removed)?;
         self.persist(next)?;
         self.live = None;
         Ok(())
     }
     fn status(&mut self, addresses: &[http::Address]) -> Value {
         self.expire();
+        let now = chrono::Utc::now().timestamp_millis();
         let urls: Vec<_> = addresses.iter().take(8).map(|a| a.url.as_str()).collect();
         let qr = self.code.as_ref().and_then(|code| {
             let selected = match code.address.as_deref() {
@@ -386,8 +503,16 @@ impl Service {
             "running":self.listener.is_some(), "urls":urls, "addresses":addresses, "qr":qr,
             "qrAddress":self.code.as_ref().and_then(|code|code.address.as_deref()),
             "systemName":system_name(), "machineName":self.identity.machine_name,
-            "pending":self.pending.as_ref().map(|p|json!({"id":p.id,"name":p.name})),
-            "devices":self.identity.devices.iter().map(|d|json!({"id":d.id,"name":d.name,"since":d.since,"agent":d.agent})).collect::<Vec<_>>()
+            "pending":self.pending.as_ref().map(|p|json!({
+                "id":p.id,"name":p.name,
+                "replaceCode":p.replaces.as_ref().and_then(|id| id.get(..8)).map(str::to_ascii_uppercase),
+            })),
+            "devices":self.identity.devices.iter().map(|d|json!({
+                "id":d.id,"name":d.name,"since":d.since,"agent":d.agent,
+                "lastSeenAt":d.last_seen_at,
+                "recentlyOnline":self.listener.is_some() && d.last_seen_at.is_some_and(|seen|
+                    (0..=RECENT_MS).contains(&now.saturating_sub(seen))),
+            })).collect::<Vec<_>>()
         })
     }
 }

@@ -793,6 +793,36 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
         })
     });
 
+    fn is_stream_json_subagent_tool(name: &str) -> bool {
+        matches!(
+            name.trim().to_lowercase().as_str(),
+            "agent" | "task" | "subagent" | "dispatch_agent"
+        )
+    }
+
+    fn extract_stream_json_subagent_name(block: &Value) -> String {
+        for ptr in [
+            "/input/name",
+            "/input/subagent_type",
+            "/input/description",
+            "/name",
+        ] {
+            if let Some(s) = block
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| {
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("agent")
+                        && !t.eq_ignore_ascii_case("task")
+                })
+            {
+                return truncate_chars(s, 36);
+            }
+        }
+        "子代理".to_string()
+    }
+
     struct StreamBlockState {
         kind: String,
         id: String,
@@ -807,14 +837,45 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
         streamed_text_this_msg: bool,
         streamed_thinking_this_msg: bool,
         need_paragraph_break: bool,
+        saw_tool_since_last_text: bool,
         active_blocks: std::collections::HashMap<u64, StreamBlockState>,
         tool_labels_by_id: std::collections::HashMap<String, String>,
+        subagent_names_by_tool_id: std::collections::HashMap<String, String>,
         started_tool_ids: std::collections::HashSet<String>,
     }
 
     impl StreamJsonState {
-        fn handle_stream_event(&mut self, ev: &Value, cb: &dyn EngineCallbacks) {
+        fn subagent_label_for_parent(&self, parent_tool_use_id: &str) -> String {
+            self.subagent_names_by_tool_id
+                .get(parent_tool_use_id)
+                .cloned()
+                .unwrap_or_else(|| "子代理".to_string())
+        }
+
+        fn handle_stream_event(
+            &mut self,
+            ev: &Value,
+            parent_tool_use_id: Option<&str>,
+            cb: &dyn EngineCallbacks,
+        ) {
             let ev_kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            if let Some(parent_id) = parent_tool_use_id {
+                // 子代理内部流事件不混入主线程正文、思考和顶层工具列表，仅更新实时活动摘要。
+                if ev_kind == "content_block_start" {
+                    if let Some(block) = ev.get("content_block") {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let label = format_tool_label(name, block);
+                            let who = self.subagent_label_for_parent(parent_id);
+                            cb.on_activity(&format!("[{who}] {label}"));
+                        }
+                    }
+                }
+                return;
+            }
             match ev_kind {
                 "message_start" => {
                     self.streamed_text_this_msg = false;
@@ -840,7 +901,10 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                         );
                         cb.on_activity("正在思考…");
                     } else if btype == "text" {
-                        if !self.collected.is_empty() && !self.collected.ends_with("\n\n") {
+                        if (self.saw_tool_since_last_text || !self.collected.is_empty())
+                            && !self.collected.is_empty()
+                            && !self.collected.ends_with("\n\n")
+                        {
                             self.need_paragraph_break = true;
                         }
                         self.active_blocks.insert(
@@ -865,12 +929,18 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                             .to_string();
                         let label = format_tool_label(&name, block);
                         if !id.is_empty() {
+                            if is_stream_json_subagent_tool(&name) {
+                                self.subagent_names_by_tool_id
+                                    .insert(id.clone(), extract_stream_json_subagent_name(block));
+                            }
                             self.tool_labels_by_id.insert(id.clone(), label.clone());
                             if self.started_tool_ids.insert(id.clone()) {
                                 let dedup = format!("sj:start:{id}");
+                                self.saw_tool_since_last_text = true;
                                 cb.on_tool("started", &label, block, Some(&dedup));
                             }
                         } else {
+                            self.saw_tool_since_last_text = true;
                             cb.on_tool("started", &label, block, None);
                         }
                         cb.on_activity(&label);
@@ -910,11 +980,16 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
                                 self.streamed_text_this_msg = true;
-                                if self.need_paragraph_break {
+                                if self.need_paragraph_break
+                                    || (self.saw_tool_since_last_text
+                                        && !self.collected.is_empty()
+                                        && !self.collected.ends_with('\n'))
+                                {
                                     self.collected.push_str("\n\n");
                                     cb.on_delta("\n\n");
                                     self.need_paragraph_break = false;
                                 }
+                                self.saw_tool_since_last_text = false;
                                 self.collected.push_str(text);
                                 cb.on_delta(text);
                                 cb.on_activity("正在输出回复…");
@@ -944,6 +1019,12 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                 });
                                 let label = format_tool_label(&state.name, &enriched);
                                 if !state.id.is_empty() {
+                                    if is_stream_json_subagent_tool(&state.name) {
+                                        self.subagent_names_by_tool_id.insert(
+                                            state.id.clone(),
+                                            extract_stream_json_subagent_name(&enriched),
+                                        );
+                                    }
                                     self.tool_labels_by_id.insert(state.id.clone(), label.clone());
                                 }
                                 cb.on_tool("updated", &label, &enriched, None);
@@ -964,8 +1045,10 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
         streamed_text_this_msg: false,
         streamed_thinking_this_msg: false,
         need_paragraph_break: false,
+        saw_tool_since_last_text: false,
         active_blocks: std::collections::HashMap::new(),
         tool_labels_by_id: std::collections::HashMap::new(),
+        subagent_names_by_tool_id: std::collections::HashMap::new(),
         started_tool_ids: std::collections::HashSet::new(),
     };
     let mut is_compacting = false;
@@ -1056,6 +1139,81 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                 }
                                 cb.on_compaction("completed", &detail);
                                 cb.on_activity("上下文压缩完成，继续处理…");
+                            } else if matches!(
+                                subtype,
+                                "task_started" | "task_progress" | "task_notification"
+                            ) {
+                                let tool_use_id = v
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let task_id = v
+                                    .get("task_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("task");
+                                let desc = v
+                                    .get("description")
+                                    .or_else(|| v.get("summary"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("子代理任务");
+                                let status_str = v
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let kind_str = if subtype == "task_notification" {
+                                    if matches!(status_str.as_str(), "failed" | "error" | "stopped") {
+                                        "interrupted"
+                                    } else {
+                                        "completed"
+                                    }
+                                } else {
+                                    "started"
+                                };
+                                let label = if let Some(tid) = tool_use_id {
+                                    st.subagent_names_by_tool_id
+                                        .entry(tid.to_string())
+                                        .or_insert_with(|| truncate_chars(desc, 36))
+                                        .clone()
+                                } else {
+                                    truncate_chars(desc, 36)
+                                };
+                                let summary = match kind_str {
+                                    "completed" => format!("{label} 已完成"),
+                                    "interrupted" => format!("{label} 已中断"),
+                                    _ => format!("{label} 开始工作"),
+                                };
+                                cb.on_activity(&summary);
+                                let sub_detail = json!({
+                                    "id": tool_use_id.unwrap_or(task_id),
+                                    "type": "subAgentActivity",
+                                    "kind": kind_str,
+                                    "taskId": task_id,
+                                    "status": status_str,
+                                    "description": desc,
+                                    "_perchSubagents": [{
+                                        "threadId": tool_use_id.unwrap_or(task_id),
+                                        "nickname": label,
+                                        "status": kind_str,
+                                        "message": v.get("summary").or_else(|| v.get("description")),
+                                    }],
+                                });
+                                if tool_use_id.is_some() {
+                                    cb.on_tool("updated", &summary, &sub_detail, None);
+                                } else {
+                                    let phase = match kind_str {
+                                        "completed" => "completed",
+                                        "interrupted" => "failed",
+                                        _ => "started",
+                                    };
+                                    let dedup = format!("sj:task:{phase}:{task_id}");
+                                    cb.on_tool(phase, &summary, &sub_detail, Some(&dedup));
+                                }
                             } else if subtype == "status" {
                                 let status_str = v
                                     .get("status")
@@ -1086,24 +1244,55 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                             }
                         }
                         "stream_event" => {
+                            let parent_id = v
+                                .get("parent_tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
                             if let Some(inner) = v.get("event") {
-                                st.handle_stream_event(inner, cb);
+                                st.handle_stream_event(inner, parent_id, cb);
                             }
                         }
                         "message_start"
                         | "content_block_start"
                         | "content_block_delta"
                         | "content_block_stop" => {
-                            st.handle_stream_event(&v, cb);
+                            let parent_id = v
+                                .get("parent_tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            st.handle_stream_event(&v, parent_id, cb);
                         }
                         "assistant" => {
-                            if let Some(model) = v.pointer("/message/model").and_then(Value::as_str)
-                            {
-                                result.actual_model = Some(model.to_string());
+                            let parent_id = v
+                                .get("parent_tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            if parent_id.is_none() {
+                                if let Some(model) =
+                                    v.pointer("/message/model").and_then(Value::as_str)
+                                {
+                                    result.actual_model = Some(model.to_string());
+                                }
                             }
                             if let Some(blocks) =
                                 v.pointer("/message/content").and_then(Value::as_array)
                             {
+                                if let Some(pid_tool) = parent_id {
+                                    let who = st.subagent_label_for_parent(pid_tool);
+                                    for block in blocks {
+                                        if block.get("type").and_then(Value::as_str)
+                                            == Some("tool_use")
+                                        {
+                                            let name = block
+                                                .get("name")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("tool");
+                                            let label = format_tool_label(name, block);
+                                            cb.on_activity(&format!("[{who}] {label}"));
+                                        }
+                                    }
+                                    continue;
+                                }
                                 for block in blocks {
                                     let btype =
                                         block.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1133,10 +1322,13 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                                 block.get("text").and_then(Value::as_str)
                                             {
                                                 if !text.is_empty() {
-                                                    if !st.collected.is_empty() {
+                                                    if !st.collected.is_empty()
+                                                        && !st.collected.ends_with('\n')
+                                                    {
                                                         st.collected.push_str("\n\n");
                                                         cb.on_delta("\n\n");
                                                     }
+                                                    st.saw_tool_since_last_text = false;
                                                     st.collected.push_str(text);
                                                     cb.on_delta(text);
                                                 }
@@ -1154,14 +1346,22 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                                             .unwrap_or("tool");
                                         let label = format_tool_label(name, block);
                                         if !id.is_empty() {
+                                            if is_stream_json_subagent_tool(name) {
+                                                st.subagent_names_by_tool_id.insert(
+                                                    id.clone(),
+                                                    extract_stream_json_subagent_name(block),
+                                                );
+                                            }
                                             st.tool_labels_by_id.insert(id.clone(), label.clone());
                                             if st.started_tool_ids.insert(id.clone()) {
                                                 let dedup = format!("sj:start:{id}");
+                                                st.saw_tool_since_last_text = true;
                                                 cb.on_tool("started", &label, block, Some(&dedup));
                                             } else {
                                                 cb.on_tool("updated", &label, block, None);
                                             }
                                         } else {
+                                            st.saw_tool_since_last_text = true;
                                             cb.on_tool("started", &label, block, None);
                                         }
                                         cb.on_activity(&label);
@@ -1170,6 +1370,13 @@ pub fn run_stream_json_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -
                             }
                         }
                         "user" => {
+                            let parent_id = v
+                                .get("parent_tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            if parent_id.is_some() {
+                                continue;
+                            }
                             if let Some(blocks) =
                                 v.pointer("/message/content").and_then(Value::as_array)
                             {

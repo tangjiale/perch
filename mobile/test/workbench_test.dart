@@ -25,7 +25,7 @@ class _PC extends Desktop {
 
   Completer<void>? slow;
   String? fail;
-  List<RowData>? tasks, bugs;
+  List<RowData>? tasks, bugs, requirements;
   int restoreFailures = 0;
   @override
   Future<void> init() async {
@@ -47,6 +47,7 @@ class _PC extends Desktop {
     if (path == '/get') return {'id': kind, 'title': '示例$kind', 'revision': 1};
     if (kind == 'task' && tasks != null) return tasks;
     if (kind == 'bug' && bugs != null) return bugs;
+    if (kind == 'requirement' && requirements != null) return requirements;
     return [
       {
         'id': kind,
@@ -343,12 +344,50 @@ void main() {
     await t.pumpAndSettle();
     expect(pc.calls, ['bug', 'task']);
   });
-  testWidgets('历史转换需求不回到待处理，删除关联任务仍显示已转任务', (t) async {
+  testWidgets('默认只看待转换，删除关联任务后仍可在已转换中找到历史需求', (t) async {
     await open(t);
     expect(find.text('示例requirement'), findsNothing);
     await t.tap(find.text('需求'));
     await t.pumpAndSettle();
-    expect(find.text('已转任务'), findsOneWidget);
+    expect(find.text('暂无待转换的需求'), findsOneWidget);
+    await t.tap(find.text('已转换'));
+    await t.pumpAndSettle();
+    expect(find.text('示例requirement'), findsOneWidget);
+  });
+  testWidgets('需求按转换状态和关键词共同筛选，兼容仅有转换时间或任务关联', (t) async {
+    await open(t);
+    pc.requirements = [
+      {'title': '尚未处理', 'summary': '支付'},
+      {'title': '历史需求', 'convertedAt': 3000},
+      {'title': '关联需求', 'taskId': 't', 'summary': '支付'},
+    ];
+    await t.tap(find.text('需求'));
+    await t.pumpAndSettle();
+    expect(find.text('尚未处理'), findsOneWidget);
+    expect(find.text('历史需求'), findsNothing);
+    expect(find.text('关联需求'), findsNothing);
+    await t.tap(find.text('已转换'));
+    await t.pumpAndSettle();
+    expect(find.text('尚未处理'), findsNothing);
+    expect(find.text('历史需求'), findsOneWidget);
+    await t.enterText(find.byType(CupertinoSearchTextField), '支付');
+    await t.pumpAndSettle();
+    expect(find.text('历史需求'), findsNothing);
+    expect(find.text('关联需求'), findsOneWidget);
+    await t.tap(find.text('待转换'));
+    await t.pumpAndSettle();
+    expect(find.text('尚未处理'), findsOneWidget);
+    expect(find.text('关联需求'), findsNothing);
+    await t.tap(find.text('全部'));
+    await t.pumpAndSettle();
+    expect(find.text('关联需求'), findsOneWidget);
+    expect(find.text('历史需求'), findsNothing);
+    await t.tap(find.text('任务'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('需求'));
+    await t.pumpAndSettle();
+    expect(find.text('尚未处理'), findsOneWidget);
+    expect(find.text('关联需求'), findsNothing);
   });
   testWidgets('从未录音的会议详情开始转录时沿用旧会议，不再次创建', (t) async {
     await open(t);

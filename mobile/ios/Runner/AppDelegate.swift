@@ -2,6 +2,7 @@ import ActivityKit
 import AVFAudio
 import AudioToolbox
 import Flutter
+import QuickLook
 import UIKit
 import UniformTypeIdentifiers
 
@@ -224,7 +225,75 @@ private final class PCMInput {
   }
 }
 
-private final class AgentDocumentPicker: NSObject, UIDocumentPickerDelegate {
+private final class AgentDocumentPicker: NSObject, UIDocumentPickerDelegate, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+  private var previewURL: URL?
+  private var preparing = false
+
+  func preview(_ args: Any?, result: @escaping FlutterResult) {
+    guard let values = args as? [String: Any], let name = values["name"] as? String,
+          !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
+          let data = (values["bytes"] as? FlutterStandardTypedData)?.data,
+          data.count <= 20 * 1024 * 1024, !preparing, previewURL == nil, pending == nil else {
+      result(FlutterError(code: "file", message: "暂时无法预览附件", details: nil))
+      return
+    }
+    preparing = true
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let url = dir.appendingPathComponent(name, isDirectory: false)
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+      } catch {
+        try? FileManager.default.removeItem(at: dir)
+        DispatchQueue.main.async {
+          self.preparing = false
+          result(FlutterError(code: "file", message: "无法读取附件", details: nil))
+        }
+        return
+      }
+      DispatchQueue.main.async {
+        self.preparing = false
+        guard let root = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+          .first(where: { $0.activationState == .foregroundActive })?
+          .windows.first(where: { $0.isKeyWindow })?.rootViewController,
+          root.presentedViewController == nil else {
+          try? FileManager.default.removeItem(at: dir)
+          result(FlutterError(code: "busy", message: "暂时无法预览附件", details: nil))
+          return
+        }
+        self.previewURL = url
+        if QLPreviewController.canPreview(url as NSURL) {
+          let preview = QLPreviewController()
+          preview.dataSource = self
+          preview.delegate = self
+          root.present(preview, animated: true)
+        } else {
+          // 不支持预览的格式可存入「文件」或交给对应应用。
+          let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+          sheet.popoverPresentationController?.sourceView = root.view
+          sheet.popoverPresentationController?.sourceRect = CGRect(
+            x: root.view.bounds.midX, y: root.view.bounds.midY, width: 1, height: 1)
+          sheet.completionWithItemsHandler = { [weak self] _, _, _, _ in self?.finishPreview() }
+          root.present(sheet, animated: true)
+        }
+        result(nil)
+      }
+    }
+  }
+
+  func numberOfPreviewItems(in controller: QLPreviewController) -> Int { previewURL == nil ? 0 : 1 }
+  func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+    return previewURL! as NSURL
+  }
+  func previewControllerDidDismiss(_ controller: QLPreviewController) { finishPreview() }
+
+  private func finishPreview() {
+    guard let url = previewURL else { return }
+    previewURL = nil
+    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+  }
+
   private var pending: FlutterResult?
 
   func pick(_ result: @escaping FlutterResult) {
@@ -276,8 +345,11 @@ private final class AgentDocumentPicker: NSObject, UIDocumentPickerDelegate {
     let messenger = engineBridge.applicationRegistrar.messenger()
     FlutterMethodChannel(name: "perch/agent-files", binaryMessenger: messenger)
       .setMethodCallHandler { [agentPicker] call, result in
-        guard call.method == "pick" else { result(FlutterMethodNotImplemented); return }
-        agentPicker.pick(result)
+        switch call.method {
+        case "pick": agentPicker.pick(result)
+        case "preview": agentPicker.preview(call.arguments, result: result)
+        default: result(FlutterMethodNotImplemented)
+        }
       }
     let updates = FlutterMethodChannel(name: "perch/update", binaryMessenger: messenger)
     updates.setMethodCallHandler { call, result in

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use super::engines::kill_process_group;
+use super::types::PendingPermission;
 
 #[derive(Clone)]
 pub struct ActiveRunHandle {
@@ -28,8 +29,8 @@ struct InnerState {
     live_compacting: HashMap<String, serde_json::Value>,
     /// 内存单写者工作树锁：canonical_root -> run_id
     workspace_writers: HashMap<PathBuf, String>,
-    /// 一次性权限审批等待通道：request_id -> Sender<decision>
-    pending_permissions: HashMap<String, mpsc::Sender<String>>,
+    /// 只有仍可响应的请求才出现在侧栏，历史事件不能代表当前审批状态。
+    pending_permissions: HashMap<String, (PendingPermission, mpsc::Sender<String>)>,
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +56,15 @@ impl AgentHubManager {
         let Some(handle) = guard.by_conversation.get(conversation) else { return Default::default() };
         let (seq, text) = guard.live_text.get(&handle.run_id).cloned().unwrap_or_default();
         (Some(handle.run_id.clone()), seq, text)
+    }
+
+    pub fn live_text_utf16_len(&self, run: &str) -> usize {
+        let Ok(guard) = self.inner.lock() else { return 0 };
+        guard
+            .live_text
+            .get(run)
+            .map(|(_, text)| text.encode_utf16().count())
+            .unwrap_or(0)
     }
 
     pub fn append_thinking(&self, run: &str, delta: &str) -> i64 {
@@ -128,6 +138,7 @@ impl AgentHubManager {
     pub fn release_run(&self, run_id: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(handle) = guard.by_run.remove(run_id) {
+                guard.pending_permissions.retain(|_, (p, _)| p.run_id != run_id);
                 guard.live_text.remove(run_id);
                 guard.live_thinking.remove(run_id);
                 guard.live_activity.remove(run_id);
@@ -160,13 +171,18 @@ impl AgentHubManager {
 
     pub fn cancel_run(&self, run_id: &str) -> Result<bool, String> {
         let handle = {
-            let guard = self.inner.lock().map_err(|e| e.to_string())?;
-            guard.by_run.get(run_id).cloned()
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            let handle = guard.by_run.get(run_id).cloned();
+            if let Some(h) = &handle {
+                h.cancelled.store(true, Ordering::SeqCst);
+                // 释放发送端，让阻塞中的审批立即结束。
+                guard.pending_permissions.retain(|_, (p, _)| p.run_id != run_id);
+            }
+            handle
         };
         let Some(handle) = handle else {
             return Ok(false);
         };
-        handle.cancelled.store(true, Ordering::SeqCst);
         let pid = handle.pid.load(Ordering::SeqCst);
         if pid > 0 {
             kill_process_group(pid);
@@ -174,16 +190,37 @@ impl AgentHubManager {
         Ok(true)
     }
 
-    pub fn wait_permission(&self, request_id: &str, timeout: std::time::Duration) -> String {
+    pub fn pending_permissions(&self) -> HashMap<String, PendingPermission> {
+        let Ok(guard) = self.inner.lock() else { return HashMap::new() };
+        guard.pending_permissions.values().filter_map(|(p, _)| {
+            let handle = guard.by_run.get(&p.run_id)?;
+            Some((handle.conversation_id.clone(), p.clone()))
+        }).collect()
+    }
+
+    pub fn wait_permission(
+        &self,
+        request: PendingPermission,
+        timeout: std::time::Duration,
+        on_registered: impl FnOnce(),
+    ) -> String {
         let (tx, rx) = mpsc::channel::<String>();
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_permissions.insert(request_id.to_string(), tx);
+        let request_id = request.request_id.clone();
+        {
+            let Ok(mut guard) = self.inner.lock() else { return "deny".into() };
+            let Some(handle) = guard.by_run.get(&request.run_id) else { return "deny".into() };
+            if handle.cancelled.load(Ordering::SeqCst) {
+                return "deny".into();
+            }
+            guard.pending_permissions.insert(request_id.clone(), (request, tx));
         }
+        // 先注册通道再通知界面，避免快速响应时找不到请求。
+        on_registered();
         let result = rx
             .recv_timeout(timeout)
             .unwrap_or_else(|_| "deny".to_string());
         if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_permissions.remove(request_id);
+            guard.pending_permissions.remove(&request_id);
         }
         result
     }
@@ -193,7 +230,7 @@ impl AgentHubManager {
             let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
             guard.pending_permissions.remove(request_id)
         };
-        if let Some(tx) = sender {
+        if let Some((_, tx)) = sender {
             let _ = tx.send(decision.to_string());
             Ok(true)
         } else {
@@ -205,7 +242,7 @@ impl AgentHubManager {
     pub fn shutdown_all(&self) {
         let handles: Vec<ActiveRunHandle> = match self.inner.lock() {
             Ok(mut guard) => {
-                for (_, tx) in guard.pending_permissions.drain() {
+                for (_, (_, tx)) in guard.pending_permissions.drain() {
                     let _ = tx.send("deny".to_string());
                 }
                 guard.by_run.values().cloned().collect()

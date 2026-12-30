@@ -25,6 +25,10 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "perch/agent-files")
             .setMethodCallHandler { call, reply ->
+                if (call.method == "preview") {
+                    previewAgentFile(this, call, reply)
+                    return@setMethodCallHandler
+                }
                 if (call.method != "pick") return@setMethodCallHandler reply.notImplemented()
                 if (fileResult != null) return@setMethodCallHandler reply.error("busy", "正在选择文件", null)
                 fileResult = reply

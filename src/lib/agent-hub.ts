@@ -101,6 +101,24 @@ export interface AgentHubConversation {
   updatedAt: number;
 }
 
+export interface AgentHubConversationListItem extends AgentHubConversation {
+  pendingPermission: {
+    requestId: string;
+    runId: string;
+    title: string;
+    detail: Record<string, unknown>;
+  } | null;
+  promptSource: {
+    id: string;
+    content: string;
+    toolPayloads: Record<string, unknown>[];
+  } | null;
+}
+
+export type SidebarConversation = Omit<AgentHubConversationListItem, "promptSource"> & {
+  prompt: AgentHubInteractivePrompt | null;
+};
+
 export interface AgentHubMessage {
   id: string;
   conversationId: string;
@@ -1689,8 +1707,49 @@ export interface AgentHubToolStep {
   phase: "running" | "completed" | "failed";
   startedAt: number;
   endedAt?: number;
+  textOffset?: number;
   detail?: Record<string, unknown>;
 }
+
+export interface SubagentItemInfo {
+  id: string;
+  nickname: string;
+  role?: string;
+  model?: string;
+  status: "started" | "completed" | "failed" | "interacted";
+  message?: string;
+  prompt?: string;
+}
+
+export interface SubagentGroupInfo {
+  items: SubagentItemInfo[];
+  summaryText: string;
+  hasRunning: boolean;
+}
+
+export interface ToolGroupSummary {
+  icon: "edit" | "read" | "command" | "web" | "mcp" | "other";
+  summaryText: string;
+  isRunning: boolean;
+  counts: {
+    read: number;
+    search: number;
+    edit: number;
+    command: number;
+    mcp: number;
+    web: number;
+    other: number;
+  };
+}
+
+export type InterleavedRunBlock =
+  | { kind: "text"; text: string }
+  | {
+      kind: "activity";
+      key: string;
+      subagentSteps: AgentHubToolStep[];
+      toolSteps: AgentHubToolStep[];
+    };
 
 export interface AgentHubQueuedMessage {
   id: string;
@@ -1762,6 +1821,11 @@ export function aggregateRunToolSteps(events: AgentHubEvent[]): AgentHubToolStep
       ev.payload?.detail && typeof ev.payload.detail === "object"
         ? (ev.payload.detail as Record<string, unknown>)
         : undefined;
+    const rawOffset = ev.payload?.textOffset;
+    const textOffset =
+      typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset >= 0
+        ? Math.floor(rawOffset)
+        : undefined;
     const phase: AgentHubToolStep["phase"] =
       ev.eventType === "tool.failed"
         ? "failed"
@@ -1778,6 +1842,7 @@ export function aggregateRunToolSteps(events: AgentHubEvent[]): AgentHubToolStep
         phase,
         startedAt: ev.createdAt,
         endedAt: phase === "running" ? undefined : ev.createdAt,
+        textOffset,
         detail,
       });
       continue;
@@ -1798,9 +1863,9 @@ export function aggregateRunToolSteps(events: AgentHubEvent[]): AgentHubToolStep
         ? current.endedAt
         : current.endedAt ?? ev.createdAt;
     const nextDetail =
-      detail && (!current.detail || Object.keys(detail).length >= Object.keys(current.detail).length)
-        ? detail
-        : current.detail;
+      current.detail && detail
+        ? { ...current.detail, ...detail }
+        : detail || current.detail;
 
     steps[existingIdx] = {
       ...current,
@@ -1808,6 +1873,7 @@ export function aggregateRunToolSteps(events: AgentHubEvent[]): AgentHubToolStep
       phase: nextPhase,
       startedAt: Math.min(current.startedAt, ev.createdAt),
       endedAt: nextEndedAt,
+      textOffset: current.textOffset ?? textOffset,
       detail: nextDetail,
     };
   }
@@ -1872,7 +1938,28 @@ export function extractToolDetailPreview(
   const changesText = pickText(detail.changes);
   if (changesText && !cmd) parts.push(changesText);
 
+  const promptText = pickText(detail.prompt) || pickText(input?.prompt);
+  if (promptText && !cmd) parts.push(promptText);
+
+  const subagents = Array.isArray(detail._perchSubagents)
+    ? detail._perchSubagents
+    : null;
+  if (subagents && subagents.length > 0) {
+    const lines = subagents
+      .map((entry) => {
+        if (!entry || typeof entry !== "object") return "";
+        const rec = entry as Record<string, unknown>;
+        const nick = typeof rec.nickname === "string" ? rec.nickname.trim() : "";
+        const msg = typeof rec.message === "string" ? rec.message.trim() : "";
+        if (nick && msg) return `${nick}: ${msg}`;
+        return nick || msg;
+      })
+      .filter(Boolean);
+    if (lines.length > 0) parts.push(lines.join("\n"));
+  }
+
   const output =
+    pickText(detail.aggregatedOutput) ||
     pickText(detail.aggregated_output) ||
     pickText(detail.output) ||
     pickText(detail.content) ||
@@ -1887,6 +1974,378 @@ export function extractToolDetailPreview(
   return combined.length > maxChars
     ? `${combined.slice(0, maxChars).trimEnd()}…`
     : combined;
+}
+
+type ToolCategory = "read" | "search" | "edit" | "command" | "mcp" | "web" | "other";
+
+export function classifyToolStep(step: AgentHubToolStep): {
+  isSubagent: boolean;
+  counts: Partial<Record<ToolCategory, number>>;
+} {
+  const detail = step.detail || {};
+  const itemType = typeof detail.type === "string" ? detail.type.trim() : "";
+  const rawName = typeof detail.name === "string" ? detail.name.trim() : "";
+  const kind = typeof detail.kind === "string" ? detail.kind.trim().toLowerCase() : "";
+  const lowerItemType = itemType.toLowerCase();
+  const lowerRawName = rawName.toLowerCase();
+  const lowerStepName = step.name.trim().toLowerCase();
+
+  if (
+    lowerItemType === "collabagenttoolcall" ||
+    lowerItemType === "subagentactivity" ||
+    Array.isArray(detail._perchSubagents) ||
+    ["agent", "task", "invoke_subagent", "subagent", "dispatch_agent", "define_subagent", "run_workflow", "swarm"].includes(
+      lowerRawName,
+    ) ||
+    lowerStepName.startsWith("子代理:") ||
+    lowerStepName.startsWith("启动子代理") ||
+    lowerStepName.startsWith("等待子代理") ||
+    lowerStepName.startsWith("通知子代理") ||
+    lowerStepName.startsWith("恢复子代理") ||
+    lowerStepName.startsWith("关闭子代理") ||
+    lowerStepName.startsWith("中断子代理") ||
+    lowerStepName.startsWith("查看子代理") ||
+    lowerStepName.endsWith("开始工作") ||
+    lowerStepName.endsWith("已完成") && lowerItemType === "subagentactivity"
+  ) {
+    return { isSubagent: true, counts: {} };
+  }
+
+  if (lowerItemType === "commandexecution") {
+    const actions = Array.isArray(detail.commandActions) ? detail.commandActions : [];
+    if (actions.length > 0) {
+      const counts: Partial<Record<ToolCategory, number>> = {};
+      for (const act of actions) {
+        const at =
+          act && typeof act === "object" && "type" in act
+            ? String((act as Record<string, unknown>).type || "").toLowerCase()
+            : "";
+        if (at === "read" || at === "listfiles") {
+          counts.read = (counts.read || 0) + 1;
+        } else if (at === "search") {
+          counts.search = (counts.search || 0) + 1;
+        } else {
+          counts.command = (counts.command || 0) + 1;
+        }
+      }
+      return { isSubagent: false, counts };
+    }
+    return { isSubagent: false, counts: { command: 1 } };
+  }
+
+  if (lowerItemType === "filechange") {
+    const changes = Array.isArray(detail.changes) ? detail.changes : [];
+    return { isSubagent: false, counts: { edit: Math.max(1, changes.length) } };
+  }
+
+  if (lowerItemType === "mcptoolcall" || lowerItemType === "dynamictoolcall" || lowerStepName.startsWith("mcp:")) {
+    return { isSubagent: false, counts: { mcp: 1 } };
+  }
+
+  if (lowerItemType === "websearch" || lowerStepName.startsWith("搜索网页")) {
+    return { isSubagent: false, counts: { web: 1 } };
+  }
+
+  if (
+    ["read", "read_file", "view_file", "list_dir", "listfiles"].includes(lowerRawName) ||
+    kind === "read" ||
+    lowerStepName.startsWith("读取文件") ||
+    lowerStepName.startsWith("查看图片") ||
+    lowerItemType === "imageview"
+  ) {
+    return { isSubagent: false, counts: { read: 1 } };
+  }
+
+  if (
+    ["grep", "glob", "search", "batch_search", "ripgrep", "find_files"].includes(lowerRawName) ||
+    kind === "search" ||
+    lowerStepName.startsWith("搜索:") ||
+    lowerStepName.startsWith("搜索代码")
+  ) {
+    return { isSubagent: false, counts: { search: 1 } };
+  }
+
+  if (
+    ["edit", "edit_file", "multiedit", "apply_patch", "write", "write_file", "create_file"].includes(lowerRawName) ||
+    kind === "edit" ||
+    lowerStepName.startsWith("编辑文件") ||
+    lowerStepName.startsWith("写入文件") ||
+    lowerStepName.startsWith("修改文件") ||
+    /^修改\s+\d+\s+个文件/.test(step.name.trim())
+  ) {
+    return { isSubagent: false, counts: { edit: 1 } };
+  }
+
+  if (
+    ["bash", "shell", "run_command", "execute_command", "terminal"].includes(lowerRawName) ||
+    kind === "execute" ||
+    lowerStepName.startsWith("执行命令")
+  ) {
+    return { isSubagent: false, counts: { command: 1 } };
+  }
+
+  return { isSubagent: false, counts: { other: 1 } };
+}
+
+function normalizeSubagentStatus(
+  rawStatus: unknown,
+  fallbackPhase: AgentHubToolStep["phase"],
+  itemKind?: string,
+): SubagentItemInfo["status"] {
+  const s = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+  if (itemKind === "completed" || ["completed", "done", "succeeded", "shutdown"].includes(s)) {
+    return "completed";
+  }
+  if (itemKind === "interrupted" || ["failed", "error", "errored", "interrupted", "notfound"].includes(s)) {
+    return "failed";
+  }
+  if (itemKind === "interacted") return "interacted";
+  if (["running", "pendinginit", "inprogress", "started"].includes(s)) return "started";
+  if (fallbackPhase === "completed") return "completed";
+  if (fallbackPhase === "failed") return "failed";
+  return "started";
+}
+
+function joinChineseNames(names: string[]): string {
+  if (names.length === 0) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]}和${names[1]}`;
+  return `${names.slice(0, -1).join("、")}和${names[names.length - 1]}`;
+}
+
+export function buildSubagentGroupInfo(steps: AgentHubToolStep[]): SubagentGroupInfo {
+  const byId = new Map<string, SubagentItemInfo>();
+
+  for (const step of steps) {
+    const detail = step.detail || {};
+    const prompt = typeof detail.prompt === "string" && detail.prompt.trim()
+      ? detail.prompt.trim()
+      : undefined;
+    const itemKind = typeof detail.kind === "string" ? detail.kind.trim().toLowerCase() : undefined;
+    const subs = Array.isArray(detail._perchSubagents) ? detail._perchSubagents : [];
+
+    if (subs.length > 0) {
+      for (const raw of subs) {
+        if (!raw || typeof raw !== "object") continue;
+        const rec = raw as Record<string, unknown>;
+        const id =
+          typeof rec.threadId === "string" && rec.threadId.trim()
+            ? rec.threadId.trim()
+            : step.id;
+        const nickname =
+          typeof rec.nickname === "string" && rec.nickname.trim()
+            ? rec.nickname.trim()
+            : typeof rec.role === "string" && rec.role.trim()
+              ? rec.role.trim()
+              : "子代理";
+        const status = normalizeSubagentStatus(rec.status, step.phase, itemKind);
+        const prev = byId.get(id);
+        byId.set(id, {
+          id,
+          nickname,
+          role: typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : prev?.role,
+          model: typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : prev?.model,
+          status,
+          message:
+            typeof rec.message === "string" && rec.message.trim()
+              ? rec.message.trim()
+              : prev?.message,
+          prompt: prompt || prev?.prompt,
+        });
+      }
+      continue;
+    }
+
+    const input =
+      detail.input && typeof detail.input === "object"
+        ? (detail.input as Record<string, unknown>)
+        : detail.rawInput && typeof detail.rawInput === "object"
+          ? (detail.rawInput as Record<string, unknown>)
+          : {};
+    const cleanedName = (() => {
+      for (const v of [input.name, input.Role, input.role, input.subagent_type, input.TypeName]) {
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return step.name
+        .replace(/^(启动子代理|等待子代理|通知子代理|恢复子代理|关闭子代理|中断子代理|子代理)[:：]\s*/, "")
+        .replace(/\s*(开始工作|已完成|已中断|协作中)$/, "")
+        .trim() || "子代理";
+    })();
+    const status = normalizeSubagentStatus(detail.status, step.phase, itemKind);
+    const prev = byId.get(cleanedName);
+    byId.set(cleanedName, {
+      id: prev?.id || step.id,
+      nickname: cleanedName,
+      model: prev?.model,
+      status,
+      message: prev?.message,
+      prompt: prompt || prev?.prompt,
+    });
+  }
+
+  const items = Array.from(byId.values());
+  const startedNames = items.filter((i) => i.status === "started").map((i) => i.nickname);
+  const completedNames = items.filter((i) => i.status === "completed").map((i) => i.nickname);
+  const interactedNames = items.filter((i) => i.status === "interacted").map((i) => i.nickname);
+  const failedNames = items.filter((i) => i.status === "failed").map((i) => i.nickname);
+
+  const segments: string[] = [];
+  if (startedNames.length > 0) segments.push(`${joinChineseNames(startedNames)} 开始工作`);
+  if (interactedNames.length > 0) segments.push(`与 ${joinChineseNames(interactedNames)} 交互`);
+  if (completedNames.length > 0) segments.push(`${joinChineseNames(completedNames)} 已完成`);
+  if (failedNames.length > 0) segments.push(`${joinChineseNames(failedNames)} 已中断`);
+
+  return {
+    items,
+    summaryText: segments.join("，") || "子代理协作",
+    hasRunning: startedNames.length > 0 || items.some((i) => i.status === "interacted"),
+  };
+}
+
+export function buildToolGroupSummary(steps: AgentHubToolStep[]): ToolGroupSummary {
+  const counts = {
+    read: 0,
+    search: 0,
+    edit: 0,
+    command: 0,
+    mcp: 0,
+    web: 0,
+    other: 0,
+  };
+  let isRunning = false;
+
+  for (const step of steps) {
+    if (step.phase === "running") isRunning = true;
+    const classified = classifyToolStep(step);
+    for (const [k, v] of Object.entries(classified.counts)) {
+      const key = k as keyof typeof counts;
+      counts[key] += v || 0;
+    }
+  }
+
+  const parts: string[] = [];
+  if (counts.read > 0) {
+    parts.push(`${isRunning && counts.read === steps.length ? "正在读取" : "已读取"} ${counts.read} 个文件`);
+  }
+  if (counts.search > 0) {
+    parts.push(`${isRunning && counts.search === steps.length ? "正在搜索" : "已搜索文件"} ${counts.search} 次`);
+  }
+  if (counts.edit > 0) {
+    parts.push(`${isRunning && counts.edit === steps.length ? "正在编辑" : "已编辑"} ${counts.edit} 个文件`);
+  }
+  if (counts.command > 0) {
+    parts.push(`${isRunning && counts.command === steps.length ? "正在执行" : "已运行"} ${counts.command} 条命令`);
+  }
+  if (counts.web > 0) {
+    parts.push(`已搜索网页 ${counts.web} 次`);
+  }
+  if (counts.mcp > 0) {
+    parts.push(`已调用 ${counts.mcp} 个插件工具`);
+  }
+  if (counts.other > 0) {
+    parts.push(`${isRunning && parts.length === 0 ? "正在执行" : "已执行"} ${counts.other} 项操作`);
+  }
+
+  const icon: ToolGroupSummary["icon"] =
+    counts.edit > 0
+      ? "edit"
+      : counts.read > 0 || counts.search > 0
+        ? "read"
+        : counts.command > 0
+          ? "command"
+          : counts.web > 0
+            ? "web"
+            : counts.mcp > 0
+              ? "mcp"
+              : "other";
+
+  return {
+    icon,
+    summaryText: parts.join(" · ") || `${isRunning ? "正在执行" : "已执行"} ${steps.length} 步`,
+    isRunning,
+    counts,
+  };
+}
+
+export function buildInterleavedRunBlocks(
+  content: string,
+  steps: AgentHubToolStep[],
+): InterleavedRunBlock[] {
+  if (steps.length === 0) {
+    return content ? [{ kind: "text", text: content }] : [];
+  }
+
+  const hasAnyOffset = steps.some((s) => typeof s.textOffset === "number");
+  if (!hasAnyOffset) {
+    const subagentSteps: AgentHubToolStep[] = [];
+    const toolSteps: AgentHubToolStep[] = [];
+    for (const s of steps) {
+      if (classifyToolStep(s).isSubagent) subagentSteps.push(s);
+      else toolSteps.push(s);
+    }
+    const blocks: InterleavedRunBlock[] = [
+      { kind: "activity", key: "all", subagentSteps, toolSteps },
+    ];
+    if (content) blocks.push({ kind: "text", text: content });
+    return blocks;
+  }
+
+  const maxLen = content.length;
+  const groups: Array<{
+    offset: number;
+    subagentSteps: AgentHubToolStep[];
+    toolSteps: AgentHubToolStep[];
+  }> = [];
+
+  let lastKnownOffset = 0;
+  for (const step of steps) {
+    const rawOffset =
+      typeof step.textOffset === "number"
+        ? Math.max(0, Math.min(maxLen, step.textOffset))
+        : lastKnownOffset;
+    const clampedOffset = Math.max(lastKnownOffset, rawOffset);
+    lastKnownOffset = clampedOffset;
+
+    const isSub = classifyToolStep(step).isSubagent;
+    const prev = groups[groups.length - 1];
+    if (prev && content.slice(prev.offset, clampedOffset).trim().length === 0) {
+      if (isSub) prev.subagentSteps.push(step);
+      else prev.toolSteps.push(step);
+    } else {
+      groups.push({
+        offset: clampedOffset,
+        subagentSteps: isSub ? [step] : [],
+        toolSteps: isSub ? [] : [step],
+      });
+    }
+  }
+
+  const blocks: InterleavedRunBlock[] = [];
+  let cursor = 0;
+  for (let i = 0; i < groups.length; i += 1) {
+    const g = groups[i];
+    if (g.offset > cursor) {
+      const slice = content.slice(cursor, g.offset);
+      if (slice.trim().length > 0) {
+        blocks.push({ kind: "text", text: slice });
+      }
+    }
+    blocks.push({
+      kind: "activity",
+      key: `act-${i}-${g.offset}`,
+      subagentSteps: g.subagentSteps,
+      toolSteps: g.toolSteps,
+    });
+    cursor = g.offset;
+  }
+  if (cursor < maxLen) {
+    const tail = content.slice(cursor);
+    if (tail.trim().length > 0) {
+      blocks.push({ kind: "text", text: tail });
+    }
+  }
+
+  return blocks;
 }
 
 export function extractLatestThinkingHeadline(thinking: string): string | null {
@@ -2053,7 +2512,7 @@ function cleanOptionText(raw: string): {
 }
 
 function extractToolQuestions(
-  runEvents: AgentHubEvent[] | undefined,
+  runEvents: Pick<AgentHubEvent, "payload">[] | undefined,
   sourceMessageId: string,
 ): AgentHubInteractivePrompt | null {
   if (!runEvents || runEvents.length === 0) return null;
@@ -2374,14 +2833,41 @@ function extractMarkdownQuestions(
 }
 
 export function extractInteractiveQuestions(input: {
-  latestMessage?: AgentHubMessage | null;
-  runEvents?: AgentHubEvent[];
+  latestMessage?: Pick<AgentHubMessage, "id" | "role" | "content"> | AgentHubMessage | null;
+  runEvents?: Pick<AgentHubEvent, "payload">[];
 }): AgentHubInteractivePrompt | null {
   const { latestMessage, runEvents } = input;
   if (!latestMessage || latestMessage.role !== "assistant") return null;
   const fromTool = extractToolQuestions(runEvents, latestMessage.id);
   if (fromTool) return fromTool;
   return extractMarkdownQuestions(latestMessage.content, latestMessage.id);
+}
+
+// 序号未变时原生端省略消息正文，只复用解析结果。审批始终取本次实时快照。
+export function sidebarConversation(
+  { promptSource, ...conversation }: AgentHubConversationListItem,
+  previous?: SidebarConversation,
+): SidebarConversation {
+  const prompt = promptSource
+    ? extractInteractiveQuestions({
+        latestMessage: { ...promptSource, role: "assistant" },
+        runEvents: promptSource.toolPayloads.map((payload) => ({ payload })),
+      })
+    : previous?.nextSeq === conversation.nextSeq ? previous.prompt : null;
+  return { ...conversation, prompt };
+}
+
+export function conversationAttention(
+  { pendingPermission, status, prompt }: Pick<SidebarConversation, "pendingPermission" | "status" | "prompt">,
+  dismissed: Record<string, boolean>,
+  queued: boolean,
+) {
+  if (pendingPermission) {
+    return Array.isArray(pendingPermission.detail?.questions) ? "待确认" : "待审批";
+  }
+  if (status === "awaiting_plan_approval") return "待确认";
+  if (queued || status === "planning" || status === "implementing") return null;
+  return prompt && !dismissed[prompt.sourceMessageId] ? "待确认" : null;
 }
 
 export function formatInteractivePromptReply(

@@ -248,15 +248,37 @@ fn draft(store: &Store, kind: &str, patch: &Value) -> Result<Value, String> {
                 json!({"id":req["id"],"revision":req["revision"],"workspaceId":store.workspace_id});
             item["attachments"] = req["attachments"].clone();
             if let Some(project) = item["projectId"].as_str() {
-                if store.entity("project", project)?["source"] == "zentao"
-                    && text(&item, "notes").contains("data:image/")
-                {
-                    return Err("含本地图片的禅道转换请在桌面完成".into());
+                if store.entity("project", project)?["source"] == "zentao" {
+                    prepare_execution_images(&mut item)?;
                 }
             }
         }
     }
     Ok(item)
+}
+
+// 新执行没有可供上传的远端 ID。与桌面端一样，只提交文字说明，图片随任务在本地落库。
+fn prepare_execution_images(item: &mut Value) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let notes = text(item, "notes");
+    if !notes.to_ascii_lowercase().contains("data:image/") {
+        return Ok(());
+    }
+    let parsed = crate::bug_steps::HtmlSteps::parse(notes)?;
+    let files = item["attachments"].as_array_mut().ok_or("附件列表无效")?;
+    let html = parsed.render_image_labels(|index, image| {
+        let name = format!("需求图片-{}.{}", index + 1, image.extension);
+        files.push(json!({
+            "name":name,
+            "dataUrl":format!("data:application/octet-stream;base64,{}", STANDARD.encode(&image.bytes))
+        }));
+        format!("[{name}，保存在栖点本地]")
+    });
+    if html.to_ascii_lowercase().contains("data:image/") {
+        return Err("请移除备注中无法转换的图片数据".into());
+    }
+    item["notes"] = json!(html);
+    Ok(())
 }
 
 fn save_local(store: &Store, kind: &str, mut item: Value) -> Result<Value, String> {
@@ -470,6 +492,28 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requirement_execution_only_sends_labels_for_inline_images() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let mut item = json!({
+            "notes":format!(r#"<p>正文<img src="data:image/png;base64,{png}">结尾</p>"#),
+            "attachments":[{"name":"a.txt","dataUrl":"data:application/octet-stream;base64,YQ=="}]
+        });
+        prepare_execution_images(&mut item).unwrap();
+        assert_eq!(
+            item["notes"],
+            "<p>正文[需求图片-1.png，保存在栖点本地]结尾</p>"
+        );
+        assert_eq!(item["attachments"][0]["name"], "a.txt");
+        assert_eq!(
+            item["attachments"][1]["dataUrl"],
+            format!("data:application/octet-stream;base64,{png}")
+        );
+        crate::requirement_files::validate_converted(&item["attachments"]).unwrap();
+        item["notes"] = json!(r#"<img src="data:image/png;base64,AAAA">"#);
+        assert!(prepare_execution_images(&mut item).is_err());
+    }
 
     #[test]
     fn partial_meeting_edits_keep_hidden_context() {

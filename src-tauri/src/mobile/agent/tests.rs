@@ -47,6 +47,9 @@ fn timeline_projects_only_safe_fields_and_tracks_plan_revision() {
     let message = &snapshot["messages"][1];
     assert_eq!(message["model"], "m");
     assert_eq!(message["thinking"], "对比");
+    assert_eq!(message["estimatedTokens"], 5);
+    assert!(message["usage"].is_null());
+    assert!(snapshot["messages"][0]["estimatedTokens"].is_null());
     let progress = &message["progress"];
     assert_eq!(progress["steps"].as_array().unwrap().len(), 1);
     assert_eq!(progress["steps"][0]["phase"], "completed");
@@ -85,6 +88,157 @@ fn timeline_projects_only_safe_fields_and_tracks_plan_revision() {
     .unwrap();
     let stale = json!({"id":id,"revision":store::get_conversation(&db,&id).unwrap().revision,"action":"approve","messageId":plan.id});
     assert!(actions::action(&db, &manager, &stale).is_err());
+}
+
+#[test]
+fn timeline_run_metadata_survives_incremental_poll_and_history() {
+    let (_dir, db, id, manager) = fixture();
+    let plan = store::append_message(
+        &db,
+        &id,
+        "assistant",
+        Some("codex"),
+        Some("codex"),
+        None,
+        "方案",
+        "plan",
+        json!({"stage":"planning","model":"planner"}),
+    )
+    .unwrap();
+    store::save_models_cache(
+        &db,
+        &[AgentHubModel {
+            id: "actual".into(),
+            display_name: "执行模型".into(),
+            description: None,
+            connection_id: "claude".into(),
+            agent_type: "claude".into(),
+            provider_label: "测试".into(),
+            effort_levels: vec![],
+            supports_fast: false,
+            is_default: true,
+            source: "test".into(),
+        }],
+    )
+    .unwrap();
+    let mut query = json!({"id":id,"after":plan.seq});
+    for run in ["one", "two"] {
+        store::create_run(
+            &db,
+            run,
+            &id,
+            None,
+            "claude",
+            "claude",
+            run,
+            "implementing",
+            Some("requested"),
+            None,
+            false,
+            Some(
+                &json!({"hasAcceptedPlan":true,"acceptedPlanVersion":3,"branch":"private-branch"}),
+            ),
+            None,
+            None,
+        )
+        .unwrap();
+        manager
+            .try_register_run(agent_hub::ActiveRunHandle {
+                run_id: run.into(),
+                conversation_id: id.clone(),
+                workspace_lock_key: None,
+                cancelled: Default::default(),
+                pid: Default::default(),
+            })
+            .unwrap();
+        manager.append_delta(run, "相同的首帧");
+        manager.append_thinking(run, "分析");
+        let live = chat(&db, &manager, &query).unwrap();
+        assert_eq!(live["messages"], json!([]));
+        assert_eq!(live["runModel"], "requested");
+        assert!(live["latestImplementingAt"].as_i64().unwrap() >= plan.created_at);
+        assert!(live["elapsedMs"].is_number());
+        assert_eq!(live["liveText"], "相同的首帧");
+        assert_eq!(live["liveProgress"]["handoffPlanVersion"], 3);
+        assert!(!live.to_string().contains("private-"));
+        query["stamp"] = live["stamp"].clone();
+        query["progressStamp"] = live["progressStamp"].clone();
+        let unchanged = chat(&db, &manager, &query).unwrap();
+        assert!(unchanged["liveText"].is_null() && unchanged["liveProgress"].is_null());
+        manager.release_run(run);
+    }
+    let user = store::append_message(
+        &db,
+        &id,
+        "user",
+        None,
+        None,
+        Some("two"),
+        "实现",
+        "text",
+        json!({}),
+    )
+    .unwrap();
+    for (kind, key, name) in [
+        ("tool.started", " x ", "读取文件"),
+        ("tool.failed", "x", "读取文件: README"),
+        ("tool.updated", "x", "tool_result"),
+    ] {
+        store::append_event(
+            &db,
+            &id,
+            Some("two"),
+            None,
+            kind,
+            json!({"toolId":key,"name":name,"detail":{"output":"private-output"}}),
+        )
+        .unwrap();
+    }
+    store::append_message(
+        &db,
+        &id,
+        "assistant",
+        Some("claude"),
+        Some("claude"),
+        Some("two"),
+        "结果",
+        "text",
+        json!({"model":"fallback","usage":{"total_tokens":1}}),
+    )
+    .unwrap();
+    store::finish_run(
+        &db,
+        "two",
+        "succeeded",
+        None,
+        None,
+        Some("actual"),
+        Some(&json!({
+            "input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,
+            "output_tokens":250,"total_cost_usd":0.125,
+        })),
+        None,
+        None,
+    )
+    .unwrap();
+    let history = chat(&db, &manager, &json!({"id":id})).unwrap();
+    let answer = &history["messages"][2];
+    assert_eq!(answer["stage"], "implementing");
+    assert_eq!(answer["modelLabel"], "执行模型");
+    assert_eq!(answer["handoffPlanVersion"], 3);
+    assert!(answer["endedAt"].is_number());
+    assert_eq!(answer["usage"]["input"], 1000);
+    assert_eq!(answer["usage"]["cached"], 800);
+    assert_eq!(answer["usage"]["total"], 1250);
+    assert!(answer["estimatedTokens"].is_null());
+    assert_eq!(answer["usage"], history["messages"][1]["usage"]);
+    let steps = answer["progress"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["name"], "读取文件: README");
+    assert_eq!(steps[0]["phase"], "failed");
+    assert!(!history.to_string().contains("private-"));
+    let delta = chat(&db, &manager, &json!({"id":id,"after":user.seq})).unwrap();
+    assert_eq!(&delta["messages"][0], answer);
 }
 
 #[test]

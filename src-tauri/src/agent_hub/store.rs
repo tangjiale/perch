@@ -1220,6 +1220,54 @@ pub fn append_event(
     }))
 }
 
+/// 侧栏只读最后一条消息和同轮提问，避免逐个加载完整会话、思考过程和 Git 快照。
+pub fn latest_prompt_source(store: &Store, id: &str) -> Result<Option<PromptSource>, String> {
+    let conn = store.conn.lock().map_err(|e| e.to_string())?;
+    let latest = conn
+        .prepare_cached(
+            "SELECT id, content, run_id, seq FROM (
+                SELECT id, content, run_id, seq, role FROM agent_hub_messages
+                WHERE conversation_id=?1 ORDER BY seq DESC LIMIT 1
+             ) WHERE role='assistant'",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([id], |row| {
+                let source = PromptSource {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    tool_payloads: Vec::new(),
+                };
+                Ok((source, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?))
+            })
+            .optional()
+        })
+        .map_err(|e| e.to_string())?;
+    let Some((mut source, run_id, seq)) = latest else {
+        return Ok(None);
+    };
+    if let Some(run_id) = run_id {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT payload_json FROM agent_hub_events
+                 WHERE conversation_id=?1 AND run_id=?2 AND seq<?3
+                   AND seq>COALESCE((SELECT MAX(seq) FROM agent_hub_messages
+                                    WHERE conversation_id=?1 AND seq<?3), 0)
+                   AND event_type IN ('tool.started','tool.updated','tool.completed','tool.failed')
+                   AND instr(payload_json, '\"questions\"')>0 ORDER BY seq",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![id, run_id, seq], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            if let Ok(payload) = serde_json::from_str(&row.map_err(|e| e.to_string())?) {
+                source.tool_payloads.push(payload);
+            }
+        }
+    }
+    Ok(Some(source))
+}
+
 pub fn list_messages(store: &Store, conversation_id: &str) -> Result<Vec<AgentHubMessage>, String> {
     let conn = store.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn

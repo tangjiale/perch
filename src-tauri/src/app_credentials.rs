@@ -353,12 +353,24 @@ pub(crate) fn allow_embedded_invoke(
     command: &str,
     registered: bool,
 ) -> bool {
+    if window == crate::mac_notch::RECORDING_HUD_LABEL {
+        return webview == window
+            && matches!(
+                command,
+                "recording_hud_state"
+                    | "recording_hud_action"
+                    | "recording_hud_set_expanded"
+                    | "recording_hud_drag"
+            );
+    }
     if window.starts_with(EMBEDDED_APP_PREFIX) {
         return registered
             && webview == window
             && matches!(command, "embedded_tabs_state" | "embedded_tab_action");
     }
-    !webview.starts_with("embedded-tab-") && !webview.starts_with(EMBEDDED_APP_PREFIX)
+    !webview.starts_with("embedded-tab-")
+        && !webview.starts_with(EMBEDDED_APP_PREFIX)
+        && webview != crate::mac_notch::RECORDING_HUD_LABEL
 }
 
 fn is_app_resource(url: &Url, dev: Option<&Url>) -> bool {
@@ -847,6 +859,24 @@ mod tests {
             "embedded-app-a",
             "embedded-app-a",
             "embedded_tabs_state",
+            false
+        ));
+        assert!(allow_embedded_invoke(
+            "recording-hud",
+            "recording-hud",
+            "recording_hud_state",
+            false
+        ));
+        assert!(!allow_embedded_invoke(
+            "recording-hud",
+            "recording-hud",
+            "workspace_snapshot",
+            false
+        ));
+        assert!(!allow_embedded_invoke(
+            "main",
+            "recording-hud",
+            "recording_hud_state",
             false
         ));
     }

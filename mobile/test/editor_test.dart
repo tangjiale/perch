@@ -23,6 +23,7 @@ class FakeDesktop extends Desktop {
     }
     if (path == '/list' && body['kind'] == 'project') {
       return <RowData>[
+        {'id': 'local', 'name': '本地项目', 'source': 'local'},
         {'id': 'remote', 'name': '研发', 'source': 'zentao', 'connectionId': 'c'},
         {'id': 'other', 'name': '外部', 'source': 'zentao', 'connectionId': 'b'},
       ];
@@ -266,6 +267,93 @@ void main() {
     await tap(t, '转为我的任务');
     expect(pc.writes, isEmpty);
     expect(find.textContaining('请先保存'), findsOneWidget);
+  });
+  testWidgets('需求转换打开新建任务，取消不写入，保存沿用原需求标识与版本', (t) async {
+    await t.binding.setSurfaceSize(const Size(375, 940));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    const html = '<p>需求正文</p><img src="$sampleImage">';
+    final pc = await open(t, 4, {
+      'id': 'original-requirement',
+      'revision': 7,
+      'priority': 'high',
+      'description': html,
+      'estimatedStart': '2027-03-02T09:30',
+      'attachments': [
+        {'name': '附件'},
+      ],
+    });
+    await tap(t, '转为我的任务');
+    expect(find.text('新建任务'), findsOneWidget);
+    expect(find.text('原始标题'), findsOneWidget);
+    expect(find.text('需求正文'), findsOneWidget);
+    expect(find.text('高'), findsOneWidget);
+    expect(find.text('2027-03-02 09:30'), findsOneWidget);
+    expect(find.text('删除任务'), findsNothing);
+    await t.enterText(find.byType(CupertinoTextField).first, '放弃修改');
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text('原始标题'), findsOneWidget);
+    expect(pc.writes, isEmpty);
+    await tap(t, '转为我的任务');
+    await tap(t, '所属项目');
+    await tap(t, '本地项目');
+    await t.enterText(find.byType(CupertinoTextField).first, '任务新标题');
+    expect(pc.writes, isEmpty);
+    await tap(t, '保存');
+    expect(find.text('打开'), findsOneWidget);
+    final request = pc.writes.single;
+    expect(request['kind'], 'task');
+    expect(request.containsKey('action'), isFalse);
+    final item = request['item'];
+    expect(item['id'], 'original-requirement');
+    expect(item['revision'], 0);
+    expect(item['requirementOrigin'], {'revision': 7});
+    expect(item['title'], '任务新标题');
+    expect(item['notes'], html);
+    expect(item['priority'], 'high');
+    expect(item['projectId'], 'local');
+    expect(item['schedule']['start'], '2027-03-02T01:30:00.000Z');
+    expect(item.containsKey('attachments'), isFalse);
+  });
+  testWidgets('转换未获得保存凭证时保留任务页且禁止重复提交', (t) async {
+    final pc = await open(t, 4, {'revision': 4});
+    pc.emptyReply = true;
+    await tap(t, '转为我的任务');
+    await tap(t, '保存');
+    expect(find.text('新建任务'), findsOneWidget);
+    expect(find.textContaining('未能确认提交结果'), findsOneWidget);
+    expect(
+      t
+          .widget<CupertinoButton>(find.widgetWithText(CupertinoButton, '保存'))
+          .onPressed,
+      isNull,
+    );
+    expect(pc.writes, hasLength(1));
+  });
+  testWidgets('继承禅道项目时要求完整全天排期和二次确认', (t) async {
+    await t.binding.setSurfaceSize(const Size(375, 900));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final pc = await open(t, 4, {
+      'projectId': 'remote',
+      'estimatedStart': '2027-03-02T09:30',
+      'description': '初始内容',
+    });
+    await tap(t, '转为我的任务');
+    expect(find.text('研发'), findsOneWidget);
+    expect(find.text('2027-03-02'), findsOneWidget);
+    await tap(t, '保存');
+    expect(find.text('禅道执行需要填写开始和结束日期'), findsOneWidget);
+    await tap(t, '结束日期');
+    await tap(t, '确定');
+    await t.enterText(find.byType(CupertinoTextField).last, '');
+    await tap(t, '保存');
+    expect(pc.writes, isEmpty);
+    await tap(t, '确认');
+    final request = pc.writes.single;
+    expect(request['action'], 'createExecution');
+    expect(request['item']['requirementOrigin'], {'revision': 1});
+    expect(request['item']['schedule']['kind'], 'all_day');
+    expect(request['item']['notes'], '');
   });
   testWidgets('本地任务没有截止日期时移动开始日不应补截止日期', (t) async {
     final pc = await open(t, 3, {

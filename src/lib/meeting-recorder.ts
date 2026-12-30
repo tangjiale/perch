@@ -64,6 +64,7 @@ export class MeetingRecorder {
   private recognitionFailed = false;
   private stopped = false;
   private failure?: unknown;
+  private lastLevelAt = 0;
   private trackEnded = () => {
     if (this.stopped) return;
     this.onFailure(
@@ -82,6 +83,7 @@ export class MeetingRecorder {
       push: (id: string) => Promise<void>;
       failed: (error: unknown) => void;
     },
+    private onLevel?: (level: number) => void,
   ) {}
   async start() {
     try {
@@ -158,6 +160,19 @@ export class MeetingRecorder {
   }
   private pushSamples(data: Float32Array) {
     if (this.stopped || !this.context || !data.length) return;
+    if (this.onLevel) {
+      const now = performance.now();
+      if (now - this.lastLevelAt >= 80) {
+        this.lastLevelAt = now;
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const sample = data[i];
+          sumSq += sample * sample;
+        }
+        const level = Math.min(1, Math.sqrt(sumSq / data.length) * 5.5);
+        this.onLevel(level);
+      }
+    }
     this.chunks.push(data);
     this.samples += data.length;
     const size = Math.round(this.context.sampleRate * this.chunkSeconds);

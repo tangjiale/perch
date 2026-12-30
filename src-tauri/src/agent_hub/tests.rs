@@ -1939,3 +1939,157 @@ fn fresh_direct_prompt_passthrough_and_plugin_elicitation_responses() {
     assert_eq!(elicit_resp["response"]["response"]["action"], "accept");
     assert_eq!(elicit_resp["response"]["response"]["content"]["region"], "cn");
 }
+
+#[test]
+fn sidebar_permission_snapshot_only_contains_live_requests() {
+    use std::time::Duration;
+    let manager = super::AgentHubManager::default();
+    for id in ["a", "b"] {
+        manager.try_register_run(super::ActiveRunHandle {
+            run_id: format!("run-{id}"),
+            conversation_id: id.into(),
+            workspace_lock_key: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }).unwrap();
+    }
+    let request = |id: &str| PendingPermission {
+        run_id: format!("run-{id}"),
+        request_id: format!("run-{id}:1"),
+        title: "请求权限".into(),
+        detail: json!({"toolName":"demo"}),
+    };
+    let timeout = Duration::from_secs(1);
+    let decision = manager.wait_permission(request("a"), timeout, || {
+        let cancelled = manager.wait_permission(request("b"), timeout, || {
+            let snapshot = manager.pending_permissions();
+            assert_eq!(snapshot["a"].request_id, "run-a:1");
+            assert_eq!(snapshot["b"].detail["toolName"], "demo");
+            assert!(manager.cancel_run("run-b").unwrap());
+        });
+        assert_eq!(cancelled, "deny");
+        assert_eq!(manager.pending_permissions().len(), 1);
+        assert!(manager.respond_permission("run-a:1", "allow_once").unwrap());
+    });
+    assert_eq!(decision, "allow_once");
+    assert!(!manager.respond_permission("run-a:1", "deny").unwrap());
+    assert!(manager.pending_permissions().is_empty());
+    assert_eq!(manager.wait_permission(request("a"), Duration::ZERO, || {}), "deny");
+    assert!(manager.pending_permissions().is_empty());
+}
+
+#[test]
+fn sidebar_prompt_tracks_only_the_last_assistant_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let store = Store::open_at(dir.path().to_path_buf()).unwrap();
+    let project = store::upsert_project(&store, ws.path().to_str().unwrap(), None, None).unwrap();
+    let conv = store::create_conversation(
+        &store, &project.id, "选项", None, None, None, None, None, None, None, None, None, None, None,
+    ).unwrap();
+    let latest = || store::latest_prompt_source(&store, &conv.id).unwrap();
+    assert!(latest().is_none());
+    let append = |role, run, content| {
+        store::append_message(&store, &conv.id, role, None, None, run, content, "text", json!({})).unwrap()
+    };
+    append("user", None, "开始");
+    let question = json!({"name":"question","detail":{"questions":[{"title":"选哪个"}]}});
+    store::append_event(&store, &conv.id, Some("run"), None, "tool.started", question.clone()).unwrap();
+    store::append_event(&store, &conv.id, Some("run"), None, "tool.updated", json!({"name":"bash"})).unwrap();
+    let msg = append("assistant", Some("run"), "请选择");
+    let source = latest().unwrap();
+    assert_eq!(source.id, msg.id);
+    assert_eq!(source.tool_payloads, vec![question]);
+    append("user", None, "第二个");
+    assert!(latest().is_none());
+    append("assistant", Some("next"), "完成");
+    assert!(latest().unwrap().tool_payloads.is_empty());
+}
+
+#[test]
+fn codex_subagent_thread_isolation_and_labels_work_properly() {
+    use super::engines::format_tool_label;
+    use std::collections::HashMap;
+
+    assert!(codex::codex_notification_matches_thread(
+        &json!({ "threadId": "main-thread" }),
+        Some("main-thread")
+    ));
+    assert!(!codex::codex_notification_matches_thread(
+        &json!({ "threadId": "sub-sagan" }),
+        Some("main-thread")
+    ));
+    assert!(codex::codex_notification_matches_thread(
+        &json!({}),
+        Some("main-thread")
+    ));
+
+    let mut map: HashMap<String, codex::CodexSubagentMeta> = HashMap::new();
+    codex::record_codex_thread_started(
+        &mut map,
+        &json!({
+            "thread": {
+                "id": "th-sagan",
+                "agentNickname": "Sagan",
+                "agentRole": "researcher",
+                "model": "gpt-6.3-astra",
+                "source": {
+                    "subAgent": {
+                        "thread_spawn": {
+                            "agent_nickname": "Sagan",
+                            "agent_path": "/root/sagan"
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    let enriched_collab = codex::enrich_codex_subagent_item(
+        &json!({
+            "id": "col-1",
+            "type": "collabAgentToolCall",
+            "tool": "spawnAgent",
+            "receiverThreadIds": ["th-sagan"],
+            "agentsStates": {
+                "th-sagan": { "status": "running", "message": "检查附件接口" }
+            }
+        }),
+        &mut map,
+    );
+    assert_eq!(enriched_collab["_perchSubagents"][0]["nickname"], "Sagan");
+    assert_eq!(
+        format_tool_label("collab_agent_tool_call", &enriched_collab),
+        "启动子代理: Sagan"
+    );
+
+    let enriched_act = codex::enrich_codex_subagent_item(
+        &json!({
+            "id": "act-1",
+            "type": "subAgentActivity",
+            "agentThreadId": "th-sagan",
+            "agentPath": "/root/sagan",
+            "kind": "completed"
+        }),
+        &mut map,
+    );
+    assert_eq!(
+        format_tool_label("sub_agent_activity", &enriched_act),
+        "Sagan 已完成"
+    );
+
+    assert_eq!(
+        format_tool_label(
+            "Agent",
+            &json!({ "input": { "subagent_type": "Explore", "description": "查找登录代码" } })
+        ),
+        "子代理: Explore"
+    );
+    assert_eq!(
+        format_tool_label(
+            "invoke_subagent",
+            &json!({ "input": { "Role": "Codebase Researcher" } })
+        ),
+        "子代理: Codebase Researcher"
+    );
+}

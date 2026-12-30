@@ -569,6 +569,192 @@ fn send_codex_rpc(stdin: &mut std::process::ChildStdin, obj: &Value) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CodexSubagentMeta {
+    pub nickname: Option<String>,
+    pub role: Option<String>,
+    pub agent_path: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub status: Option<String>,
+}
+
+fn pick_non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn subagent_display_name(thread_id: &str, meta: Option<&CodexSubagentMeta>) -> String {
+    if let Some(m) = meta {
+        if let Some(nick) = m.nickname.as_deref().filter(|s| !s.is_empty()) {
+            return nick.to_string();
+        }
+        if let Some(path) = m.agent_path.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(seg) = path.rsplit('/').find(|s| !s.is_empty()) {
+                return seg.to_string();
+            }
+        }
+        if let Some(role) = m.role.as_deref().filter(|s| !s.is_empty()) {
+            return role.to_string();
+        }
+    }
+    let short: String = thread_id.chars().take(8).collect();
+    if short.is_empty() {
+        "子代理".to_string()
+    } else {
+        format!("子代理 {short}")
+    }
+}
+
+pub fn codex_notification_matches_thread(params: &Value, active_thread_id: Option<&str>) -> bool {
+    let Some(active) = active_thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(tid) = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    tid == active
+}
+
+pub fn record_codex_thread_started(
+    map: &mut std::collections::HashMap<String, CodexSubagentMeta>,
+    params: &Value,
+) {
+    let Some(thread) = params.get("thread") else {
+        return;
+    };
+    let Some(tid) = pick_non_empty_str(thread.get("id")) else {
+        return;
+    };
+    let spawn = thread.pointer("/source/subAgent/thread_spawn");
+    let entry = map.entry(tid).or_default();
+    if let Some(nick) = pick_non_empty_str(thread.get("agentNickname"))
+        .or_else(|| spawn.and_then(|s| pick_non_empty_str(s.get("agent_nickname"))))
+    {
+        entry.nickname = Some(nick);
+    }
+    if let Some(role) = pick_non_empty_str(thread.get("agentRole"))
+        .or_else(|| spawn.and_then(|s| pick_non_empty_str(s.get("agent_role"))))
+    {
+        entry.role = Some(role);
+    }
+    if let Some(path) = spawn.and_then(|s| pick_non_empty_str(s.get("agent_path"))) {
+        entry.agent_path = Some(path);
+    }
+    if let Some(model) = pick_non_empty_str(thread.get("model")) {
+        entry.model = Some(model);
+    }
+    if let Some(effort) = pick_non_empty_str(thread.get("reasoningEffort")) {
+        entry.reasoning_effort = Some(effort);
+    }
+    if let Some(status) = pick_non_empty_str(thread.pointer("/status/type"))
+        .or_else(|| pick_non_empty_str(thread.get("status")))
+    {
+        entry.status = Some(status);
+    }
+}
+
+pub fn enrich_codex_subagent_item(
+    item: &Value,
+    map: &mut std::collections::HashMap<String, CodexSubagentMeta>,
+) -> Value {
+    let mut enriched = item.clone();
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut subagents = Vec::new();
+
+    if item_type == "subAgentActivity" {
+        if let Some(tid) = pick_non_empty_str(item.get("agentThreadId")) {
+            let entry = map.entry(tid.clone()).or_default();
+            if let Some(path) = pick_non_empty_str(item.get("agentPath")) {
+                entry.agent_path = Some(path);
+            }
+            if let Some(model) = pick_non_empty_str(item.get("model")) {
+                entry.model = Some(model);
+            }
+            if let Some(effort) = pick_non_empty_str(item.get("reasoningEffort")) {
+                entry.reasoning_effort = Some(effort);
+            }
+            if let Some(kind) = pick_non_empty_str(item.get("kind")) {
+                entry.status = Some(kind);
+            }
+            let nickname = subagent_display_name(&tid, Some(entry));
+            subagents.push(json!({
+                "threadId": tid,
+                "nickname": nickname,
+                "role": entry.role,
+                "agentPath": entry.agent_path,
+                "model": entry.model,
+                "reasoningEffort": entry.reasoning_effort,
+                "status": entry.status,
+            }));
+        }
+    } else if item_type == "collabAgentToolCall" {
+        let states = item.get("agentsStates").and_then(Value::as_object);
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        if let Some(arr) = item.get("receiverThreadIds").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen.insert(s.to_string()) {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(obj) = states {
+            for k in obj.keys() {
+                if seen.insert(k.clone()) {
+                    ids.push(k.clone());
+                }
+            }
+        }
+        let item_model = pick_non_empty_str(item.get("model"));
+        let item_effort = pick_non_empty_str(item.get("reasoningEffort"));
+        for tid in ids {
+            let entry = map.entry(tid.clone()).or_default();
+            if entry.model.is_none() {
+                entry.model = item_model.clone();
+            }
+            if entry.reasoning_effort.is_none() {
+                entry.reasoning_effort = item_effort.clone();
+            }
+            let st_val = states.and_then(|s| s.get(&tid));
+            let st = st_val
+                .and_then(|v| pick_non_empty_str(v.get("status")))
+                .or_else(|| entry.status.clone());
+            if let Some(ref s) = st {
+                entry.status = Some(s.clone());
+            }
+            let msg = st_val.and_then(|v| pick_non_empty_str(v.get("message")));
+            let nickname = subagent_display_name(&tid, Some(entry));
+            subagents.push(json!({
+                "threadId": tid,
+                "nickname": nickname,
+                "role": entry.role,
+                "agentPath": entry.agent_path,
+                "model": entry.model,
+                "reasoningEffort": entry.reasoning_effort,
+                "status": st,
+                "message": msg,
+            }));
+        }
+    }
+
+    if !subagents.is_empty() {
+        if let Some(obj) = enriched.as_object_mut() {
+            obj.insert("_perchSubagents".into(), Value::Array(subagents));
+        }
+    }
+    enriched
+}
+
 fn normalize_codex_tool_kind(item_type: &str) -> &str {
     match item_type {
         "commandExecution" => "command_execution",
@@ -576,6 +762,10 @@ fn normalize_codex_tool_kind(item_type: &str) -> &str {
         "mcpToolCall" | "dynamicToolCall" => "mcp_tool_call",
         "webSearch" => "web_search",
         "collabAgentToolCall" => "collab_agent_tool_call",
+        "subAgentActivity" => "sub_agent_activity",
+        "imageView" => "image_view",
+        "imageGeneration" => "image_generation",
+        "enteredReviewMode" | "exitedReviewMode" => "review_mode",
         other => other,
     }
 }
@@ -704,6 +894,9 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
     let mut streamed_msg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut streamed_reason_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut subagent_threads: std::collections::HashMap<String, CodexSubagentMeta> =
+        std::collections::HashMap::new();
+    let mut saw_tool_since_last_text = false;
     let mut last_reason_headline_buf = String::new();
 
     let send_thread_start = |stdin: &mut std::process::ChildStdin, next_id: &mut i64| -> i64 {
@@ -782,7 +975,13 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let title = format_codex_approval_title(req_method, params);
+                let mut title = format_codex_approval_title(req_method, params);
+                if !codex_notification_matches_thread(params, active_thread_id.as_deref()) {
+                    if let Some(tid) = pick_non_empty_str(params.get("threadId")) {
+                        let who = subagent_display_name(&tid, subagent_threads.get(&tid));
+                        title = format!("[子代理 {who}] {title}");
+                    }
+                }
                 cb.on_permission(&req_id_str, &title, params)
             };
             if let Some(resp_result) = build_codex_approval_response(req_method, params, &decision)
@@ -814,6 +1013,48 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
         // 2. 服务端通知（有 method 无 id）
         if let Some(notif_method) = method {
             let params = v.get("params").unwrap_or(&Value::Null);
+            if notif_method == "thread/started" {
+                record_codex_thread_started(&mut subagent_threads, params);
+                continue;
+            }
+            if notif_method == "thread/status/changed" {
+                if let Some(tid) = pick_non_empty_str(params.get("threadId")) {
+                    if active_thread_id.as_deref() != Some(tid.as_str()) {
+                        if let Some(st) = pick_non_empty_str(params.pointer("/status/type"))
+                            .or_else(|| pick_non_empty_str(params.get("status")))
+                        {
+                            subagent_threads.entry(tid).or_default().status = Some(st);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !codex_notification_matches_thread(params, active_thread_id.as_deref()) {
+                // 子代理线程隔离：严禁子代理 turn/completed 提前结束主进程，也不污染主回复或 token 用量。
+                if notif_method == "item/started" {
+                    if let Some(item) = params.get("item") {
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(
+                            item_type,
+                            "commandExecution"
+                                | "fileChange"
+                                | "mcpToolCall"
+                                | "dynamicToolCall"
+                                | "webSearch"
+                                | "collabAgentToolCall"
+                                | "subAgentActivity"
+                        ) {
+                            let who = pick_non_empty_str(params.get("threadId"))
+                                .map(|tid| subagent_display_name(&tid, subagent_threads.get(&tid)))
+                                .unwrap_or_else(|| "子代理".to_string());
+                            let label =
+                                format_tool_label(normalize_codex_tool_kind(item_type), item);
+                            cb.on_activity(&format!("[{who}] {label}"));
+                        }
+                    }
+                }
+                continue;
+            }
             match notif_method {
                 "item/agentMessage/delta" => {
                     if let Some(delta) = params.get("delta").and_then(Value::as_str) {
@@ -821,11 +1062,19 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                             if let Some(iid) = params.get("itemId").and_then(Value::as_str) {
                                 if streamed_msg_ids.insert(iid.to_string())
                                     && !collected.is_empty()
+                                    && !collected.ends_with('\n')
                                 {
                                     collected.push_str("\n\n");
                                     cb.on_delta("\n\n");
                                 }
+                            } else if saw_tool_since_last_text
+                                && !collected.is_empty()
+                                && !collected.ends_with('\n')
+                            {
+                                collected.push_str("\n\n");
+                                cb.on_delta("\n\n");
                             }
+                            saw_tool_since_last_text = false;
                             collected.push_str(delta);
                             cb.on_delta(delta);
                             cb.on_activity("正在输出回复…");
@@ -887,10 +1136,11 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                                         .and_then(Value::as_str)
                                         .filter(|s| !s.is_empty())
                                     {
-                                        if !collected.is_empty() {
+                                        if !collected.is_empty() && !collected.ends_with('\n') {
                                             collected.push_str("\n\n");
                                             cb.on_delta("\n\n");
                                         }
+                                        saw_tool_since_last_text = false;
                                         collected.push_str(text);
                                         cb.on_delta(text);
                                         if !item_id.is_empty() {
@@ -923,9 +1173,33 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                             | "mcpToolCall"
                             | "dynamicToolCall"
                             | "webSearch"
-                            | "collabAgentToolCall" => {
+                            | "collabAgentToolCall"
+                            | "subAgentActivity"
+                            | "imageView"
+                            | "imageGeneration"
+                            | "enteredReviewMode"
+                            | "exitedReviewMode" => {
+                                let is_subagent_item =
+                                    matches!(item_type, "collabAgentToolCall" | "subAgentActivity");
+                                let payload_item = if is_subagent_item {
+                                    enrich_codex_subagent_item(item, &mut subagent_threads)
+                                } else {
+                                    item.clone()
+                                };
                                 let phase = if notif_method == "item/started" {
-                                    "started"
+                                    if item_type == "subAgentActivity"
+                                        && item.get("kind").and_then(Value::as_str)
+                                            == Some("completed")
+                                    {
+                                        "completed"
+                                    } else if item_type == "subAgentActivity"
+                                        && item.get("kind").and_then(Value::as_str)
+                                            == Some("interrupted")
+                                    {
+                                        "failed"
+                                    } else {
+                                        "started"
+                                    }
                                 } else {
                                     let status_l = item
                                         .get("status")
@@ -934,7 +1208,7 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                                         .to_lowercase();
                                     let failed = matches!(
                                         status_l.as_str(),
-                                        "failed" | "declined" | "error"
+                                        "failed" | "declined" | "error" | "interrupted"
                                     ) || item
                                         .get("exitCode")
                                         .and_then(Value::as_i64)
@@ -942,11 +1216,14 @@ pub fn run_codex_turn(req: &EngineTurnRequest, cb: &dyn EngineCallbacks) -> Engi
                                         || item.get("error").is_some_and(|e| !e.is_null());
                                     if failed { "failed" } else { "completed" }
                                 };
-                                let label =
-                                    format_tool_label(normalize_codex_tool_kind(item_type), item);
+                                let label = format_tool_label(
+                                    normalize_codex_tool_kind(item_type),
+                                    &payload_item,
+                                );
                                 let dedup = (!item_id.is_empty())
                                     .then(|| format!("codex:{phase}:{item_id}"));
-                                cb.on_tool(phase, &label, item, dedup.as_deref());
+                                saw_tool_since_last_text = true;
+                                cb.on_tool(phase, &label, &payload_item, dedup.as_deref());
                                 if phase == "completed" || phase == "failed" {
                                     cb.on_activity("正在整理结果并继续思考…");
                                 } else {

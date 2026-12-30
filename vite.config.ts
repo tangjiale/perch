@@ -12,6 +12,14 @@ export default defineConfig({
     ],
   },
   clearScreen: false,
-  build: { rollupOptions: { input: { main: 'index.html', embedded: 'embedded-window.html' } } },
+  build: {
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        embedded: 'embedded-window.html',
+        recordingHud: 'recording-hud.html',
+      },
+    },
+  },
   test: { exclude: [...configDefaults.exclude, 'src-tauri/target/**'] },
 });

@@ -103,7 +103,7 @@ fn progress(
         let d = &p["detail"];
         let key = [&p["toolId"], &d["id"], &d["tool_use_id"], &d["toolCallId"]]
             .into_iter()
-            .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+            .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or(&event);
         let steps = item["steps"].as_array_mut().unwrap();
         let idx = *positions.entry((run, key.to_string())).or_insert_with(|| {
@@ -113,9 +113,22 @@ fn progress(
         let step = &mut steps[idx];
         if let Some(name) = p["name"]
             .as_str()
-            .filter(|s| !s.is_empty() && *s != "tool_result")
+            .map(str::trim)
+            .filter(|s| !matches!(*s, "" | "tool" | "tool_result"))
         {
-            if step["name"] == "工具调用" || step["name"] == "tool" || name.contains(':') {
+            let old = step["name"].as_str().unwrap_or_default();
+            if matches!(
+                old,
+                "工具调用"
+                    | "执行命令"
+                    | "读取文件"
+                    | "编辑文件"
+                    | "写入文件"
+                    | "修改文件"
+                    | "搜索代码"
+            ) || (name.contains(':') && !old.contains(':'))
+                || (kind == "tool.updated" && name.chars().count() > old.chars().count())
+            {
                 step["name"] = json!(short(name));
             }
         }
@@ -135,17 +148,28 @@ fn progress(
     Ok(out)
 }
 
+// 交接记录含工作区信息，只允许显示实际随本轮发送的批准版本。
+fn handoff_version(raw: Option<String>) -> Option<u64> {
+    let data: Value = serde_json::from_str(&raw?).ok()?;
+    data["acceptedPlanVersion"]
+        .as_u64()
+        .filter(|&v| v > 0 && data["hasAcceptedPlan"] == true)
+}
+
 fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let raw: String = row.get(9)?;
     let meta = serde_json::from_str::<Value>(&raw).unwrap_or_default();
     let role: String = row.get(2)?;
     let agent: Option<String> = row.get(5)?;
-    let usage = row
+    let parse = |value: &Value| {
+        agent_hub::session_tokens::parse_usage_object(value, agent.as_deref().unwrap_or_default())
+    };
+    let parsed = row
         .get::<_, Option<String>>(13)?
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| meta["usage"].clone());
-    let parsed =
-        agent_hub::session_tokens::parse_usage_object(&usage, agent.as_deref().unwrap_or_default());
+        .as_ref()
+        .and_then(parse)
+        .or_else(|| parse(&meta["usage"]));
     let attachments=meta["attachments"].as_array().into_iter().flatten().take(32).map(|a|{
         json!({"id":a["id"].as_str(),"name":short(crate::data::text(a,"name")),"size":a["size"].as_u64(),"isImage":a["isImage"]==true})
     }).collect::<Vec<_>>();
@@ -161,6 +185,7 @@ fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     });
     if role == "assistant" {
         result["thinking"] = json!(meta["thinking"].as_str().map(mask_secrets));
+        result["handoffPlanVersion"] = json!(handoff_version(row.get(15)?));
     } else if role == "system" {
         result["ruleLabel"] = json!(meta["ruleLabel"].as_str().map(short));
         result["preTokens"] = json!(meta["preTokens"].as_u64());
@@ -169,6 +194,17 @@ fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     if let Some(u) = parsed {
         result["usage"] = json!({"total":u.total_tokens,"input":u.input_tokens,"output":u.output_tokens,
             "cached":u.cached_input_tokens,"cacheWrite":u.cache_write_tokens,"thought":u.thought_tokens,"cost":u.cost_usd});
+    } else if role == "assistant" {
+        // 约值只供回复展示，不能作为本轮用量回填用户消息。
+        let estimate: u64 = ["content", "thinking"]
+            .iter()
+            .map(|key| {
+                agent_hub::context::estimate_text_tokens(crate::data::text(&result, key).trim())
+            })
+            .sum();
+        if estimate > 0 {
+            result["estimatedTokens"] = json!(estimate);
+        }
     }
     Ok(result)
 }
@@ -182,8 +218,8 @@ pub(super) fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Resul
     let conn = db.conn.lock().map_err(|_| UNAVAILABLE)?;
     let mut stmt=conn.prepare(
         "SELECT m.id,m.seq,m.role,m.content,m.message_kind,COALESCE(NULLIF(m.agent_type,''),r.agent_type),
-                m.created_at,m.run_id,COALESCE(NULLIF(r.actual_model,''),NULLIF(r.requested_model,'')),
-                m.metadata_json,COALESCE(r.connection_id,m.connection_id),r.started_at,r.ended_at,r.usage_json,r.stage
+                m.created_at,m.run_id,COALESCE(NULLIF(trim(r.actual_model),''),NULLIF(trim(r.requested_model),'')),
+                m.metadata_json,COALESCE(r.connection_id,m.connection_id),r.started_at,r.ended_at,r.usage_json,r.stage,r.handoff_json
          FROM agent_hub_messages m LEFT JOIN agent_hub_runs r ON r.id=m.run_id AND r.conversation_id=m.conversation_id
          WHERE m.conversation_id=?1 AND m.seq>?2 AND m.seq<?3 ORDER BY m.seq DESC LIMIT ?4"
     ).map_err(|_|UNAVAILABLE)?;
@@ -204,13 +240,23 @@ pub(super) fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Resul
         .collect::<Vec<_>>();
     let progress = progress(&conn, &c.id, &runs)?;
     let last=conn.query_row(
-        "SELECT status,agent_type,COALESCE(NULLIF(actual_model,''),requested_model),started_at,stage,connection_id,id
+        "SELECT status,agent_type,COALESCE(NULLIF(trim(actual_model),''),NULLIF(trim(requested_model),'')),started_at,stage,connection_id,id,handoff_json
          FROM agent_hub_runs WHERE conversation_id=?1 AND (?2 IS NULL OR id=?2) ORDER BY started_at DESC,id DESC LIMIT 1",
         params![c.id,run],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,
-        r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
+        r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,handoff_version(r.get(7)?)))
     ).optional().map_err(|_|UNAVAILABLE)?.unwrap_or_default();
+    // 与桌面端一致，按运行时间判断方案交接。增量页可能没有任何新消息。
+    let implementing_at: Option<i64> = conn
+        .query_row(
+            "SELECT max(started_at) FROM agent_hub_runs WHERE conversation_id=?1 AND stage='implementing'",
+            [&c.id],
+            |r| r.get(0),
+        )
+        .map_err(|_| UNAVAILABLE)?;
     drop(conn);
-    let (status, agent, model, start, stage, connection, last_id) = last;
+    let (status, agent, model, start, stage, connection, last_id, plan_version) = last;
+    let elapsed = (run.is_some() && start > 0)
+        .then(|| (chrono::Utc::now().timestamp_millis() - start).max(0));
     let models = if !rows.is_empty() || run.is_some() {
         store::read_models_cache(db)
     } else {
@@ -220,7 +266,9 @@ pub(super) fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Resul
         models
             .iter()
             .find(|m| m.connection_id == conn && m.id == model)
-            .map(|m| short(&m.display_name))
+            .map(|m| m.display_name.trim())
+            .filter(|s| !s.is_empty())
+            .map(short)
     };
     for row in &mut rows {
         if row["role"] == "assistant" {
@@ -234,10 +282,21 @@ pub(super) fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Resul
         }
     }
     let live = mask_secrets(&text);
-    let stamp = digest(&live);
+    // 连续两轮可能产生相同正文和进度，不能用上一轮的摘要跳过新一轮首帧。
+    let stamp_for = |value: &str| {
+        hex::encode(
+            Sha256::new()
+                .chain_update(run.as_deref().unwrap_or_default())
+                .chain_update([0])
+                .chain_update(value)
+                .finalize(),
+        )
+    };
+    let stamp = stamp_for(&live);
     let live_progress = json!({"thinking":mask_secrets(&thinking),"activity":activity.as_deref().map(short),
+        "handoffPlanVersion":plan_version,
         "compacting":manager.live_compacting_snapshot(&c.id).is_some(),"progress":run.as_ref().and_then(|r|progress.get(r))});
-    let progress_stamp = digest(live_progress.to_string());
+    let progress_stamp = stamp_for(&live_progress.to_string());
     let constraints = c
         .pinned_constraints
         .iter()
@@ -250,6 +309,7 @@ pub(super) fn chat(db: &Store, manager: &AgentHubManager, body: &Value) -> Resul
         "planVersion":c.accepted_plan_version,"approvedPlan":c.accepted_plan_md.as_deref().map(|s|digest(mask_secrets(s.trim()))),
         "status":c.status,"model":c.active_model_id,"connection":c.active_connection_id,
         "runId":run,"lastRunId":last_id,"runStatus":status,"stamp":stamp,"startedAt":start,"stage":stage,"runConnection":connection,
+        "latestImplementingAt":implementing_at,"elapsedMs":elapsed,
         "runAgentType":agent,"runModel":model.as_deref().map(short),"runLabel":label(&connection,model.as_deref().unwrap_or_default()),
         "progressStamp":progress_stamp,"liveProgress":(run.is_some() && body["progressStamp"].as_str()!=Some(&progress_stamp)).then_some(live_progress),
         "liveText":(body["stamp"].as_str()!=Some(&stamp)).then_some(live)}),

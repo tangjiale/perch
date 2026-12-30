@@ -25,6 +25,7 @@ import type {
   AgentHubConnectionSaveInput,
   AgentHubConversation,
   AgentHubConversationDetail,
+  AgentHubConversationListItem,
   AgentHubConversationTokenStats,
   AgentHubGitFileDiff,
   AgentHubModel,
@@ -249,6 +250,15 @@ export const api = {
     command<void>("save_meeting_speech_preferences", { workspaceId, value }),
   meetingRealtimePush: (workspaceId: string, id: string, sessionId: string, chunkId: string) => command<void>("meeting_realtime_push", {workspaceId, id, sessionId, chunkId}),
   meetingRealtimeStop: (workspaceId: string, id: string, sessionId: string) => command<Meeting>("meeting_realtime_stop", {workspaceId, id, sessionId}),
+  meetingNotchSync: (state: {
+    active: boolean;
+    elapsedSec: number;
+    level: number;
+    markCount: number;
+    realtimeMode: boolean;
+    title: string;
+    subtitle: string;
+  }) => command<void>("meeting_notch_sync", { state }),
   meetingGroups: (workspaceId: string, revision?: number, change?: MeetingGroupChange) =>
     command<MeetingGroups>("meeting_groups", { workspaceId, revision, change }),
   meetingList: (workspaceId: string) => command<Meeting[]>("meeting_list", { workspaceId }),
@@ -400,9 +410,9 @@ export const api = {
     command<void>("agent_hub_project_archive", { id, archived }),
   agentHubProjectDelete: (id: string) =>
     command<void>("agent_hub_project_delete", { id }),
-  agentHubConversationsList: (projectId?: string, includeArchived?: boolean) =>
+  agentHubConversationsList: (projectId?: string, includeArchived?: boolean, knownSeqs?: Record<string, number>) =>
     native
-      ? command<AgentHubConversation[]>("agent_hub_conversations_list", { projectId, includeArchived })
+      ? command<AgentHubConversationListItem[]>("agent_hub_conversations_list", { projectId, includeArchived, knownSeqs })
       : Promise.resolve([]),
   agentHubConversationCreate: (
     projectId: string,
@@ -443,6 +453,13 @@ export const api = {
     execFastMode?: boolean;
     autoHandoff?: boolean;
   }) => command<AgentHubConversation>("agent_hub_conversation_collab_save", input),
+  agentHubConversationSelectionSave: (input: {
+    id: string;
+    connectionId?: string;
+    modelId?: string;
+    effort?: string;
+    fastMode?: boolean;
+  }) => command<AgentHubConversation>("agent_hub_conversation_selection_save", input),
   agentHubConversationGet: (id: string) =>
     command<AgentHubConversationDetail>("agent_hub_conversation_get", { id }),
   agentHubGitFileDiff: (conversationId: string, path: string) =>
@@ -517,6 +534,8 @@ export const api = {
     dataBase64?: string;
     sourcePath?: string;
   }) => command<AgentHubAttachment>("agent_hub_save_attachment", input),
+  agentHubOpenAttachment: (conversationId: string, messageId: string, attachmentId: string) =>
+    command<boolean>("agent_hub_open_attachment", { conversationId, messageId, attachmentId }),
   agentHubReadLocalImage: (conversationId: string, rawPath: string) =>
     command<string>("agent_hub_read_local_image", { conversationId, rawPath }),
   agentHubCompact: (input: AgentHubCompactInput) =>

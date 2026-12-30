@@ -3,9 +3,14 @@ import {
   PICKER_AGENT_ORDER,
   USAGE_AUTO_REFRESH_OPTIONS,
   aggregateRunToolSteps,
+  buildInterleavedRunBlocks,
+  buildSubagentGroupInfo,
+  buildToolGroupSummary,
   classifyMarkdownImageSrc,
+  classifyToolStep,
   computeConversationContextUsage,
   computeFallbackConversationTokenStats,
+  conversationAttention,
   detectMessageHandoff,
   enqueueQueuedMessage,
   extractFolderName,
@@ -38,9 +43,11 @@ import {
   resolveModelContextWindow,
   resolvePickerSliderModel,
   shiftQueuedMessage,
+  sidebarConversation,
   sortPinnedItems,
   sortUsageSnapshots,
   type AgentHubConnection,
+  type AgentHubConversationListItem,
   type AgentHubEvent,
   type AgentHubMessage,
   type AgentHubModel,
@@ -55,6 +62,52 @@ import {
   collectGitDirPaths,
   parseUnifiedDiff,
 } from "./GitChangesPanel";
+
+describe("Agent Hub 跨会话提醒", () => {
+  const row: AgentHubConversationListItem = {
+    id: "c1", projectId: "p1", workspacePath: "/tmp/demo", title: "开发",
+    status: "ready", mode: "direct", permissionMode: "default", objective: "",
+    pinnedConstraints: [], acceptedPlanVersion: 0, activeFastMode: false,
+    nextSeq: 3, revision: 1, archived: false, createdAt: 1, updatedAt: 2,
+    pendingPermission: null,
+    promptSource: {
+      id: "m1", content: "请选择哪种方案？\nA. 桌面端\nB. 移动端", toolPayloads: [],
+    },
+  };
+
+  it("同一消息只复用选项，审批和解决以各自会话的快照为准", () => {
+    const first = sidebarConversation(row);
+    const pending = { runId: "r2", requestId: "r2:1", title: "执行命令", detail: {} };
+    const other = { ...row, id: "c2", status: "implementing", promptSource: null };
+    const second = sidebarConversation({ ...other, pendingPermission: pending });
+    expect(conversationAttention(second, {}, true)).toBe("待审批");
+    expect(conversationAttention(sidebarConversation(other, second), {}, false)).toBeNull();
+    expect(conversationAttention(first, {}, false)).toBe("待确认");
+    const cached = sidebarConversation({ ...row, promptSource: null }, first);
+    expect(cached.prompt).toBe(first.prompt);
+    expect(conversationAttention(cached, { m1: true }, false)).toBeNull();
+    expect(conversationAttention(cached, {}, true)).toBeNull();
+    const replied = sidebarConversation({ ...row, nextSeq: 4, promptSource: null }, cached);
+    expect(conversationAttention(replied, {}, false)).toBeNull();
+  });
+
+  it("原生提问、工具选项和方案确认分别显示，普通回复不显示", () => {
+    const questions = [{ question: "选哪个？", options: ["甲", "乙"] }];
+    const tool = sidebarConversation({
+      ...row,
+      promptSource: { id: "m2", content: "收到", toolPayloads: [{ name: "question", detail: { questions } }] },
+    });
+    expect(tool.prompt?.sourceKind).toBe("tool");
+    expect(conversationAttention(tool, { m1: true }, false)).toBe("待确认");
+    const normal = sidebarConversation({
+      ...row, promptSource: { id: "m3", content: "处理完成", toolPayloads: [] },
+    });
+    expect(conversationAttention(normal, {}, false)).toBeNull();
+    expect(conversationAttention({ ...normal, status: "awaiting_plan_approval" }, {}, false)).toBe("待确认");
+    const pendingPermission = { runId: "r", requestId: "r:1", title: "提问", detail: { questions } };
+    expect(conversationAttention({ ...normal, pendingPermission }, {}, false)).toBe("待确认");
+  });
+});
 
 describe("agent-hub helpers", () => {
   const models: AgentHubModel[] = [
@@ -1444,5 +1497,156 @@ describe("agent-hub helpers", () => {
       { kind: "add", lineNo: 28, content: "new();" },
       { kind: "context", lineNo: 29, content: "done();" },
     ]);
+  });
+});
+
+describe("穿插式工具摘要与子代理状态行", () => {
+  it("按 Codex commandActions 与 fileChange 精确分类并聚合摘要", () => {
+    const readSearchCmd = {
+      id: "c1",
+      name: "执行命令: rg foo && cat a.ts",
+      phase: "completed" as const,
+      startedAt: 10,
+      endedAt: 20,
+      detail: {
+        type: "commandExecution",
+        commandActions: [
+          { type: "read", command: "cat a.ts", name: "a.ts", path: "a.ts" },
+          { type: "listFiles", command: "ls src" },
+          { type: "search", command: "rg foo", query: "foo" },
+          { type: "unknown", command: "npm test" },
+        ],
+        aggregatedOutput: "ok",
+      },
+    };
+    expect(classifyToolStep(readSearchCmd)).toEqual({
+      isSubagent: false,
+      counts: { read: 2, search: 1, command: 1 },
+    });
+    expect(extractToolDetailPreview(readSearchCmd.detail)).toContain("ok");
+
+    const fileEdit = {
+      id: "f1",
+      name: "修改 3 个文件",
+      phase: "completed" as const,
+      startedAt: 25,
+      endedAt: 30,
+      detail: {
+        type: "fileChange",
+        changes: [{ path: "a.ts" }, { path: "b.ts" }, { path: "c.ts" }],
+      },
+    };
+    expect(buildToolGroupSummary([readSearchCmd, fileEdit]).summaryText).toBe(
+      "已读取 2 个文件 · 已搜索文件 1 次 · 已编辑 3 个文件 · 已运行 1 条命令",
+    );
+    expect(buildToolGroupSummary([readSearchCmd, fileEdit]).icon).toBe("edit");
+
+    const runningCmd = {
+      id: "r1",
+      name: "执行命令: cargo test",
+      phase: "running" as const,
+      startedAt: 40,
+      detail: { type: "commandExecution", command: "cargo test" },
+    };
+    expect(buildToolGroupSummary([runningCmd]).summaryText).toBe("正在执行 1 条命令");
+    expect(buildToolGroupSummary([runningCmd]).isRunning).toBe(true);
+  });
+
+  it("识别多子代理并生成紧凑中文状态行", () => {
+    const step = {
+      id: "col-1",
+      name: "子代理协作",
+      phase: "running" as const,
+      startedAt: 1,
+      detail: {
+        type: "collabAgentToolCall",
+        _perchSubagents: [
+          { threadId: "t1", nickname: "Euclid", status: "running" },
+          { threadId: "t2", nickname: "Sagan", status: "running" },
+          { threadId: "t3", nickname: "Faraday", status: "completed" },
+        ],
+      },
+    };
+    expect(classifyToolStep(step).isSubagent).toBe(true);
+    const info = buildSubagentGroupInfo([step]);
+    expect(info.summaryText).toBe("Euclid和Sagan 开始工作，Faraday 已完成");
+    expect(info.hasRunning).toBe(true);
+
+    expect(
+      classifyToolStep({
+        id: "ag-1",
+        name: "子代理: Explore",
+        phase: "completed",
+        startedAt: 1,
+        detail: { name: "Agent", input: { subagent_type: "Explore" } },
+      }).isSubagent,
+    ).toBe(true);
+    expect(
+      classifyToolStep({
+        id: "agy-1",
+        name: "子代理: Codebase Researcher",
+        phase: "completed",
+        startedAt: 1,
+        detail: { name: "invoke_subagent", input: { Role: "Codebase Researcher" } },
+      }).isSubagent,
+    ).toBe(true);
+  });
+
+  it("按 textOffset 穿插正文与活动行，相邻空白合并且兼容无 offset 历史数据", () => {
+    const content = "第一段说明。\n\n第二段结论。";
+    const steps = [
+      { id: "s1", name: "Sagan 开始工作", phase: "completed" as const, startedAt: 1, textOffset: 6, detail: { type: "subAgentActivity", kind: "started", _perchSubagents: [{ threadId: "t1", nickname: "Sagan", status: "running" }] } },
+      { id: "s2", name: "读取文件: a.ts", phase: "completed" as const, startedAt: 2, textOffset: 7, detail: { name: "Read" } },
+      { id: "s3", name: "执行命令: ls", phase: "completed" as const, startedAt: 3, textOffset: content.length, detail: { type: "commandExecution" } },
+    ];
+    const blocks = buildInterleavedRunBlocks(content, steps);
+    expect(blocks.map((b) => b.kind)).toEqual(["text", "activity", "text", "activity"]);
+    if (blocks[1].kind === "activity") {
+      expect(blocks[1].subagentSteps).toHaveLength(1);
+      expect(blocks[1].toolSteps).toHaveLength(1);
+    }
+
+    const legacy = buildInterleavedRunBlocks("历史回复", [
+      { id: "l1", name: "执行命令: git status", phase: "completed", startedAt: 1 },
+    ]);
+    expect(legacy.map((b) => b.kind)).toEqual(["activity", "text"]);
+  });
+
+  it("aggregateRunToolSteps 保留首个 textOffset 并合并 detail 字段", () => {
+    const events: AgentHubEvent[] = [
+      {
+        id: "e1",
+        conversationId: "c1",
+        runId: "r1",
+        seq: 1,
+        eventType: "tool.started",
+        createdAt: 100,
+        payload: {
+          toolId: "t1",
+          name: "Agent",
+          textOffset: 12,
+          detail: { id: "t1", name: "Agent", input: { name: "Sagan" } },
+        },
+      },
+      {
+        id: "e2",
+        conversationId: "c1",
+        runId: "r1",
+        seq: 2,
+        eventType: "tool.completed",
+        createdAt: 200,
+        payload: {
+          toolId: "t1",
+          name: "工具调用",
+          textOffset: 48,
+          detail: { tool_use_id: "t1", content: "done" },
+        },
+      },
+    ];
+    const aggregated = aggregateRunToolSteps(events);
+    expect(aggregated).toHaveLength(1);
+    expect(aggregated[0].textOffset).toBe(12);
+    expect(aggregated[0].detail?.name).toBe("Agent");
+    expect(aggregated[0].detail?.content).toBe("done");
   });
 });

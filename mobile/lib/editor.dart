@@ -93,16 +93,18 @@ class Editor extends StatefulWidget {
     required this.pc,
     required this.k,
     this.item,
+    this.requirement,
     this.recording = false,
     this.onStartMeeting,
     this.onAgentDraft,
-  });
+  }) : assert(requirement == null || (k == 3 && item == null));
   final void Function(String id, String draft)? onAgentDraft;
   final VoidCallback? onStartMeeting;
   final bool recording;
   final Desktop pc;
   final int k;
   final RowData? item;
+  final RowData? requirement;
   @override
   State<Editor> createState() => _EditorState();
 }
@@ -136,6 +138,22 @@ class _EditorState extends State<Editor> {
     owner = widget.pc.owner;
     if (k == 3) {
       plan = TaskPlan(row['schedule'], remote: remote);
+      if (widget.requirement case final source?) {
+        // 继续走新建任务流程，原需求版本仅用于转换校验，附件由电脑端按版本补齐。
+        row.addAll({
+          'id': source['id'],
+          'revision': 0,
+          'requirementOrigin': {'revision': source['revision']},
+          'title': source['title'],
+          'notes': source['description'] ?? '',
+          'priority': source['priority'] ?? 'normal',
+          if (source['projectId'] != null) 'projectId': source['projectId'],
+        });
+        if (source['estimatedStart'] case final String start) {
+          // 预计开始是当地日历时间，与手动选时一样在保存时按所选时区换算。
+          plan.start = DateTime.tryParse('${start}Z');
+        }
+      }
       if (row['schedule'] == null) unawaited(localZone());
       unawaited(loadProjects());
     }
@@ -160,6 +178,8 @@ class _EditorState extends State<Editor> {
   bool get sameDesktop =>
       owner != null && widget.pc.connected && owner == widget.pc.owner;
   RowData get identity => {'id': row['id'], 'revision': row['revision']};
+  bool get includeSchedule =>
+      plan.edited || (widget.item == null && plan.start != null);
 
   // 既有记录仅回传编辑字段，保留桌面富文本、附件、转录及未展示的会议资料。
   RowData changes() {
@@ -179,7 +199,7 @@ class _EditorState extends State<Editor> {
               .toList(),
       };
       if (contextPatch.isNotEmpty) result['context'] = contextPatch;
-    } else if (body.text != (old?[field] ?? '')) {
+    } else if (body.text != ((old ?? row)[field] ?? '')) {
       result[field] = body.text;
       if (k == 2 && !remote && containsRichText(body.text)) {
         result['stepsFormat'] = 'html';
@@ -194,7 +214,7 @@ class _EditorState extends State<Editor> {
     ]) {
       if (row[key] != old?[key]) result[key] = row[key];
     }
-    if (k == 3 && plan.edited) {
+    if (k == 3 && includeSchedule) {
       result['schedule'] = plan.serialize(
         requireBoth: requireExecutionDates,
         remind: remind,
@@ -252,7 +272,7 @@ class _EditorState extends State<Editor> {
       if (mounted) {
         setState(() {
           busy = false;
-          uncertain = remote || creatingExecution;
+          uncertain = remote || creatingExecution || widget.requirement != null;
           error = '未能确认提交结果，请返回刷新并核对，避免重复操作。';
         });
       }
@@ -271,11 +291,17 @@ class _EditorState extends State<Editor> {
         if (title.text.trim().length > 160) {
           throw const FormatException('任务名称不能超过 160 个字符');
         }
+        if (widget.requirement != null &&
+            row['projectId'] != null &&
+            project == null) {
+          throw const FormatException('请等项目加载完成，或重新选择所属项目');
+        }
         if (creatingExecution &&
+            widget.requirement == null &&
             body.text.toLowerCase().contains('data:image/')) {
           throw const FormatException('创建禅道执行前请先移除本地图片');
         }
-        if (plan.edited ||
+        if (includeSchedule ||
             creatingExecution ||
             (remind && row['reminder'] != widget.item?['reminder'])) {
           plan.serialize(requireBoth: requireExecutionDates, remind: remind);
@@ -466,6 +492,17 @@ class _EditorState extends State<Editor> {
       return;
     }
     await write('/save', request);
+  }
+
+  Future<void> convertRequirement() async {
+    if (!readyForAction() || _requirementConverted(row)) return;
+    final saved = await Navigator.push<bool>(
+      context,
+      CupertinoPageRoute(
+        builder: (_) => Editor(pc: widget.pc, k: 3, requirement: row),
+      ),
+    );
+    if (mounted && saved == true) Navigator.pop(context, true);
   }
 
   Future<String?> pick(String label, Map<String, String> options) =>
@@ -793,6 +830,12 @@ class _EditorState extends State<Editor> {
             if (uploading) _notice('录音上传中，完成后可删除会议。'),
             if (busy) const CupertinoActivityIndicator(),
             if (error.isNotEmpty) _notice(error, warning: true),
+            if (widget.requirement != null && !busy && !uncertain)
+              _notice(
+                creatingExecution
+                    ? '保存后将创建禅道执行并标记需求已转换。图片和附件仅保存在本地，禅道正文中以文字标注图片。'
+                    : '保存任务后，原需求将标记为已转换。返回可取消。',
+              ),
             input(k == 3 ? '任务名称' : '标题', title),
             if (k == 1 &&
                 widget.onStartMeeting != null &&
@@ -817,22 +860,9 @@ class _EditorState extends State<Editor> {
             if (k == 4 &&
                 widget.item != null &&
                 !locked &&
-                row['taskId'] == null &&
-                row['convertedAt'] == null)
+                !_requirementConverted(row))
               CupertinoButton(
-                onPressed: unavailable
-                    ? null
-                    : () => submit('按已保存内容转为本地任务？', {
-                        'kind': 'task',
-                        'item': {
-                          ...blank(3),
-                          'id': row['id'],
-                          'title': widget.item!['title'],
-                          'notes': widget.item!['description'],
-                          'priority': widget.item!['priority'],
-                          'requirementOrigin': {'revision': row['revision']},
-                        },
-                      }),
+                onPressed: unavailable ? null : convertRequirement,
                 padding: const EdgeInsets.symmetric(
                   vertical: 11,
                   horizontal: 14,

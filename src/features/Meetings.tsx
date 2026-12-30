@@ -1,5 +1,6 @@
 import { Channel } from "@tauri-apps/api/core";
 import type { MeetingRealtimeEvent, MeetingSpeechStatus } from "../lib/api";
+import { subscribeNative } from "../lib/native-listener";
 import { Link, useLocation } from "react-router-dom";
 import {
   useEffect,
@@ -638,6 +639,19 @@ export default function Meetings({
     return () => {
       mounted.current = false;
       epoch.current++;
+      if (native) {
+        void api
+          .meetingNotchSync({
+            active: false,
+            elapsedSec: 0,
+            level: 0,
+            markCount: 0,
+            realtimeMode: false,
+            title: "",
+            subtitle: "",
+          })
+          .catch(() => undefined);
+      }
       const active = session.current;
       const pendingMarks = waitForMeetingMarks(marks.speaker, marks.marker);
       session.current = undefined;
@@ -707,6 +721,83 @@ export default function Meetings({
   useEffect(() => {
     onRecordingChange?.(recording || busy === "正在保存录音…");
   }, [recording, busy, onRecordingChange]);
+  const notchLevelRef = useRef(0);
+  const notchStateRef = useRef({
+    recording: false,
+    realtimeMode: false,
+    markCount: 0,
+    title: "会议录音",
+    subtitle: "后台持续录音中",
+  });
+  const notchActionsRef = useRef<{ mark: () => void; stop: () => void }>({
+    mark: () => undefined,
+    stop: () => undefined,
+  });
+  notchActionsRef.current = {
+    mark: () => void addMarker(),
+    stop: () => void stop(),
+  };
+  const liveNotchSubtitle = useMemo(() => {
+    if (!recording) return "";
+    const latestPending = pendingTranscripts[pendingTranscripts.length - 1];
+    const lastSeg = latestPending?.segments[latestPending.segments.length - 1];
+    const rawText = (
+      lastSeg?.text ||
+      current?.segments[current.segments.length - 1]?.text ||
+      realtimeStatus ||
+      "后台持续录音中"
+    ).trim();
+    return rawText;
+  }, [recording, pendingTranscripts, current?.segments, realtimeStatus]);
+  useEffect(() => {
+    notchStateRef.current = {
+      recording,
+      realtimeMode: activeMode === "realtime",
+      markCount: current?.markers?.length ?? 0,
+      title: current?.title?.trim() || "会议录音",
+      subtitle: liveNotchSubtitle || "后台持续录音中",
+    };
+    if (!native) return;
+    if (!recording) {
+      notchLevelRef.current = 0;
+      void api
+        .meetingNotchSync({
+          active: false,
+          elapsedSec: 0,
+          level: 0,
+          markCount: 0,
+          realtimeMode: false,
+          title: "",
+          subtitle: "",
+        })
+        .catch(() => undefined);
+      return;
+    }
+    const elapsedSec = Math.floor(
+      Math.max(0, (baseDuration.current + (Date.now() - started.current)) / 1000),
+    );
+    void api
+      .meetingNotchSync({
+        active: true,
+        elapsedSec,
+        level: notchLevelRef.current,
+        markCount: notchStateRef.current.markCount,
+        realtimeMode: notchStateRef.current.realtimeMode,
+        title: notchStateRef.current.title,
+        subtitle: notchStateRef.current.subtitle,
+      })
+      .catch(() => undefined);
+  }, [recording, activeMode, current?.markers?.length, current?.title, liveNotchSubtitle]);
+  useEffect(() => {
+    if (!native) return;
+    const dispose = subscribeNative<string>("mac-notch-recording-action", ({ payload }) => {
+      if (payload === "mark") notchActionsRef.current.mark();
+      else if (payload === "stop") notchActionsRef.current.stop();
+    });
+    return () => {
+      void dispose();
+    };
+  }, []);
   useEffect(() => {
     if (!recording) return;
     const timer = window.setInterval(
@@ -993,6 +1084,24 @@ export default function Meetings({
             }
           },
         } : undefined,
+        (level) => {
+          notchLevelRef.current = level;
+          if (!native || !notchStateRef.current.recording) return;
+          const elapsedSec = Math.floor(
+            Math.max(0, (baseDuration.current + (Date.now() - started.current)) / 1000),
+          );
+          void api
+            .meetingNotchSync({
+              active: true,
+              elapsedSec,
+              level,
+              markCount: notchStateRef.current.markCount,
+              realtimeMode: notchStateRef.current.realtimeMode,
+              title: notchStateRef.current.title,
+              subtitle: notchStateRef.current.subtitle,
+            })
+            .catch(() => undefined);
+        },
       );
       recorder.current = rec;
       await rec.start();

@@ -46,7 +46,7 @@ export default function Requirements({ data, workspaceId, search, notify, onConv
     enabled: native && !!workspaceId,
     queryFn: () => api.listRequirements(workspaceId),
   });
-  const [status, setStatus] = useState("all");
+  const [status, setStatus] = useState("pending");
   const [project, setProject] = useState("");
   const [priority, setPriority] = useState("");
   const [detail, setDetail] = useState<Requirement | null>(null);
@@ -162,8 +162,12 @@ export default function Requirements({ data, workspaceId, search, notify, onConv
       {query.isLoading ? <p role="status">正在加载需求…</p> : visible.length === 0 ? (
         !query.isError && <div className="empty" role="status">
           <Inbox />
-          {keyword || project || priority || status !== "all"
+          {keyword || project || priority
             ? "没有匹配的需求，请调整搜索或筛选条件"
+            : status === "pending" && counts.all > 0
+            ? "暂无待转换的需求，可切换到「已转换」查看历史记录"
+            : status === "converted"
+            ? "暂无已转换的需求"
             : "暂无需求，点击「新建需求」记录想法"}
         </div>
       ) : (

@@ -14,6 +14,11 @@
   - **Pi（`--mode rpc`）**：保留默认扩展与会话能力，透传 `extension_ui_request`。
   - **Grok**：透传 `--add-dir` 与原生权限模式（`--permission-mode` / `--always-approve`）。
 
-## 3. 提示词透传与运行环境
+## 3. 原生 Subagent 执行保留与线程/父工具隔离
+- 不得限制、拦截或替代任何 Agent 自身的原生 Subagent 调度逻辑（Codex `collabAgentToolCall` / `subAgentActivity`、Claude Code `Agent` / `Task`、Antigravity `invoke_subagent` / `define_subagent` / `run_workflow` / `swarm`、OpenCode / Kimi `task` / `subagent` 等）。
+- **Codex 线程隔离**：主回合仅响应 `threadId` 匹配主会话的通知，严禁因任意子代理 `turn/completed` 提前结束主进程；但服务端发起的审批 / elicitation / `requestUserInput` 必须全部透传（并在标题标明 `[子代理 <nickname>]`），避免子代理因授权阻塞。
+- **Claude Code 父工具隔离**：带 `parent_tool_use_id` 的流事件、`assistant`/`user` 消息不得混入主回复正文或顶层工具步骤，仅通过活动摘要透出子代理当前动作。
+
+## 4. 提示词透传与运行环境
 - **首轮与无增量续聊纯透传**：在无跨 Agent 交接上下文、无已钉选硬约束、无已批准方案、无附加源文件夹且非只读规划模式时，直接向原生 CLI 传递用户输入原文，不额外包裹模板，确保原生 Skill/插件自然触发。
 - **保留完整用户登录环境**：子进程统一通过 `build_child_path` 注入用户登录 Shell `PATH` 与常用工具链目录，确保插件内置脚本及 MCP 服务（Python、Node、Homebrew、Xcode 等）在打包后的桌面应用中均可正常启动。

@@ -120,13 +120,7 @@ class _DeviceInfo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = pc.machineName;
-    final label = pc.owner == null
-        ? '未绑定电脑'
-        : pc.connected
-        ? '已连接'
-        : pc.revoked
-        ? '已撤销授权'
-        : '电脑离线';
+    final label = pc.statusLabel;
     final tone = pc.connected ? PerchInk.teal : PerchInk.muted;
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -154,20 +148,17 @@ class _DeviceInfo extends StatelessWidget {
                     child: _Meta(CupertinoIcons.circle_fill, label, tone),
                   ),
                 if (pc.owner != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 5),
-                    child: Text(
-                      pc.phoneCode == null
-                          ? pc.deviceLabel.split('\n').last
-                          : '本机配对编号  ${pc.phoneCode}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: PerchInk.muted.resolveFrom(context),
-                        fontSize: 12,
+                  for (final id in [pc.computerLabel, pc.pairingLabel])
+                    Padding(
+                      padding: const EdgeInsets.only(top: 5),
+                      child: Text(
+                        id,
+                        style: TextStyle(
+                          color: PerchInk.muted.resolveFrom(context),
+                          fontSize: 12,
+                        ),
                       ),
                     ),
-                  ),
               ],
             ),
           ),

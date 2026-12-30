@@ -144,6 +144,7 @@ extension _TaskFields on _EditorState {
         loadingProjects = false;
         projects = values;
         projectError = false;
+        if (creatingExecution) prepareExecution();
       });
     } catch (_) {
       if (mounted) {
@@ -193,11 +194,13 @@ extension _TaskFields on _EditorState {
     if (selected == null || !mounted || taskDisabled || !sameDesktop) return;
     updateTask(() {
       row['projectId'] = selected.isEmpty ? null : selected;
-      if (creatingExecution) {
-        row['status'] = 'todo';
-        plan.forExecution();
-      }
+      if (creatingExecution) prepareExecution();
     });
+  }
+
+  void prepareExecution() {
+    row['status'] = 'todo';
+    plan.forExecution();
   }
 
   Future<void> pickDate(bool isEnd) async {

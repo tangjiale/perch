@@ -208,29 +208,33 @@ String _bugContext(RowData row) => [
     row['productName'],
 ].join(' · ');
 
+// 关联任务删除后，历史转换时间仍然有效。
+bool _requirementConverted(RowData row) =>
+    row['convertedAt'] != null ||
+    (row['taskId'] as String?)?.isNotEmpty == true;
+
 class _WorkItem extends StatelessWidget {
   const _WorkItem({
     required this.kind,
     required this.row,
     required this.onTap,
-    required this.converted,
     required this.showStatus,
   });
   final int kind;
   final RowData row;
   final VoidCallback onTap;
-  final bool converted, showStatus;
+  final bool showStatus;
 
   String get state => row['status'] ?? '';
   String get info => switch (kind) {
     1 => clock((row['durationMs'] ?? 0) ~/ 1000),
-    4 => converted ? '已转任务' : '待评估',
+    4 => _requirementConverted(row) ? '已转换' : '待转换',
     3 when state == 'done' && row['closedWithoutCompletion'] == true => '已关闭',
     _ => status[state] ?? '',
   };
 
   CupertinoDynamicColor get tone => switch (info) {
-    '已完成' || '已解决' || '已转任务' => PerchInk.teal,
+    '已完成' || '已解决' || '已转换' => PerchInk.teal,
     '已挂起' => PerchInk.orange,
     '已关闭' || '待做' => PerchInk.muted,
     _ => PerchInk.module(kind),

@@ -24,6 +24,9 @@
     input.dispatchEvent(new Event("change", { bubbles: true }));
     await wait(220);
   };
+  const filter = (label) => [...document.querySelectorAll('[aria-label="转换状态"] button')]
+    .find(button => button.textContent.trim().startsWith(label));
+  check(filter("待转换").getAttribute("aria-pressed") === "true", "默认只看待转换");
   await click("新建需求");
   fill("dialog input[required]", "不排期需求");
   await wait();
@@ -73,6 +76,8 @@
   await click("保存");
   const task = window.tasks[0];
   check(task.requirementOrigin.revision === 2 && task.attachments.length === 2 && task.notes === item.description && task.projectId === "p", "成功转换");
+  check(!get(".requirement-actions").textContent.includes("查看任务"), "转换后离开待转换列表");
+  await click(filter("已转换"));
   check(get(".requirement-actions").textContent.includes("查看任务"), "成功后关联任务");
   const {prepareRemoteRequirement} = await import("/src/lib/requirement-task.ts");
   const remote = prepareRemoteRequirement(task);
@@ -80,6 +85,7 @@
   await click(get(".requirement-actions button[title=删除需求]"));
   await click("确认删除");
   check(window.tasks.length === 1 && window.items.length === 1, "删除原需求保留任务");
+  await click(filter("待转换"));
   await click("转为任务");
   check(!get("dialog input[type=datetime-local]").value, "无预估日期的本地需求不自动排期");
   await click("保存");

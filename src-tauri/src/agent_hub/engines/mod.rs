@@ -161,6 +161,129 @@ pub fn format_tool_label(raw_name: &str, detail: &Value) -> String {
     let trimmed_name = raw_name.trim();
     let lower = trimmed_name.to_lowercase();
 
+    if lower == "collab_agent_tool_call" {
+        let names: Vec<String> = detail
+            .get("_perchSubagents")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        s.get("nickname")
+                            .or_else(|| s.get("role"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let joined = if names.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&names.join(", "), 64))
+        };
+        let action = pick_str(detail, &["/tool"]).unwrap_or("");
+        return match (action, joined) {
+            ("spawnAgent", Some(n)) => format!("启动子代理: {n}"),
+            ("spawnAgent", None) => "启动子代理".to_string(),
+            ("wait", Some(n)) => format!("等待子代理: {n}"),
+            ("wait", None) => "等待子代理完成".to_string(),
+            ("sendInput" | "sendMessage" | "followupTask", Some(n)) => format!("通知子代理: {n}"),
+            ("sendInput" | "sendMessage" | "followupTask", None) => "向子代理发送消息".to_string(),
+            ("resumeAgent", Some(n)) => format!("恢复子代理: {n}"),
+            ("closeAgent", Some(n)) => format!("关闭子代理: {n}"),
+            ("interruptAgent", Some(n)) => format!("中断子代理: {n}"),
+            ("listAgents", _) => "查看子代理列表".to_string(),
+            (_, Some(n)) => format!("子代理协作: {n}"),
+            _ => "子代理协作".to_string(),
+        };
+    }
+
+    if lower == "sub_agent_activity" {
+        let name = detail
+            .pointer("/_perchSubagents/0/nickname")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                pick_str(detail, &["/agentPath"]).map(path_basename)
+            })
+            .unwrap_or("子代理");
+        let kind = pick_str(detail, &["/kind"]).unwrap_or("");
+        return match kind {
+            "started" => format!("{name} 开始工作"),
+            "completed" => format!("{name} 已完成"),
+            "interacted" => format!("与 {name} 交互"),
+            "interrupted" => format!("{name} 已中断"),
+            _ => format!("{name} 协作中"),
+        };
+    }
+
+    if matches!(
+        lower.as_str(),
+        "agent"
+            | "task"
+            | "invoke_subagent"
+            | "subagent"
+            | "dispatch_agent"
+            | "define_subagent"
+            | "run_workflow"
+            | "swarm"
+    ) {
+        if let Some(name) = pick_str(
+            detail,
+            &[
+                "/input/name",
+                "/input/Role",
+                "/input/role",
+                "/input/subagent_type",
+                "/input/TypeName",
+                "/rawInput/name",
+                "/rawInput/Role",
+                "/rawInput/role",
+                "/rawInput/subagent_type",
+                "/args/name",
+                "/args/role",
+                "/name",
+            ],
+        ) {
+            if !name.eq_ignore_ascii_case("agent")
+                && !name.eq_ignore_ascii_case("task")
+                && !name.eq_ignore_ascii_case("invoke_subagent")
+            {
+                return format!("子代理: {}", truncate_chars(name, 70));
+            }
+        }
+        if let Some(desc) = pick_str(
+            detail,
+            &[
+                "/input/description",
+                "/input/Description",
+                "/rawInput/description",
+                "/description",
+            ],
+        ) {
+            return format!("启动子代理: {}", truncate_chars(desc, 70));
+        }
+        return "启动子代理".to_string();
+    }
+
+    if lower == "image_view" {
+        if let Some(p) = pick_str(detail, &["/path", "/input/path", "/rawInput/path"]) {
+            return format!("查看图片: {}", truncate_chars(path_basename(p), 70));
+        }
+        return "查看图片".to_string();
+    }
+
+    if lower == "image_generation" {
+        return "生成图片".to_string();
+    }
+
+    if lower == "review_mode" {
+        return "代码审查".to_string();
+    }
+
     if matches!(
         lower.as_str(),
         "command_execution" | "bash" | "shell" | "run_command" | "execute_command" | "terminal"
