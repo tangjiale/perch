@@ -32,3 +32,36 @@ test('API 失败明确回退静态发布记录，只保留存在的资产', asyn
 test('两个来源都失败时向 UI 报错以保留 latest 通用入口', async () => {
   await assert.rejects(()=>fetchRelease(async()=>({ok:false})));
 });
+test('手机仅链接同版本正式 APK 和待重签 IPA', () => {
+  const apk = base + 'Perch_0.1.19.apk';
+  const ipa = base + 'Perch_0.1.19_unsigned.ipa';
+  const withUrls = (...urls) => releaseInfo({
+    ...release, assets: urls.map(browser_download_url => ({ browser_download_url }))
+  });
+  const info = withUrls(apk, ipa);
+  assert.equal(info.android, apk);
+  assert.equal(info.ios, ipa);
+  const invalid = withUrls(apk.replace('19.apk','18.apk'), ipa.replace('_unsigned',''),
+    apk.replace('.com/', '.com:8443/'), ipa.replace('Perch_', 'other/Perch_'));
+  assert.equal(invalid.android, null);
+  assert.equal(invalid.ios, null);
+  assert.equal(withUrls(apk).ios, null);
+  assert.equal(withUrls(ipa).android, null);
+});
+test('宣传页保留原演示，独立展示静音短片和三张宽屏示意图', () => {
+  const path = require('node:path');
+  const docs = path.join(__dirname, '../docs');
+  const html = fs.readFileSync(path.join(docs, 'index.html'), 'utf8');
+  for (const key of ['mobile', 'agent', 'toolbox']) {
+    const src = `assets/screenshot-${key}.png`;
+    assert.ok(html.includes(`src="${src}"`));
+    const png = fs.readFileSync(path.join(docs, src));
+    assert.equal(png.readUInt32BE(16) * 9, png.readUInt32BE(20) * 16);
+  }
+  for (const name of ['intro', 'update']) {
+    const src = `assets/perch-${name}.mp4`;
+    assert.ok(html.includes(`<source src="${src}`));
+    assert.ok(fs.statSync(path.join(docs, src)).size > 0);
+  }
+  assert.match(html, /<video[^>]*\bmuted\b[^>]*>\s*<source src="assets\/perch-update\.mp4"/);
+});

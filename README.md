@@ -1,6 +1,6 @@
 # 栖点 / Perch
 
-栖点是一款本地优先的个人工作台。你可以在一个桌面应用里安排任务、跟进禅道项目和 BUG、处理邮件、记录会议，也能集中打开常用应用和工具。
+栖点是一款本地优先的个人工作台。你可以在一个桌面应用里安排任务、跟进禅道项目和 BUG、处理邮件、记录会议，也能在 Agent Hub 里切换编程助手，用工具箱调试接口。配对手机后，出门也能查看进度、转任务和继续对话。
 
 [产品官网](https://tangjiale.github.io/perch/) · [下载安装](https://github.com/tangjiale/perch/releases/latest) · [开发指南](docs/CONTRIBUTING.md)
 
@@ -8,6 +8,8 @@
 
 - **macOS Apple Silicon**：下载 `.dmg`，打开后将栖点拖入「应用程序」。
 - **Windows x64**：下载并运行 Release 提供的 Windows 安装包。
+- **Android ARM64** 下载正式版中的 `.apk`。也可以在电脑「移动端连接 → 下载 App」扫码获取。
+- **iPhone** 下载带 `_unsigned.ipa` 后缀的包，使用原签名和应用标识重签或沿用原安装容器。具体步骤见[手机安装说明](mobile/README.md)。升级前请先同步录音，避免卸载。
 
 官网和 GitHub Release 提供已发布的安装包。下面介绍的是当前源码的功能，下载版包含哪些功能，以对应的 Release 更新说明为准。
 
@@ -17,6 +19,17 @@
 xattr -dr com.apple.quarantine "/Applications/栖点.app"
 open "/Applications/栖点.app"
 ```
+
+## 从手机跟进一项需求
+
+[观看手机、Agent Hub 和工具箱功能短片](docs/assets/perch-update.mp4) · [观看桌面基础操作](docs/assets/perch-intro.mp4)
+
+| 手机端 | Agent Hub | 工具箱 |
+| --- | --- | --- |
+| ![手机需求和任务示意](docs/assets/screenshot-mobile.png) | ![Agent Hub 对话示意](docs/assets/screenshot-agent.png) | ![桌面工具箱示意](docs/assets/screenshot-toolbox.png) |
+| 在「需求」查看待转换项。点「转为我的任务」，选项目、排期和提醒，确认后保存。 | 在任务详情点「交给 Agent Hub」，核对草稿再发送。可先查看方案，再批准执行。 | 在电脑上打开 HTTP API 调试，填写测试地址、参数和请求头，检查返回结果和断言。 |
+
+以上为功能示意。手机通过已配对的电脑访问工作空间，电脑需要在线。要在手机查看会话和附件，请为对应手机单独打开 Agent 权限。
 
 ## 手机 App
 

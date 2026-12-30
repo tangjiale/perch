@@ -6,7 +6,7 @@ function releaseAssetUrl(value, tag) {
   try {
     const url = new URL(value);
     const prefix = `/${RELEASE_REPO}/releases/download/${tag}/`;
-    return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password && !url.search && !url.hash && url.pathname.startsWith(prefix) && url.pathname.slice(prefix.length).length > 0 ? url.href : null;
+    return url.protocol === 'https:' && url.host === 'github.com' && !url.username && !url.password && !url.search && !url.hash && url.pathname.startsWith(prefix) && url.pathname.slice(prefix.length).length > 0 ? url.href : null;
   } catch { return null; }
 }
 function releaseInfo(data, fallback = false) {
@@ -18,8 +18,11 @@ function releaseInfo(data, fallback = false) {
   const version = tag.slice(1).replace(/\./g, '\\.');
   const mac = urls.find(u => new RegExp(`/[^/]*${version}[^/]*aarch64\\.dmg$`, 'i').test(u)) || null;
   const win = urls.find(u => new RegExp(`/[^/]*${version}[^/]*x64[^/]*-setup\\.exe$`, 'i').test(u)) || null;
+  const mobileBase = `https://github.com/${RELEASE_REPO}/releases/download/${tag}/Perch_${tag.slice(1)}`;
+  const android = urls.find(url => url === mobileBase + '.apk') || null;
+  const ios = urls.find(url => url === mobileBase + '_unsigned.ipa') || null;
   const date = new Date(fallback ? data.pub_date : data.published_at);
-  return { tag, mac, win, date: Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN'), fallback };
+  return { tag, mac, win, android, ios, date: Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN'), fallback };
 }
 async function fetchRelease(fetcher = fetch) {
   async function get(url) {
@@ -86,18 +89,24 @@ if (typeof document !== 'undefined') {
     link.textContent = url ? availableLabel : missingLabel;
     link.classList.remove('disabled');
   }
+  function setMobileLinks(release = {}) {
+    setLink('#android-download', release.android, 'Android ARM64 · 下载 APK', 'Android · 前往最新 Release');
+    setLink('#ios-download', release.ios, 'iPhone · 下载待重签 IPA', 'iPhone · 前往最新 Release');
+  }
   async function refreshRelease() {
     if (pending) return;
     pending = true;
     lastRefresh = Date.now();
     try {
       const release = await fetchRelease();
+      setMobileLinks(release);
       $('#release-status').textContent = `${release.fallback ? '最近发布记录' : '最新版本'} ${release.tag}${release.date ? ` · ${release.date}` : ''}${release.fallback ? '（实时查询暂不可用）' : ''}`;
       setLink('#mac-download', release.mac, 'macOS 下载 · Apple 芯片', 'macOS · 前往最新 Release');
       setLink('#win-download', release.win, 'Windows 下载 · x64', 'Windows · 前往最新 Release');
       $('#release-link').href = RELEASE_LATEST;
     } catch {
       $('#release-status').textContent = '暂时无法查询版本，请前往最新 Release 下载';
+      setMobileLinks();
       setLink('#mac-download', null, '', 'macOS · 前往最新 Release');
       setLink('#win-download', null, '', 'Windows · 前往最新 Release');
     } finally { pending = false; }

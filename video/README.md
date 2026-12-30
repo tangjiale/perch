@@ -1,5 +1,11 @@
 # 栖点软件操作讲解视频
 
+官网同时提供[新版功能短片](../docs/assets/perch-update.mp4)和[桌面基础操作](../docs/assets/perch-intro.mp4)。新版短片用匿名示意界面与画面内文字介绍手机端、Agent Hub 和工具箱，静音播放也能阅读。下文的录屏、旁白和章节对应桌面基础操作。
+
+从仓库根目录运行 `python3 video/scripts/render-update.py` 可重新生成三张功能示意图和 18.4 秒短片。需要根项目依赖、agent-browser 和 FFmpeg。演示数据位于 `video/scripts/update-demo.html`。
+
+## 桌面基础操作
+
 105.13 秒，1920×1080，30fps，H.264 / AAC。全片只显示栖点软件界面，连续展示菜单点击、表单填写、保存结果与视图切换；局部放大跟随操作区域。没有官网画面、品牌标题页或网站地址结尾。
 
 ## 预览与导出

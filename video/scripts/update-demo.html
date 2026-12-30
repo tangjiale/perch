@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;width:1600px;height:900px;overflow:hidden;color:#163445;font:500 21px/1.55 "PingFang SC",sans-serif;background:radial-gradient(ellipse at 95% 105%,#73b6bb,transparent 59%),linear-gradient(118deg,#f6faf7 15%,#d9edf0 62%,#b2ccdf)}
+body:before{content:"";position:absolute;width:1200px;height:1200px;border-radius:100%;left:675px;top:-140px;background:repeating-radial-gradient(circle,transparent 0 27px,#ffffff60 28px,transparent 29px)}
+header,footer,article,main{position:absolute;left:92px}header,footer,.row,nav{display:flex;align-items:center;gap:14px}header{top:75px;font-size:29px;font-weight:700}img{width:61px}article{top:242px}footer{bottom:82px;font:600 18px monospace;letter-spacing:2px}i{width:52px;height:5px;border-radius:8px;background:#cadee1}i.on,button{background:#286d84;color:white}
+h1{font-size:72px;line-height:1.22;margin:24px 0 30px;letter-spacing:-2px}p{font-size:25px;color:#45606d;line-height:1.8}b,svg{color:#286d84}small{font-size:18px;color:#54707f}main{left:640px;width:875px;top:135px;height:630px;background:#f6fafbea;border:2px solid #ffffffad;border-radius:32px;box-shadow:0 36px 82px #17445b35;overflow:hidden}
+nav{height:82px;padding:0 30px;background:#ffffff77;border-bottom:1px solid #d9e6ed;font-size:24px;font-weight:650}nav:before{content:"";width:14px;height:14px;background:#fc8276;border-radius:50%;box-shadow:23px 0 #f5c058,46px 0 #60c89c;margin-right:65px}
+section{padding:32px}aside{float:left;width:235px;background:#dcedf080;height:100%;padding:30px 15px}aside+section{margin-left:235px}.item{padding:13px;border-radius:13px;margin-bottom:6px;font-size:19px}.active,em{background:#d2ebef;color:#21657c;font-weight:600}em{font:600 17px sans-serif;border-radius:25px;padding:7px 14px;margin-left:auto}button{border:0;font:600 20px sans-serif;border-radius:14px;padding:15px 23px;margin-left:auto}svg{width:25px;height:25px;flex:none}.card{background:#ffffffdc;border:1px solid #dfeaed;border-radius:20px;padding:23px;margin:21px 0;box-shadow:0 6px 18px #15394909}
+h3{margin:0;font-size:26px}.line{margin:18px 0}.green{color:#10755c;background:#daf3e9}.phone{left:922px;width:403px;top:54px;height:792px;border:10px solid #19303d;border-radius:58px;background:#eff6f8;padding:18px 21px;box-shadow:0 0 0 3px #81979e,0 42px 80px #143b5255}.phone:before{content:"";position:absolute;top:14px;left:132px;width:117px;height:32px;border-radius:24px;background:#14252e}.phone button{width:100%}.phone .card{padding:18px}pre+.card{margin:12px 0;padding:12px 18px}pre{background:#183747;color:#a5ebe0;padding:22px;border-radius:15px;font:20px/1.55 monospace;margin:15px 0}.float{position:absolute;left:728px;top:578px;background:#fffffff5;border-radius:20px;box-shadow:0 20px 48px #1247682b;padding:22px 30px}
+</style><header><img src="perch-icon.png">栖点　Perch</header><article></article><main></main><footer></footer>
+<script>
+const icons=ICONS
+const icon=k=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+icons[k].map(([tag,a])=>'<'+tag+' '+Object.entries(a).map(([k,v])=>k+'="'+v+'"').join(' ')+'/>').join('')+'</svg>'
+const [n,s]=location.hash.slice(1).split('-').map(Number)
+const [label,title,copy,detail]=[
+['移动端','手机接入<br>桌面工作空间','手机扫码，电脑确认配对。<br>出门也能查看任务、需求和会议。','单独开启设备的 Agent 权限后，<br>可从任务详情准备会话草稿。'],
+['Agent Hub','一个会话<br>分工完成开发','选择规划模型和执行模型，<br>先看方案，再决定是否执行。','确认方案后交给执行模型，<br>在同一会话跟进实现进度。'],
+['工具箱','调试接口<br>就地验证结果','用环境变量切换请求地址，<br>把常用接口保存到集合。','用 JSONPath 提取字段，<br>通过断言检查返回值。']
+][n]
+const row=(k,t,c='')=>'<div class="row '+c+'">'+icon(k)+t+'</div>'
+document.querySelector('article').innerHTML=row(['smartphone','bot','blocks'][n],'<b>'+label+'</b>')+'<h1>'+title+'</h1><p>'+(s?detail:copy)+'</p>'
+document.querySelector('footer').innerHTML='0'+(n+1)+' '+[0,1,2].map(j=>'<i class="'+(j===n?'on':'')+'"></i>').join('')+' 03　功能示意'
+const main=document.querySelector('main')
+const windowView=(name,items,content)=>'<nav>'+name+'</nav><aside>'+items.map(([k,t],i)=>row(k,t,'item '+(i===0?'active':''))).join('')+'</aside><section>'+content+'</section>'
+if(!n){
+main.className='phone'
+main.innerHTML=`<div class="row" style="font:600 17px sans-serif;padding:0 10px 34px">9:41<span style="margin-left:auto"></span>${icon('wifi')}${icon('battery-full')}</div><h3>${s?'任务详情':'我的任务'}</h3><div class="line row">春日计划 <em class="green">已连接</em></div><div class="card"><small>任务　# 128</small><h3 style="margin:11px 0">优化日历周视图</h3>${row('calendar-days','今天　16:00','line')}<b>进行中</b></div>${s?'<div class="card">将今天的日期高亮显示，并在周视图中标出会议时间。</div><button>交给 Agent Hub</button>':'<div class="card"><small>任务　# 129</small><h3 style="margin:11px 0">整理会议纪要</h3>'+row('calendar-days','明天　10:00','line')+'<small>未开始</small></div>'}<div style="position:absolute;bottom:41px;left:33px;font-size:18px"><b>任务</b>　需求　会议　Agent　我的</div>`
+document.body.insertAdjacentHTML('beforeend','<div class="float">'+row('monitor',s?'Agent 已授权':'工作电脑在线')+'</div>')
+}else if(n===1){
+main.innerHTML=windowView('Agent Hub',[['messages-square','日历周视图'],['message-square','搜索优化'],['message-square','导出纪要']],`<div class="row"><h3>优化日历周视图</h3><em>${s?'执行中':'待确认'}</em></div><div class="card">${row('list-checks','<b>Claude Code</b>　规划')}<div class="line">1.　高亮今天的日期</div><div class="line">2.　按时间排列本周会议</div><div>3.　补充跨天会议的显示测试</div></div><div class="row">${icon('terminal')}<b>Codex</b>　执行 ${s?'<em class="green">已确认方案</em>':'<button>批准方案</button>'}</div><div class="card row">${icon('workflow')}规划并实现 <small>${s?'正在修改周视图组件…':'Claude Code　→　Codex'}</small></div>`)
+}else{
+main.innerHTML=windowView('工具箱',[['globe','HTTP API 调试'],['square-terminal','环境变量'],['download','视频链接下载'],['network','NATAPP'],['shield-check','2FA 验证码'],['coins','汇率换算'],['text','提示词工具']],`<div class="row"><h3>查询任务</h3><em>演示环境</em></div><div class="card row" style="padding:12px 16px"><b>GET</b>　{{host}}/tasks/128<button>发送</button></div><div class="row">响应 <em class="green">200 OK</em> <small>42 ms</small></div><pre>{
+  "id": 128,
+  "title": "优化日历周视图",
+  "status": "active"
+}</pre>${s?row('circle-check','$.status　=　active <em class="green">断言通过</em>','card'):row('folder','春日计划　/　任务集合','card')}`)
+}
+</script>
