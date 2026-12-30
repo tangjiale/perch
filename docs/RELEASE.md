@@ -31,9 +31,15 @@
 
 生成的 `src-tauri/tauri.release.conf.json`、本地密钥和随包运行时均已加入忽略规则；GitHub Secrets 只注入构建步骤。不要提交私钥或把测试密钥用于正式分发。
 
+## 苹果平台本地构建
+
+标签为 `[self-hosted, macOS, ARM64, perch-release]` 的专用节点每次运行一个苹果平台任务。仅在受信任的版本标签上运行，禁止将该节点用于外部 PR。工作流用 Git 检出标签并核对触发提交，通过 Git 获取固定提交的官方上传组件，避免依赖 codeload。签名密钥只传入桌面打包步骤。
+
+节点需要 Node、Rust 与 Clippy、Xcode、Flutter 3.38.9（含锁文件依赖缓存）、Ruby 和 CocoaPods。构建根目录默认是 `/Volumes/DATA/Library/PerchRelease`，可在节点设置 `PERCH_BUILD_ROOT`。其中 `parser` 存放经 `scripts/prepare-parser.mjs` 核验的 Tika 和 ARM64 JRE，`pods` 是 CocoaPods 的 GEM_HOME。各次构建使用独立临时目录。迁移节点后需准备这些依赖，并确认 runner 服务可访问构建盘。
+
 ## 手机安装包
 
-移动端构建与桌面构建并行，全部通过后才统一发布。版本名取稳定标签去掉 v，构建号取发布工作流运行编号。移动包不进入桌面端的 latest.json。电脑打开「设置 → 移动端连接 → 下载 App」，仅查询 GitHub 最新正式版。仅发布各一个带版本号的 APK 和 IPA。打开下载弹窗时根据最新标签生成二维码，保存到桌面时重新查询最新版本。最新版本缺包时不回退到旧版。
+Windows 和 Android 使用 GitHub 托管节点。macOS 与 iOS 使用同一台本机 runner 串行构建，全部通过后才统一发布。版本名取稳定标签去掉 v，构建号取发布工作流运行编号。移动包不进入桌面端的 latest.json。电脑打开「设置 → 移动端连接 → 下载 App」，仅查询 GitHub 最新正式版。仅发布各一个带版本号的 APK 和 IPA。打开下载弹窗时根据最新标签生成二维码，保存到桌面时重新查询最新版本。最新版本缺包时不回退到旧版。
 
 | Release 文件 | 用途 |
 | --- | --- |

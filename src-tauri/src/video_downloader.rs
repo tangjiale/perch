@@ -1501,15 +1501,14 @@ async fn parse_douyin_fallback(raw_url: &str) -> Option<VideoParseResult> {
             format!("https://aweme.snssdk.com/aweme/v1/play/?video_id={vid}&ratio=1080p&line=0"),
             true,
         )
-    } else if let Some(raw) = raw_play_url {
+    } else {
+        let raw = raw_play_url?;
         let cleaned = raw.replace("playwm", "play");
         if cleaned.contains("ratio=720p") {
             (cleaned.replace("ratio=720p", "ratio=1080p"), true)
         } else {
             (cleaned, false)
         }
-    } else {
-        return None;
     };
     let title = item
         .get("desc")

@@ -58,10 +58,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon
-            runner: '["macos-15"]'
-            target: aarch64-apple-darwin
-            bundles: app,dmg
           - label: Windows x64
             runner: '["windows-latest"]'
             target: x86_64-pc-windows-msvc
@@ -100,13 +96,6 @@ jobs:
           if (Test-Path -LiteralPath $parserJre) {
             throw '无法清理 Windows 解析器运行时目录'
           }
-      - name: 清理其他平台的解析器运行时（macOS）
-        if: runner.os != 'Windows'
-        run: |
-          node --input-type=module -e '
-            import { rm } from "node:fs/promises";
-            await rm("src-tauri/resources/parser/jre", { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-          '
       - name: 准备并校验随包文档解析运行时
         env:
           PERCH_REPLACE_MISMATCHED_RUNTIME: '1'
@@ -165,8 +154,6 @@ jobs:
         include:
           - platform: android
             os: ubuntu-latest
-          - platform: ios
-            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -221,16 +208,6 @@ jobs:
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk out/arm64-v8a.apk
           test "$(unzip -Z1 out/arm64-v8a.apk | awk -F/ '/^lib\/.*\.so$/ {print $2}' | sort -u)" = arm64-v8a
           "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)" verify out/arm64-v8a.apk
-      - name: 构建可供个人重签的未签名 IPA
-        if: matrix.platform == 'ios'
-        run: |
-          set -euo pipefail
-          flutter build ios --release --no-codesign --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_ATTEMPT"
-          python3 package-local.py build/ios/iphoneos/Runner.app --destination out/unsigned.ipa
-          # 单独重跑发布任务时，仍使用实际 IPA 的版本内序号。
-          plutil -extract CFBundleVersion raw build/ios/iphoneos/Runner.app/Info.plist > out/ios-build.txt
-          unzip -tq out/unsigned.ipa
-          unzip -p out/unsigned.ipa Payload/Runner.app/Info.plist | plutil -lint -
       - uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.platform }}
@@ -238,9 +215,102 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  apple:
+    name: 构建 ${{ matrix.platform }}（本机）
+    needs: validate
+    runs-on: [self-hosted, macOS, ARM64, perch-release]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        platform: [ios, macOS]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # 本机可通过 Git 读取公开仓库，但 codeload 下载 Action 归档不稳定。
+      - name: 检出标签并核验官方上传组件
+        run: |
+          set -euo pipefail
+          base="${PERCH_BUILD_ROOT:-/Volumes/DATA/Library/PerchRelease}"
+          work=$(mktemp -d "$base/build.XXXXXXXX")
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$work/src"
+          test "$(git -C "$work/src" rev-parse HEAD)" = "$GITHUB_SHA"
+          sha=ea165f8d65b6e75b540449e92b4886f43607fa02
+          git init "$work/action"
+          git -C "$work/action" fetch --depth=1 https://github.com/actions/upload-artifact.git "$sha"
+          test "$(git -C "$work/action" rev-parse FETCH_HEAD)" = "$sha"
+          git -C "$work/action" checkout --detach "$sha"
+          ln -s "$work/action" ./perch-upload
+          mkdir "$work/out"
+      - name: 测试并生成未签名 IPA
+        if: matrix.platform == 'ios'
+        run: |
+          set -euo pipefail
+          cd "$WORK/src/mobile"
+          export GEM_HOME="$BASE/pods"
+          export PATH="$HOME/Library/Caches/mubi-nexus/flutter-3.38.9/bin:/opt/homebrew/Library/Homebrew/vendor/portable-ruby/current/bin:$GEM_HOME/bin:$PATH"
+          flutter --version
+          pod --version
+          flutter pub get --offline --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+          flutter build ios --release --no-codesign --no-pub --build-name "${GITHUB_REF_NAME#v}" --build-number "$GITHUB_RUN_ATTEMPT"
+          python3 package-local.py build/ios/iphoneos/Runner.app --destination "$WORK/out/unsigned.ipa"
+          plutil -extract CFBundleVersion raw build/ios/iphoneos/Runner.app/Info.plist > "$WORK/out/ios-build.txt"
+          unzip -tq "$WORK/out/unsigned.ipa"
+          unzip -p "$WORK/out/unsigned.ipa" Payload/Runner.app/Info.plist | plutil -lint -
+      - name: 校验桌面依赖并运行测试
+        if: matrix.platform == 'macOS'
+        env:
+          PERCH_RELEASE_REPOSITORY: ${{ github.repository }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/src"
+          npm ci --prefer-offline --no-audit
+          cp -R "$BASE/parser/jre" "$BASE/parser/tika-app.jar" src-tauri/resources/parser/
+          node scripts/prepare-parser.mjs --check
+          npm test
+          npm run build
+          node scripts/configure-updater.mjs
+          cd src-tauri
+          PERCH_LIB_TEST=1 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --lib -- --test-threads=1
+          CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --locked --lib -- -D warnings
+      - name: 构建 macOS 安装包和签名更新包
+        if: matrix.platform == 'macOS'
+        env:
+          PERCH_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PERCH_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/src"
+          export TAURI_SIGNING_PRIVATE_KEY="$(node -p 'process.env.PERCH_SIGNING_KEY.trimEnd().replace(/%$/, "")')"
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(node -p 'process.env.PERCH_SIGNING_PASSWORD.trimEnd().replace(/%$/, "")')"
+          unset PERCH_SIGNING_KEY PERCH_SIGNING_PASSWORD
+          npm run tauri -- build --target aarch64-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json
+          cd src-tauri/target/aarch64-apple-darwin/release/bundle
+          cp dmg/*.dmg macos/*.app.tar.gz macos/*.app.tar.gz.sig "$WORK/out/"
+      - uses: ./perch-upload
+        with:
+          name: installers-${{ matrix.platform == 'ios' && 'ios' || 'aarch64-apple-darwin' }}
+          path: ${{ env.WORK }}/out/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: 清理本次构建临时目录
+        if: always()
+        run: |
+          if [[ -n "$WORK" && "$WORK" == "$BASE"/build.???????? ]]; then
+            if [[ "$(readlink ./perch-upload || true)" == "$WORK/action" ]]; then unlink ./perch-upload; fi
+            rm -rf -- "$WORK"
+          fi
+
   publish:
     name: 统一发布安装包与更新清单
-    needs: [validate, build, mobile]
+    needs: [validate, build, mobile, apple]
     concurrency:
       group: perch-release-publish
       cancel-in-progress: false
