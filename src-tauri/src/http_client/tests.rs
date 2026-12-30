@@ -22,6 +22,10 @@ fn interpolates_both_hoppscotch_and_postman_variables() {
         "https://api.example.com/v1/users?t=secret-123&missing=<<unknown>>"
     );
 
+    for template in ["{{$uuid}}", "{{$guid}}"] {
+        let id = uuid::Uuid::parse_str(&interpolate_vars(template, &vars)).unwrap();
+        assert_eq!(id.get_version_num(), 4);
+    }
     let with_dyn = interpolate_vars("id={{$uuid}}&ts=<<$timestamp>>&iso={{$isoTimestamp}}", &vars);
     assert!(!with_dyn.contains("{{$uuid}}"));
     assert!(!with_dyn.contains("<<$timestamp>>"));
