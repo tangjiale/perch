@@ -1,0 +1,29 @@
+name: 苹果构建节点自检
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, macOS, ARM64, perch-release]
+    timeout-minutes: 5
+    steps:
+      - name: 核对工作盘与本机工具
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${PERCH_BUILD_ROOT:-/Volumes/DATA/Software/github/runner-work/perch-release}"
+          work=$(mktemp -d "$base/check.XXXXXXXX")
+          trap 'rmdir "$work"' EXIT
+          export GEM_HOME="$base/pods"
+          export PATH="$HOME/Library/Caches/mubi-nexus/flutter-3.38.9/bin:/opt/homebrew/Library/Homebrew/vendor/portable-ruby/current/bin:$GEM_HOME/bin:$PATH"
+          node -e 'require("fs").accessSync(process.argv[1])' "$base/parser/tika-app.jar"
+          test -x "$base/parser/jre/Contents/Home/bin/java"
+          node -v
+          cargo -V
+          cargo clippy -V
+          flutter --version
+          pod --version
+          xcodebuild -version
+          git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" HEAD

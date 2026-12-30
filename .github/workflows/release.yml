@@ -233,7 +233,7 @@ jobs:
       - name: 检出标签并核验官方上传组件
         run: |
           set -euo pipefail
-          base="${PERCH_BUILD_ROOT:-/Volumes/DATA/Library/PerchRelease}"
+          base="${PERCH_BUILD_ROOT:-/Volumes/DATA/Software/github/runner-work/perch-release}"
           work=$(mktemp -d "$base/build.XXXXXXXX")
           echo "WORK=$work" >> "$GITHUB_ENV"
           echo "BASE=$base" >> "$GITHUB_ENV"

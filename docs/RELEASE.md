@@ -35,7 +35,7 @@
 
 标签为 `[self-hosted, macOS, ARM64, perch-release]` 的专用节点每次运行一个苹果平台任务。仅在受信任的版本标签上运行，禁止将该节点用于外部 PR。工作流用 Git 检出标签并核对触发提交，通过 Git 获取固定提交的官方上传组件，避免依赖 codeload。签名密钥只传入桌面打包步骤。
 
-节点需要 Node、Rust 与 Clippy、Xcode、Flutter 3.38.9（含锁文件依赖缓存）、Ruby 和 CocoaPods。构建根目录默认是 `/Volumes/DATA/Library/PerchRelease`，可在节点设置 `PERCH_BUILD_ROOT`。其中 `parser` 存放经 `scripts/prepare-parser.mjs` 核验的 Tika 和 ARM64 JRE，`pods` 是 CocoaPods 的 GEM_HOME。各次构建使用独立临时目录。迁移节点后需准备这些依赖，并确认 runner 服务可访问构建盘。
+节点需要 Node、Rust 与 Clippy、Xcode、Flutter 3.38.9（含锁文件依赖缓存）、Ruby 和 CocoaPods。构建根目录默认是 `/Volumes/DATA/Software/github/runner-work/perch-release`，可在节点设置 `PERCH_BUILD_ROOT`。其中 `parser` 存放经 `scripts/prepare-parser.mjs` 核验的 Tika 和 ARM64 JRE，`pods` 是 CocoaPods 的 GEM_HOME。各次构建使用独立临时目录。迁移节点后需准备这些依赖，并确认 runner 服务可访问构建盘。
 
 ## 手机安装包
 
